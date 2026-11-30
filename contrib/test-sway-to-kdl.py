@@ -2177,13 +2177,118 @@ bindsym Mod5+q workspace 1
         self.assertIn('Super+a { command "focus mode_toggle"; }', result.stdout)
         self.assertIn("manual attention: none", result.stderr)
 
+    def test_swaynag_exit_binding_warns_and_suggests_quit(self):
+        result = self.translate(
+            "bindsym Mod4+Shift+e exec swaynag -t warning -m 'Exit?' "
+            "-B 'Yes' 'swaymsg exit'\n"
+        )
+        self.assertIn("swaymsg exit", result.stdout)
+        self.assertIn("Super+Shift+e { command", result.stdout)
+        self.assertIn("swayward does not ship swaynag", result.stdout)
+        self.assertIn("swayward does not ship swaynag", result.stderr)
+        self.assertIn("`{ quit; }`", result.stdout)
+        self.assertIn("`{ quit; }`", result.stderr)
+        self.assertIn("manual attention: 1 directive(s)", result.stderr)
+
+    def test_swaynag_in_other_bindings_warns_without_quit_suggestion(self):
+        result = self.translate(
+            "set $nag swaynag -m hi\n"
+            "bindsym Mod4+n mode nag; exec $nag && swaynag -m two\n"
+            "mode nag {\n"
+            "    bindsym Escape mode default; exec killall swaynag\n"
+            "}\n"
+        )
+        self.assertIn("exec swaynag -m hi && swaynag -m two", result.stdout)
+        self.assertIn("exec killall swaynag", result.stdout)
+        self.assertIn("manual attention: 2 directive(s)", result.stderr)
+        self.assertEqual(result.stderr.count("swayward does not ship swaynag"), 2)
+        self.assertNotIn("quit;", result.stdout)
+        self.assertNotIn("quit;", result.stderr)
+
+    def test_overwritten_swaynag_binding_has_no_stale_warning(self):
+        result = self.translate(
+            "bindsym Mod4+n exec swaynag -m old\n"
+            "bindsym Mod4+n exec true\n"
+        )
+        self.assertNotIn("swaynag -m old\"; }", result.stdout)
+        self.assertIn('command "exec true"', result.stdout)
+        self.assertNotIn("does not ship swaynag", result.stdout)
+        self.assertNotIn("does not ship swaynag", result.stderr)
+
+    def test_no_warn_binding_still_warns_about_swaynag(self):
+        result = self.translate("bindsym --no-warn Mod4+n exec swaynag -m hi\n")
+        self.assertIn('command "exec swaynag -m hi"', result.stdout)
+        self.assertIn("swayward does not ship swaynag", result.stdout)
+        self.assertIn("swayward does not ship swaynag", result.stderr)
+
+    def test_swaynag_message_or_label_mentioning_exit_does_not_suggest_quit(self):
+        for command in [
+            "exec swaynag -m 'Run swaymsg exit to close sway'",
+            "exec swaynag -m hi -B 'swaymsg exit' 'swaymsg reload'",
+        ]:
+            with self.subTest(command=command):
+                result = self.translate(f"bindsym Mod4+n {command}\n")
+                self.assertIn("swayward does not ship swaynag", result.stderr)
+                self.assertNotIn("quit;", result.stderr)
+
+    def test_swaynag_button_action_with_flags_or_quotes_suggests_quit(self):
+        for command in [
+            "exec swaynag -m hi -Z Yes 'swaymsg -q exit'",
+            "exec swaynag -m hi --button Yes 'swaymsg \"exit\"'",
+            "exec swaynag -m hi && swaymsg exit",
+        ]:
+            with self.subTest(command=command):
+                result = self.translate(f"bindsym Mod4+n {command}\n")
+                self.assertIn("`{ quit; }`", result.stderr)
+
+    def test_swaynag_bindcode_warning_keeps_bindcode(self):
+        result = self.translate("bindcode 24 exec swaynag -m hi\n")
+        self.assertIn("bindcode 24 exec swaynag", result.stderr)
+        self.assertNotIn("bindsym", result.stderr)
+
+    def test_swaynag_binding_with_line_separator_in_command_keeps_kdl_valid(self):
+        # U+2028 ends a line in KDL; a raw one would break the comment.
+        result = self.translate(
+            'bindsym Mod4+n exec swaynag -m "A\\nB\u2028C"\n'
+        )
+        comments = [l for l in result.stdout.splitlines() if l.startswith("//")]
+        self.assertTrue(any("swaynag" in l and "\\u2028" in l for l in comments))
+        self.assertFalse(any("\u2028" in l for l in comments))
+        self.assertIn("manual attention: 1 directive(s)", result.stderr)
+        self.assertEqual(len(result.stderr.splitlines()), 2)
+
+    def test_swaynag_exit_detection_is_quote_and_position_aware(self):
+        for command in [
+            "exec swaynag -m ';' -B swaymsg exit",
+            "exec swaynag -B x 'echo swaymsg exit'",
+        ]:
+            with self.subTest(command=command):
+                result = self.translate(f"bindsym Mod4+n {command}\n")
+                self.assertIn("swayward does not ship swaynag", result.stderr)
+                self.assertNotIn("quit;", result.stderr)
+
+    def test_mode_default_overwrite_has_no_stale_swaynag_warning(self):
+        result = self.translate(
+            "bindsym q exec swaynag -m x\n"
+            'mode "default" {\nbindsym q exec true\n}\n'
+        )
+        self.assertIn("manual attention: none", result.stderr)
+        self.assertNotIn("does not ship swaynag", result.stdout)
+
+    def test_reopened_mode_overwrite_has_no_stale_swaynag_warning(self):
+        result = self.translate(
+            'mode "a" {\nbindsym q exec swaynag -m x\n}\n'
+            'mode "a" {\nbindsym q exec true\n}\n'
+        )
+        self.assertIn("manual attention: none", result.stderr)
+
     def test_checked_in_sway_and_swayfx_defaults_keep_manual_items(self):
         # The counts are pinned because docs/SWAY_CONFIG_MIGRATION.md quotes
         # them. Lower them when coverage improves; a rise is a regression.
         fixtures = ROOT / "tests" / "fixtures" / "config"
         for source, expected in [
-            (fixtures / "sway-1.11-default.conf", 3),
-            (fixtures / "swayfx-default.conf", 5),
+            (fixtures / "sway-1.11-default.conf", 4),
+            (fixtures / "swayfx-default.conf", 6),
         ]:
             with self.subTest(source=source.name):
                 result = self.run_translator(source)

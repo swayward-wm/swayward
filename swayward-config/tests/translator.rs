@@ -749,8 +749,8 @@ fn upstream_sway_and_swayfx_defaults_translate_to_valid_config() {
             "{fixture}: {summary}"
         );
         let expected = match fixture {
-            "sway-1.11-default.conf" => 3,
-            "swayfx-default.conf" => 5,
+            "sway-1.11-default.conf" => 4,
+            "swayfx-default.conf" => 6,
             _ => unreachable!(),
         };
         assert!(

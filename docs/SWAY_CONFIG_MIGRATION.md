@@ -52,8 +52,8 @@ configs. The sway copy was taken during the 1.12 development cycle and is
 byte-identical to the `config.in` in sway 1.12, the release swayward targets,
 so it keeps its `sway-1.11-default.conf` file name. The tests check that
 reported directives remain in the output, and parse the resulting KDL. They also pin the counts, because this document quotes them: the
-sway default produces three manual-attention items and the SwayFX default
-five. A rise fails the suite. Directives that explicitly request behavior already
+sway default produces four manual-attention items and the SwayFX default
+six. A rise fails the suite. Directives that explicitly request behavior already
 provided by swayward's defaults remain visible as `// sway-to-kdl: satisfied by
 swayward defaults` comments, but do not count as manual-attention items. The project
 has also translated and validated the upstream sway and SwayFX default files once

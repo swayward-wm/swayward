@@ -336,8 +336,10 @@ output "*" {
 }
 // sway-to-kdl: <repo>/tests/fixtures/config/sway-1.11-default.conf:227: bar blocks are unsupported; use waybar (docs/SWAY_CONFIG_MIGRATION.md#replace-swaybar): bar { | position top |  | # When the status_command prints a new line to stdout, swaybar updates. | # The default just shows the current date and time. | status_command while date +'%Y-%m-%d %X'; do sleep 1; done |  | colors { | statusline #ffffff | background #323232 | inactive_workspace #32323200 #32323200 #5c5c5c | } | }
 // sway-to-kdl: <repo>/tests/fixtures/config/sway-1.11-default.conf:241: include matched no files: include @sysconfdir@/sway/config.d/*
+// sway-to-kdl: <repo>/tests/fixtures/config/sway-1.11-default.conf:87: swayward does not ship swaynag; this binding needs manual attention unless sway stays installed; consider replacing it with `{ quit; }`, which asks for confirmation itself: bindsym Mod4+Shift+e exec swaynag -t warning -m 'You pressed the exit shortcut. Do you really want to exit sway? This will end your Wayland session.' -B 'Yes, exit sway' 'swaymsg exit'
 ==== sway-to-kdl golden: stderr ====
-manual attention: 3 directive(s)
+manual attention: 4 directive(s)
   <repo>/tests/fixtures/config/sway-1.11-default.conf:24: unhandled output directive: bg @datadir@/backgrounds/sway/Sway_Wallpaper_Blue_1920x1080.png fill
   <repo>/tests/fixtures/config/sway-1.11-default.conf:227: bar blocks are unsupported; use waybar (docs/SWAY_CONFIG_MIGRATION.md#replace-swaybar): bar { | position top |  | # When the status_command prints a new line to stdout, swaybar updates. | # The default just shows the current date and time. | status_command while date +'%Y-%m-%d %X'; do sleep 1; done |  | colors { | statusline #ffffff | background #323232 | inactive_workspace #32323200 #32323200 #5c5c5c | } | }
   <repo>/tests/fixtures/config/sway-1.11-default.conf:241: include matched no files: include @sysconfdir@/sway/config.d/*
+  <repo>/tests/fixtures/config/sway-1.11-default.conf:87: swayward does not ship swaynag; this binding needs manual attention unless sway stays installed; consider replacing it with `{ quit; }`, which asks for confirmation itself: bindsym Mod4+Shift+e exec swaynag -t warning -m 'You pressed the exit shortcut. Do you really want to exit sway? This will end your Wayland session.' -B 'Yes, exit sway' 'swaymsg exit'

@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import shlex
 import struct
 import sys
 from dataclasses import dataclass, field, replace
@@ -462,6 +463,87 @@ UNDECODABLE = re.compile("[\udc80-\udcff]")
 def printable(text: str) -> str:
     """text with each undecodable byte written as a `\\xNN` escape."""
     return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+SWAYNAG_BUTTON_ACTIONS = {"-b", "--button", "-B", "--button-no-terminal",
+                          "-z", "--button-dismiss", "-Z", "--button-dismiss-no-terminal"}
+SWAYNAG_VALUE_OPTIONS = {"-m", "--message", "-t", "--type", "-e", "--edge",
+                         "-l", "--layer", "-f", "--font", "-c", "--config",
+                         "-o", "--output", "-s", "--dismiss-button",
+                         "-L", "--detailed-message-lines", "--background",
+                         "--border", "--border-bottom", "--button-background",
+                         "--text", "--button-text", "--border-bottom-size",
+                         "--message-padding", "--details-border-size",
+                         "--details-background", "--details-text",
+                         "--button-border-size", "--button-gap",
+                         "--button-gap-close", "--button-margin-right",
+                         "--button-padding", "--bar-border-size",
+                         "--bar-padding", "--button-dismiss-gap"}
+
+
+def shell_segments(command: str) -> list[list[str]] | None:
+    """command's shell words split at unquoted ; & | separators, or None if
+    unbalanced. Quotes are removed from the words after the split, so a
+    quoted `;` stays an argument."""
+    lexer = shlex.shlex(command, posix=False, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    segments: list[list[str]] = [[]]
+    for word in words:
+        if set(word) <= set(";&|"):
+            segments.append([])
+            continue
+        try:
+            parts = shlex.split(word)
+        except ValueError:
+            return None
+        segments[-1].append("".join(parts))
+    return segments
+
+
+def program_words(words: list[str]) -> list[str]:
+    """words without the leading sway `exec`, its flags and VAR=value
+    assignments: the program and its arguments."""
+    i = 0
+    while i < len(words) and (
+        words[i] in {"exec", "--no-startup-id"}
+        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[i])
+    ):
+        i += 1
+    return words[i:]
+
+
+def runs_swaymsg_exit(command: str) -> bool:
+    """Whether command runs `swaymsg exit`, in its own words or as the
+    action of a swaynag button. A swaynag message or button label that
+    merely mentions it, or a command that only passes it as an argument,
+    does not count."""
+    for segment in shell_segments(command) or []:
+        words = program_words(segment)
+        if not words:
+            continue
+        program, args = os.path.basename(words[0]), words[1:]
+        if program == "swaynag":
+            i = 0
+            while i < len(args):
+                if args[i] in SWAYNAG_BUTTON_ACTIONS:
+                    if i + 2 < len(args) and runs_swaymsg_exit(args[i + 2]):
+                        return True
+                    i += 3
+                elif args[i] in SWAYNAG_VALUE_OPTIONS:
+                    i += 2
+                else:
+                    i += 1
+        elif program == "swaymsg":
+            i = 0
+            while i < len(args) and args[i].startswith("-"):
+                i += 2 if args[i] in {"-t", "--type", "-s", "--socket"} else 1
+            if args[i : i + 1] == ["exit"]:
+                return True
+    return False
 
 
 def block_depth(block: Block) -> int:
@@ -1220,6 +1302,7 @@ class Binding:
     node: Node
     pos: Pos
     command: str
+    text: str = ""  # the directive's kind and arguments, as written
 
 
 class BindError(ValueError):
@@ -1289,6 +1372,8 @@ class Translator:
     def __init__(self) -> None:
         self.frontend = Frontend()
         self.doc = Document()
+        # Each mode's surviving bindings across its reopened blocks.
+        self.mode_binds: dict[str, dict[tuple, Binding]] = {}
 
     def warn(self, source: Path, line: int, text: str, reason: str) -> None:
         self.doc.report(Report(Pos(source, line), reason, text.strip()))
@@ -1333,6 +1418,44 @@ class Translator:
             nested = self.dispatch(directive)
             if nested is not None:
                 stack.append((directive, nested))
+        # swayward-config merges `mode "default"` into the top-level
+        # bindings, the later one winning.
+        for name, binds in self.mode_binds.items():
+            if name != "default":
+                self.warn_swaynag(binds)
+        self.warn_swaynag(
+            {**self.doc.binds, **self.mode_binds.get("default", {})}
+        )
+
+    def warn_swaynag(self, binds: dict[tuple, Binding]) -> None:
+        """Report each surviving binding whose command mentions swaynag.
+
+        swayward ships no swaynag. The binding is still emitted, since a
+        user who keeps sway installed may have it. Run once the bindings of
+        a mode are final, so an overwritten binding has no report.
+        """
+        for binding in binds.values():
+            if not re.search(r"\bswaynag\b", binding.command):
+                continue
+            reason = (
+                "swayward does not ship swaynag; this binding needs manual "
+                "attention unless sway stays installed"
+            )
+            if runs_swaymsg_exit(binding.command):
+                reason += (
+                    "; consider replacing it with `{ quit; }`, which asks "
+                    "for confirmation itself"
+                )
+            self.warn(
+                binding.pos.path,
+                binding.pos.line,
+                re.sub(
+                    r"[\n\r\x0b\x0c\x85\u2028\u2029]",
+                    lambda m: m.group().encode("unicode_escape").decode(),
+                    printable(binding.text),
+                ),
+                reason,
+            )
 
     def dispatch(self, d: Directive) -> Iterator[Directive] | None:
         """Run d through the handler for its name, ignoring ASCII case
@@ -2211,6 +2334,7 @@ class Translator:
                 self.refuse_unsupported_binding(source, line, text)
             else:
                 self.warn(source, line, text, f"unhandled directive in mode {name}")
+        self.mode_binds.setdefault(name, {}).update(mode_binds)
         self.doc.modes.append(
             Node(
                 "mode",
@@ -2401,7 +2525,9 @@ class Translator:
         # warns through swaynag unless --no-warn (bind.c:266-302). The later
         # binding wins here too, so the comment that carries sway's warning
         # asks for nothing, and an overwrite that changes nothing has none.
-        binds[sway_identity] = Binding(kdl_identity, node, d.pos, command)
+        binds[sway_identity] = Binding(
+            kdl_identity, node, d.pos, command, f"{kind} {rest}"
+        )
         if previous is not None and previous.node != node and warn:
             self.doc.note(
                 f"sway-to-kdl: {source}:{line}: overwriting binding "
