@@ -44,10 +44,32 @@ impl<W: LayoutElement> TilingTree<W> {
         true
     }
 
+    /// Draws every view focused, for a group whose workspace holds the focus.
+    pub fn set_all_focused(&mut self, all_focused: bool) {
+        self.all_focused = all_focused;
+    }
+
+    /// Whether `id` or a view below it is urgent (sway's `container_has_urgent_child`).
+    fn has_urgent_in(&self, id: NodeId) -> bool {
+        let mut leaves = Vec::new();
+        self.collect_leaf_ids(id, &mut leaves);
+        leaves.into_iter().any(|leaf| {
+            self.tile(leaf)
+                .is_some_and(|tile| tile.window().is_urgent())
+        })
+    }
+
     pub fn update_render_elements(&mut self, is_active: bool, layer: RenderLayer) {
-        let focus = self.focus;
         let geometries = self.compute_geometry();
         let visible = self.visible_leaves();
+        let visually_focused: HashSet<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(id, node)| {
+                matches!(node.value, TreeNode::Leaf { .. }) && self.is_visually_focused(**id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
         for (id, node) in &mut self.nodes {
             let TreeNode::Leaf { tile } = &mut node.value else {
                 continue;
@@ -79,7 +101,7 @@ impl<W: LayoutElement> TilingTree<W> {
             );
             let mut view_rect = Rectangle::from_size(self.view_size);
             view_rect.loc -= rect.loc + tile.render_offset();
-            tile.update_render_elements(is_active && Some(*id) == focus, view_rect);
+            tile.update_render_elements(is_active && visually_focused.contains(id), view_rect);
         }
         self.update_tab_indicators(is_active, &geometries.leaf_boxes);
     }
@@ -316,7 +338,7 @@ impl<W: LayoutElement> TilingTree<W> {
                     index,
                     rect,
                     *tile.border().config(),
-                    focus_ring && Some(*id) == self.focus,
+                    focus_ring && self.is_visually_focused(*id),
                     tile.window().is_urgent(),
                 ) {
                     push(element.into());
@@ -337,7 +359,7 @@ impl<W: LayoutElement> TilingTree<W> {
             // else is its own leaf.
             let leaf = geometries.titlebar_leaves.get(id).copied().unwrap_or(*id);
             let mut titlebar = titlebar.clone();
-            titlebar.state = self.titlebar_state(leaf, focus_ring);
+            titlebar.state = self.titlebar_state(*id, focus_ring);
             if !titlebar.visible {
                 continue;
             }
@@ -377,9 +399,8 @@ impl<W: LayoutElement> TilingTree<W> {
         layer: RenderLayer,
         push: &mut dyn FnMut(TilingTreeRenderElement<R>),
     ) {
-        let focus = self.focus;
         let visible = self.visible_leaves();
-        for (id, node) in self.leaf_render_order(focus) {
+        for (id, node) in self.leaf_render_order(self.focus) {
             let TreeNode::Leaf { tile } = node else {
                 continue;
             };
@@ -399,7 +420,7 @@ impl<W: LayoutElement> TilingTree<W> {
                 ctx.r(),
                 tile_pos,
                 xray,
-                focus_ring && Some(id) == focus,
+                focus_ring && self.is_visually_focused(id),
                 &mut |element| push(element.into()),
             );
         }
@@ -565,9 +586,11 @@ impl<W: LayoutElement> TilingTree<W> {
                 Some(TabInfo::from_tile(
                     tile,
                     rect.loc,
-                    self.focus
-                        .is_some_and(|focus| self.contains_node(*child, focus)),
-                    tile.window().is_urgent(),
+                    self.all_focused
+                        || self.focus.is_some_and(|focus| {
+                            self.contains_node(*child, focus) || self.contains_node(focus, *child)
+                        }),
+                    self.has_urgent_in(*child),
                     &config,
                 ))
             })
@@ -647,48 +670,65 @@ impl<W: LayoutElement> TilingTree<W> {
         &self,
         focus: Option<NodeId>,
     ) -> impl Iterator<Item = (NodeId, &TreeNode<W>)> {
-        let focused = focus
-            .and_then(|id| self.nodes.get(&id).map(|node| (id, &node.value)))
-            .into_iter();
-        focused.chain(
-            self.iter_depth_first()
-                .filter(move |(id, _)| Some(*id) != focus),
-        )
+        let visually_focused =
+            move |id: NodeId| self.all_focused || focus.is_some_and(|f| self.contains_node(f, id));
+        self.iter_depth_first()
+            .filter(move |(id, node)| {
+                matches!(node, TreeNode::Leaf { .. }) && visually_focused(*id)
+            })
+            .chain(self.iter_depth_first().filter(move |(id, node)| {
+                !(matches!(node, TreeNode::Leaf { .. }) && visually_focused(*id))
+            }))
     }
 
+    /// Whether `id` sits inside the focused node, so it draws with focused styling.
+    ///
+    /// Focusing a container (`focus parent`) focuses every view below it, as in sway's
+    /// `parent_focused` (sway/tree/view.c).
+    pub(super) fn is_visually_focused(&self, id: NodeId) -> bool {
+        self.all_focused
+            || self
+                .focus
+                .is_some_and(|focus| self.contains_node(focus, id))
+    }
+
+    /// The titlebar colour class of the node `id`, a view or a tab/stack entry's container.
     pub(super) fn titlebar_state(&self, id: NodeId, workspace_focused: bool) -> TitlebarState {
-        let urgent = self.tile(id).is_some_and(|tile| tile.window().is_urgent());
-        if urgent {
+        if self.has_urgent_in(id) {
             return TitlebarState::Urgent;
         }
-        let Some(focus) = self.focus else {
-            return TitlebarState::Unfocused;
-        };
-        if id == focus {
+        if self.all_focused {
             return if workspace_focused {
                 TitlebarState::Focused
             } else {
                 TitlebarState::FocusedInactive
             };
         }
-        // A tab or stack entry labels its first leaf. It shows the focused-tab colour when the
-        // entry's subtree holds the focus, so only the focus's ancestors can be such entries.
-        let is_tab_title_with_focused_descendant =
-            std::iter::successors(Some(focus), |child| self.nodes.get(child)?.parent).any(
-                |child| {
-                    let parent = self.nodes.get(&child).and_then(|node| node.parent);
-                    matches!(
-                        parent
-                            .and_then(|parent| self.nodes.get(&parent))
-                            .map(|node| &node.value),
-                        Some(TreeNode::Split {
-                            layout: Layout::Tabbed | Layout::Stacked,
-                            ..
-                        })
-                    ) && self.first_leaf_in(child) == Some(id)
-                },
-            );
-        if is_tab_title_with_focused_descendant {
+        let Some(focus) = self.focus else {
+            return TitlebarState::Unfocused;
+        };
+        if self.contains_node(focus, id) {
+            return if workspace_focused {
+                TitlebarState::Focused
+            } else {
+                TitlebarState::FocusedInactive
+            };
+        }
+        let in_tab_strip = self
+            .nodes
+            .get(&id)
+            .and_then(|node| node.parent)
+            .and_then(|parent| self.nodes.get(&parent))
+            .is_some_and(|parent| {
+                matches!(
+                    parent.value,
+                    TreeNode::Split {
+                        layout: Layout::Tabbed | Layout::Stacked,
+                        ..
+                    }
+                )
+            });
+        if in_tab_strip && self.contains_node(id, focus) {
             TitlebarState::FocusedTabTitle
         } else {
             TitlebarState::Unfocused

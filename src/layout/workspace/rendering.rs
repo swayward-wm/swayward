@@ -29,12 +29,14 @@ impl<W: LayoutElement> Workspace<W> {
         }
 
         let view_rect = Rectangle::from_size(self.view_size);
-        let floating_focus_ring = focus_ring && self.floating_is_active();
+        let workspace_focused = self.is_workspace_focused();
+        let floating_focus_ring = focus_ring && (self.floating_is_active() || workspace_focused);
         self.floating.render(
             ctx,
             xray_pos,
             view_rect,
             floating_focus_ring,
+            workspace_focused,
             layer,
             &mut |elem| push(elem.into()),
         );

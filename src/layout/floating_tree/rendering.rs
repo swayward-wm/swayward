@@ -1,12 +1,14 @@
 use super::*;
 
 impl<W: LayoutElement> FloatingLayout<W> {
+    #[allow(clippy::too_many_arguments)]
     pub fn render<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
         xray_pos: XrayPos,
         view_rect: Rectangle<f64, Logical>,
         focus_ring: bool,
+        all_focused: bool,
         layer: RenderLayer,
         push: &mut dyn FnMut(FloatingLayoutRenderElement<R>),
     ) {
@@ -14,6 +16,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
 
         let active = self.active_window_id.clone();
         let workspace_focused = focus_ring;
+        let active_root = self.active_tree_entry().map(|entry| entry.root);
         let tiles: Vec<_> = self.tiles_with_render_positions().collect();
         let closing_indices: Vec<_> = self
             .closing_windows
@@ -37,9 +40,11 @@ impl<W: LayoutElement> FloatingLayout<W> {
             let window = match slot {
                 StackSlot::Tree(root) => {
                     if let Some(entry) = self.tree_entries.iter().find(|entry| entry.root == root) {
+                        // Only the group holding the active view shows its focus.
+                        let ring = focus_ring && (all_focused || Some(root) == active_root);
                         entry
                             .tree
-                            .render(ctx.r(), xray_pos, focus_ring, layer, &mut |element| {
+                            .render(ctx.r(), xray_pos, ring, layer, &mut |element| {
                                 push(element.into())
                             });
                     }
@@ -68,7 +73,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
             }
 
             // For the active tile, draw the focus ring.
-            let focused = Some(tile.window().id()) == active.as_ref();
+            let focused = all_focused || Some(tile.window().id()) == active.as_ref();
             let focus_ring = focus_ring && focused;
 
             if let Some(rect) = self.titlebar_rect(tile, tile_pos, tile.animated_tile_size().w) {

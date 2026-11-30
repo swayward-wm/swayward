@@ -640,6 +640,8 @@ pub struct TilingTree<W: LayoutElement> {
     tab_indicators: HashMap<NodeId, TabIndicator>,
     titlebars: super::titlebar::TitlebarRenderer,
     tab_active: HashMap<NodeId, NodeId>,
+    /// Every view draws focused, as when the workspace holding a floating group is focused.
+    all_focused: bool,
     closing_windows: Vec<ClosingWindow>,
     view_size: Size<f64, Logical>,
     parent_area: Rectangle<f64, Logical>,

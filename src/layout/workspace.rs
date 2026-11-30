@@ -456,10 +456,13 @@ impl<W: LayoutElement> Workspace<W> {
             .update_render_elements(is_active && !self.floating_is_active.get(), layer);
 
         let view_rect = Rectangle::from_size(self.view_size);
+        // Focus on the workspace itself focuses its floating windows too.
+        let workspace_focused = self.is_workspace_focused();
         self.floating.update_render_elements(
-            is_active && self.floating_is_active.get(),
+            is_active && (self.floating_is_active.get() || workspace_focused),
             view_rect,
             layer,
+            workspace_focused,
         );
 
         if layer.is_normal() {

@@ -1,3 +1,5 @@
+use smithay::backend::renderer::Color32F;
+
 use super::*;
 
 /// A corner radius with four distinct corners, so a test can tell which corner went where.
@@ -108,8 +110,9 @@ fn titlebar_state_distinguishes_sway_color_classes() {
         t.titlebar_state(third, false),
         titlebar::TitlebarState::FocusedInactive
     );
+    let container = t.parent_of_node(first).unwrap();
     assert_eq!(
-        t.titlebar_state(first, true),
+        t.titlebar_state(container, true),
         titlebar::TitlebarState::FocusedTabTitle
     );
     assert_eq!(
@@ -657,4 +660,120 @@ fn clipped_window_follows_the_border_inner_arc() {
             bottom_left: 4.,
         }
     );
+}
+
+/// The focus-ring colour each leaf draws after a render update.
+fn ring_colors(t: &mut TilingTree<TestWindow>) -> HashMap<NodeId, Color32F> {
+    t.update_render_elements(true, crate::layout::RenderLayer::Normal);
+    t.windows()
+        .map(|(id, _)| (id, t.tile(id).unwrap().border().color()))
+        .collect()
+}
+
+#[test]
+fn focusing_a_container_focuses_every_view_below_it() {
+    let mut t = tree((1200., 800.), 0.);
+    let a = t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);
+    let b = t.add_tile(tile(2, t.view_size()), InsertTarget::Focused);
+    t.split(b, Layout::SplitV);
+    let c = t.add_tile(tile(3, t.view_size()), InsertTarget::Focused);
+    t.set_focus(c);
+
+    let colors = ring_colors(&mut t);
+    let (focused, unfocused) = (colors[&c], colors[&a]);
+    assert_ne!(focused, unfocused);
+    assert_eq!(colors[&b], unfocused);
+
+    // The split holding b and c.
+    assert!(t.focus_parent());
+    let split = t.focus().unwrap();
+    assert_ne!(split, t.root);
+    let colors = ring_colors(&mut t);
+    assert_eq!(colors[&a], unfocused);
+    assert_eq!(colors[&b], focused);
+    assert_eq!(colors[&c], focused);
+    assert!(t.is_visually_focused(b) && t.is_visually_focused(c));
+    assert!(!t.is_visually_focused(a));
+
+    // Focused views are drawn first, in depth-first order, then the rest.
+    let order: Vec<_> = t.leaf_render_order(t.focus()).map(|(id, _)| id).collect();
+    assert_eq!(order[..2], [b, c]);
+    assert!(order.contains(&a) && order.contains(&split));
+
+    // Views below the focused container share its titlebar class.
+    assert_eq!(t.titlebar_state(b, true), titlebar::TitlebarState::Focused);
+    assert_eq!(t.titlebar_state(c, true), titlebar::TitlebarState::Focused);
+    assert_eq!(
+        t.titlebar_state(c, false),
+        titlebar::TitlebarState::FocusedInactive
+    );
+    assert_eq!(
+        t.titlebar_state(a, true),
+        titlebar::TitlebarState::Unfocused
+    );
+
+    // The workspace root focuses every view.
+    assert!(t.focus_parent());
+    assert_eq!(t.focus(), Some(t.root));
+    let colors = ring_colors(&mut t);
+    assert!([a, b, c].iter().all(|id| colors[id] == focused));
+    assert_eq!(t.titlebar_state(a, true), titlebar::TitlebarState::Focused);
+    let order: Vec<_> = t.leaf_render_order(t.focus()).map(|(id, _)| id).collect();
+    assert_eq!(order[..3], [a, b, c]);
+}
+
+#[test]
+fn nested_tab_title_is_focused_only_when_its_container_is_focused() {
+    let mut t = tree((1200., 800.), 0.);
+    let p1 = t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);
+    let p2 = t.add_tile(tile(2, t.view_size()), InsertTarget::Focused);
+    t.set_layout(t.root, Layout::Tabbed);
+    t.split(p2, Layout::SplitV);
+    let inner = t.add_tile(tile(3, t.view_size()), InsertTarget::Focused);
+    t.split(inner, Layout::SplitH);
+    let deep = t.add_tile(tile(4, t.view_size()), InsertTarget::Focused);
+    t.set_focus(deep);
+
+    let p = t.parent_of_node(p2).unwrap();
+    let s = t.parent_of_node(inner).unwrap();
+    assert_ne!(s, p);
+    assert_eq!(
+        t.titlebar_state(p, true),
+        titlebar::TitlebarState::FocusedTabTitle
+    );
+    // Focusing the nested split S keeps P's tab a tab title.
+    t.set_focus(s);
+    assert_eq!(
+        t.titlebar_state(p, true),
+        titlebar::TitlebarState::FocusedTabTitle
+    );
+    assert_eq!(t.titlebar_state(s, true), titlebar::TitlebarState::Focused);
+    assert_eq!(
+        t.titlebar_state(p1, true),
+        titlebar::TitlebarState::Unfocused
+    );
+    // Focusing P itself focuses its tab.
+    t.set_focus(p);
+    assert_eq!(t.titlebar_state(p, true), titlebar::TitlebarState::Focused);
+}
+
+#[test]
+fn a_later_urgent_descendant_makes_the_tab_title_urgent() {
+    let mut t = tree((1200., 800.), 0.);
+    let p1 = t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);
+    let p2 = t.add_tile(tile(2, t.view_size()), InsertTarget::Focused);
+    t.set_layout(t.root, Layout::Tabbed);
+    t.split(p2, Layout::SplitV);
+    let second = t.add_tile(tile(3, t.view_size()), InsertTarget::Focused);
+    t.set_focus(p1);
+    let p = t.parent_of_node(p2).unwrap();
+    assert_eq!(
+        t.titlebar_state(p, true),
+        titlebar::TitlebarState::Unfocused
+    );
+
+    // p2 is the first leaf of P; the urgent one is the second.
+    t.tile(second).unwrap().window().0.urgent.set(true);
+    assert_eq!(t.titlebar_state(p, true), titlebar::TitlebarState::Urgent);
+    assert_eq!(t.titlebar_state(p1, true), titlebar::TitlebarState::Focused);
 }

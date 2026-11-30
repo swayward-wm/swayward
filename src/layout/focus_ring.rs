@@ -353,6 +353,12 @@ impl FocusRing {
     pub fn corner_radius(&self) -> CornerRadius {
         self.corner_radius
     }
+
+    /// The colour the ring was last updated with.
+    #[cfg(test)]
+    pub fn color(&self) -> smithay::backend::renderer::Color32F {
+        self.buffers[0].color()
+    }
 }
 
 /// Whether a border segment is part of the outline.

@@ -15,6 +15,7 @@ pub(super) struct TestWindowInner {
     pub(super) server_side_decoration_requested: Cell<Option<bool>>,
     pub(super) bounds: Cell<Option<Size<i32, Logical>>>,
     pub(super) rules: ResolvedWindowRules,
+    pub(super) urgent: Cell<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,7 @@ impl TestWindow {
             server_side_decoration_requested: Cell::new(None),
             bounds: Cell::new(None),
             rules,
+            urgent: Cell::new(false),
         }))
     }
 }
@@ -179,7 +181,7 @@ impl LayoutElement for TestWindow {
         None
     }
     fn is_urgent(&self) -> bool {
-        false
+        self.0.urgent.get()
     }
 }
 

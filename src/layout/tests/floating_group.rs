@@ -1,5 +1,7 @@
 //! Containers in the floating layer (floating groups).
 
+use smithay::backend::renderer::Color32F;
+
 use super::*;
 
 #[test]
@@ -1213,4 +1215,93 @@ fn border_resize_edges_of_a_floating_group_are_the_internal_ones() {
     let outer = Point::from((first.loc.x + 1., mid_y));
     assert_eq!(workspace.window_under(outer).unwrap().0.id(), &1);
     assert!(workspace.border_resize_edges_under(outer).is_none());
+}
+
+fn add_floater(workspace: &mut Workspace<TestWindow>, id: usize) {
+    let tile = workspace.make_tile(TestWindow::new(TestWindowParams::new(id)));
+    workspace.add_tile(
+        tile,
+        WorkspaceAddWindowTarget::Auto,
+        super::workspace::AddTileOptions {
+            activate: ActivateWindow::Yes,
+            is_floating: true,
+        },
+    );
+}
+
+/// The focus-ring colour window `id` draws after a render update of the active workspace.
+fn ring_color(workspace: &mut Workspace<TestWindow>, id: usize) -> Color32F {
+    workspace.update_render_elements(true, RenderLayer::Normal);
+    workspace
+        .tiling()
+        .tiles()
+        .chain(workspace.floating().tiles())
+        .find(|tile| *tile.window().id() == id)
+        .unwrap()
+        .border()
+        .color()
+}
+
+#[test]
+fn inactive_floating_group_does_not_show_its_remembered_focus() {
+    let (mut workspace, root) = floating_group_workspace();
+    // The group remembers a focused child split, not its root.
+    let first = workspace
+        .floating()
+        .tree(root)
+        .unwrap()
+        .node_for_window(&1)
+        .unwrap();
+    let tree = workspace.floating_mut().tree_mut(root).unwrap();
+    tree.split(first, tiling_tree::Layout::SplitV);
+    let split = tree.parent_of_node(first).unwrap();
+    assert_ne!(split, root);
+    tree.set_focus(split);
+    add_floater(&mut workspace, 3);
+
+    let focused = ring_color(&mut workspace, 3);
+    let unfocused = ring_color(&mut workspace, 1);
+    assert_ne!(focused, unfocused);
+    assert_eq!(ring_color(&mut workspace, 2), unfocused);
+
+    // Switching back to the group shows its focused split and hides the floater's ring.
+    assert!(workspace.floating_mut().focus_tree_view_in(root, split));
+    assert_eq!(ring_color(&mut workspace, 1), focused);
+    assert_eq!(ring_color(&mut workspace, 2), unfocused);
+    assert_eq!(ring_color(&mut workspace, 3), unfocused);
+}
+
+#[test]
+fn workspace_focus_focuses_every_floating_window() {
+    // A floating-only workspace.
+    let mut workspace = workspace_with_tiled(test_output(), 0);
+    add_floater(&mut workspace, 1);
+    add_floater(&mut workspace, 2);
+    let focused = ring_color(&mut workspace, 2);
+    let unfocused = ring_color(&mut workspace, 1);
+    assert_ne!(focused, unfocused);
+    assert!(workspace.focus_parent());
+    assert!(workspace.is_workspace_focused());
+    assert_eq!(ring_color(&mut workspace, 1), focused);
+    assert_eq!(ring_color(&mut workspace, 2), focused);
+
+    // Tiled and floating windows share the workspace focus.
+    let mut workspace = workspace_with_tiled(test_output(), 2);
+    add_floater(&mut workspace, 3);
+    assert_eq!(ring_color(&mut workspace, 3), focused);
+    assert_eq!(ring_color(&mut workspace, 1), unfocused);
+    assert!(workspace.focus_parent());
+    assert!(workspace.is_workspace_focused());
+    for id in [1, 2, 3] {
+        assert_eq!(ring_color(&mut workspace, id), focused, "window {id}");
+    }
+
+    // A floating group follows workspace focus too.
+    let (mut workspace, _) = floating_group_workspace();
+    add_floater(&mut workspace, 3);
+    assert!(workspace.focus_parent());
+    assert!(workspace.is_workspace_focused());
+    for id in [1, 2, 3] {
+        assert_eq!(ring_color(&mut workspace, id), focused, "window {id}");
+    }
 }

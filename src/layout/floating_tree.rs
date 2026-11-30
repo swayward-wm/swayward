@@ -636,11 +636,15 @@ impl<W: LayoutElement> FloatingLayout<W> {
         is_active: bool,
         view_rect: Rectangle<f64, Logical>,
         layer: RenderLayer,
+        workspace_focused: bool,
     ) {
-        for entry in &mut self.tree_entries {
-            entry.tree.update_render_elements(is_active, layer);
-        }
         let active = self.active_window_id.clone();
+        let active_root = self.active_tree_entry().map(|entry| entry.root);
+        for entry in &mut self.tree_entries {
+            entry.tree.set_all_focused(workspace_focused);
+            let entry_active = is_active && (workspace_focused || Some(entry.root) == active_root);
+            entry.tree.update_render_elements(entry_active, layer);
+        }
         for (tile, offset) in self.tiles_with_offsets_mut() {
             // Skip tiles belonging to a different render layer.
             if layer.is_normal() == tile.is_moving_between_workspaces() {
@@ -655,7 +659,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
                 false,
             );
             let id = tile.window().id();
-            let is_active = is_active && Some(id) == active.as_ref();
+            let is_active = is_active && (workspace_focused || Some(id) == active.as_ref());
 
             let mut tile_view_rect = view_rect;
             tile_view_rect.loc -= offset + tile.render_offset();
