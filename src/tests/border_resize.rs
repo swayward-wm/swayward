@@ -333,3 +333,138 @@ fn a_popup_over_the_gap_keeps_its_input() {
             .map(|(_, hit)| matches!(hit, crate::layout::HitType::Input { .. }));
     assert_eq!(hit, Some(true), "the popup lost its input over the gap");
 }
+
+/// Three 200px columns `A | B | C` with animations left on.
+fn animated_columns() -> (Fixture, ClientId, ZwlrVirtualPointerV1, [WlSurface; 3]) {
+    let config = Config::parse_mem(
+        r#"
+        input { border-resize true; }
+        layout {
+            gaps 0
+            default-border "pixel" width=4
+            border { on; width 4; }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (600, 200));
+    let id = f.add_client();
+    let surfaces = ["A", "B", "C"].map(|title| {
+        windows::map_window(
+            &mut f,
+            id,
+            windows::WindowSpec::titled_size(title, 100, 100),
+        )
+    });
+    settle(&mut f, id, &surfaces);
+    // Let the opening and insertion animations finish, so only the resize is
+    // in flight below.
+    f.swayward().clock.set_complete_instantly(true);
+    f.swayward().layout.advance_animations();
+    f.swayward().clock.set_complete_instantly(false);
+    assert_eq!(
+        rendered_edges(&mut f),
+        [(0., 200.), (200., 400.), (400., 600.)]
+    );
+
+    let pointer = {
+        let state = &f.client(id).state;
+        state
+            .virtual_pointer_manager
+            .as_ref()
+            .unwrap()
+            .create_virtual_pointer(state.seat.as_ref(), &state.qh, ())
+    };
+    (f, id, pointer, surfaces)
+}
+
+/// The left and right edge each of A, B and C is drawn at right now: the
+/// render position, move animation included, and the animated tile width.
+fn rendered_edges(f: &mut Fixture) -> [(f64, f64); 3] {
+    use crate::layout::LayoutElement as _;
+    let ws = f.swayward().layout.active_workspace().unwrap();
+    ["A", "B", "C"].map(|title| {
+        ws.tiles_with_render_positions()
+            .find(|(tile, _, _)| tile.window().title() == title)
+            .map(|(tile, pos, _)| (pos.x, pos.x + tile.animated_tile_size().w))
+            .unwrap()
+    })
+}
+
+/// Presses the border at `x`, drags it by `dx` and holds, lets every client
+/// commit its new size, then samples the rendered edges at several points of
+/// the animations the drag started.
+fn edges_during_drag(x: u32, dx: i32) -> Vec<(u64, [(f64, f64); 3])> {
+    let (mut f, id, pointer, surfaces) = animated_columns();
+    pointer.motion_absolute(1, x, 100, 600, 200);
+    pointer.frame();
+    f.roundtrip(id);
+    pointer.button(2, BTN_LEFT, ButtonState::Pressed);
+    pointer.frame();
+    f.roundtrip(id);
+    pointer.motion(3, f64::from(dx), 0.);
+    pointer.frame();
+    f.double_roundtrip(id);
+    settle(&mut f, id, &surfaces);
+
+    // Freeze the clock and step it by hand; nothing dispatches in between.
+    let start = f.swayward().clock.now_unadjusted();
+    [0, 16, 50, 100, 200, 2000]
+        .into_iter()
+        .map(|ms| {
+            let state = f.swayward();
+            state
+                .clock
+                .set_unadjusted(start + std::time::Duration::from_millis(ms));
+            state.layout.advance_animations();
+            (ms, rendered_edges(&mut f))
+        })
+        .collect()
+}
+
+fn assert_edge_stays(samples: &[(u64, [(f64, f64); 3])], edge: &str, expected: f64) {
+    let (window, right) = match edge {
+        "A.left" => (0, false),
+        "B.left" => (1, false),
+        "B.right" => (1, true),
+        "C.right" => (2, true),
+        _ => unreachable!(),
+    };
+    for (ms, edges) in samples {
+        let (left_x, right_x) = edges[window];
+        let actual = if right { right_x } else { left_x };
+        assert!(
+            (actual - expected).abs() <= 1.,
+            "{edge} is drawn at {actual} instead of {expected}, {ms} ms into the resize: {samples:?}"
+        );
+    }
+}
+
+#[test]
+fn dragging_the_left_border_keeps_the_right_edge_still_while_animating() {
+    // Issue #57: the window slid to its new origin at its new width, so its
+    // right edge overlapped the neighbour until the slide finished. No IPC
+    // request reports a mid-animation render position, so no oracle row can
+    // observe this.
+    let samples = edges_during_drag(198, -50);
+
+    let last = samples.last().unwrap().1;
+    assert_eq!(last, [(0., 150.), (150., 400.), (400., 600.)]);
+    assert_edge_stays(&samples, "A.left", 0.);
+    assert_edge_stays(&samples, "B.right", 400.);
+    assert_edge_stays(&samples, "C.right", 600.);
+}
+
+#[test]
+fn dragging_the_right_border_keeps_the_neighbours_far_edge_still_while_animating() {
+    // Issue #57, the other direction: the right neighbour shrank at once
+    // while still sliding, pulling its right edge off the output edge.
+    let samples = edges_during_drag(398, 50);
+
+    let last = samples.last().unwrap().1;
+    assert_eq!(last, [(0., 200.), (200., 450.), (450., 600.)]);
+    assert_edge_stays(&samples, "A.left", 0.);
+    assert_edge_stays(&samples, "B.left", 200.);
+    assert_edge_stays(&samples, "C.right", 600.);
+}
