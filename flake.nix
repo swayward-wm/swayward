@@ -245,6 +245,26 @@
           };
         };
 
+      # Optional: provides `swaymsg` as a symlink to `swaywardmsg`, for tools that
+      # call `swaymsg` by name. Separate from `swayward` because installing it next
+      # to the `sway` package would collide on `bin/swaymsg`.
+      swayward-swaymsg-shim-package =
+        { runCommand, swayward }:
+        runCommand "swayward-swaymsg-shim"
+          {
+            meta = {
+              description = "swaymsg symlink to swaywardmsg, for use without the sway package";
+              homepage = "https://github.com/swayward-wm/swayward";
+              license = swayward.meta.license;
+              platforms = swayward.meta.platforms;
+              mainProgram = "swaymsg";
+            };
+          }
+          ''
+            mkdir -p $out/bin
+            ln -s ${swayward}/bin/swaywardmsg $out/bin/swaymsg
+          '';
+
       inherit (nixpkgs) lib;
       # Support all Linux systems that the nixpkgs flake exposes
       systems = lib.intersectLists lib.systems.flakeExposed lib.platforms.linux;
@@ -310,6 +330,10 @@
         {
           inherit swayward;
 
+          swayward-swaymsg-shim = nixpkgsFor.${system}.callPackage swayward-swaymsg-shim-package {
+            inherit swayward;
+          };
+
           # NOTE: This is for development purposes only
           #
           # It is primarily to help with quickly iterating on
@@ -333,6 +357,7 @@
 
       overlays.default = final: _: {
         swayward = final.callPackage swayward-package { };
+        swayward-swaymsg-shim = final.callPackage swayward-swaymsg-shim-package { };
       };
     };
 }
