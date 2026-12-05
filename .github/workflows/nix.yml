@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       # Builds packages.swayward (what `nix profile install` builds) and
       # swayward-debug, which runs the sandbox-safe tests.
       - name: Build and check the release and debug packages
