@@ -5,9 +5,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
-  DEPS_APT: curl gcc clang libudev-dev libgbm-dev libxkbcommon-dev libegl1-mesa-dev libwayland-dev libinput-dev libdbus-1-dev libsystemd-dev libseat-dev libpipewire-0.3-dev libpango1.0-dev libdisplay-info-dev perl libtest-simple-perl libjson-pp-perl libxcb-xkb-dev x11-xkb-utils
   DEPS_DNF: cargo gcc clang libudev-devel libgbm-devel libxkbcommon-devel wayland-devel libinput-devel dbus-devel systemd-devel libseat-devel pipewire-devel pango-devel cairo-gobject-devel libdisplay-info-devel perl-JSON-PP perl-Test-Simple
+  CARGO_TERM_COLOR: always
 
 jobs:
   test:
@@ -16,14 +19,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ${{ env.DEPS_APT }} libadwaita-1-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: ./contrib/fetch-oracle
-      - run: cargo test --all -- --nocapture
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+      - run: nix develop -c bash -euc './contrib/fetch-oracle && cargo test --all -- --nocapture'
 
   build:
     name: check feature combinations
@@ -32,20 +33,22 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ${{ env.DEPS_APT }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --no-default-features
-      - run: cargo check --no-default-features --features dbus
-      - run: cargo check --no-default-features --features systemd
-      - run: cargo check --no-default-features --features dinit
-      - run: cargo check --no-default-features --features xdp-gnome-screencast
-      - run: cargo check
-      - run: cargo check -p swayward-ipc --features json-schema
-      - run: cargo build --features profile-with-tracy
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+      - run: |
+          nix develop -c bash -euc '
+            cargo check --no-default-features
+            cargo check --no-default-features --features dbus
+            cargo check --no-default-features --features systemd
+            cargo check --no-default-features --features dinit
+            cargo check --no-default-features --features xdp-gnome-screencast
+            cargo check
+            cargo check -p swayward-ipc --features json-schema
+            cargo build --features profile-with-tracy
+          '
 
   randomized-tests:
     name: randomized and slow tests
@@ -61,15 +64,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ${{ env.DEPS_APT }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: ./contrib/fetch-oracle
-      - run: cargo test --no-run --all --exclude swayward-visual-tests --release
-      - run: cargo test --all --exclude swayward-visual-tests --release
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+      - run: |
+          nix develop -c bash -euc '
+            ./contrib/fetch-oracle
+            cargo test --no-run --all --exclude swayward-visual-tests --release
+            cargo test --all --exclude swayward-visual-tests --release
+          '
       - name: Upload proptest failure seeds
         if: failure()
         uses: actions/upload-artifact@v7
@@ -84,13 +89,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ${{ env.DEPS_APT }} libadwaita-1-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --package swayward-visual-tests
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+      - run: nix develop -c cargo build --package swayward-visual-tests
 
   msrv:
     runs-on: ubuntu-24.04
@@ -98,13 +102,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ${{ env.DEPS_APT }} libadwaita-1-dev
-      - uses: dtolnay/rust-toolchain@1.87.0
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets
+        with:
+          key: msrv-${{ hashFiles('flake.lock') }}
+      - run: nix develop .#msrv -c cargo check --all-targets
 
   clippy:
     runs-on: ubuntu-24.04
@@ -112,15 +115,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ${{ env.DEPS_APT }} libadwaita-1-dev
-      - uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          components: clippy
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all --all-targets -- -D warnings
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+      - run: nix develop -c cargo clippy --all --all-targets -- -D warnings
 
   rustfmt:
     runs-on: ubuntu-24.04
@@ -128,11 +128,24 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: nix develop -c bash -euc 'cargo fmt --all -- --check && ./contrib/check-rustfmt-fragments'
+
+  nix:
+    name: nix package & format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
         with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-      - run: ./contrib/check-rustfmt-fragments
+          show-progress: false
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Check flake formatting
+        run: nix fmt -- --check flake.nix
+      - name: Build and check the debug Nix package
+        run: nix flake check --print-build-logs --max-jobs 2 --cores 2
 
   internal-links:
     name: public docs do not link to docs/internal
@@ -143,31 +156,33 @@ jobs:
           show-progress: false
           # check-divergence diffs against the recorded niri base commit.
           fetch-depth: 0
-      - run: sudo apt-get update -y && sudo apt-get install -y ripgrep shellcheck
-      - run: shellcheck -S warning contrib/*.sh contrib/oracle-sweep resources/swayward-session
-      - run: ./contrib/test-dev-run.sh
-      - run: ./contrib/test-install-session.sh
-      - run: ./contrib/test-session-environment.sh
-      - run: ./contrib/check-internal-links
-      - run: python3 contrib/test-check-divergence.py
-      - run: python3 contrib/test-tap-count.py
-      - run: python3 contrib/test-targeted-oracle.py
-      - run: python3 contrib/test-oracle-sweep-diff.py
-      - run: python3 contrib/test-oracle-sweep.py
-      - run: ./contrib/fetch-oracle
-      - run: python3 contrib/test-i3-suite-summary.py
-      - run: ./contrib/check-divergence
-      - run: ./contrib/command-census --check
-      - run: ./contrib/coverage-report --unvendored
-      - run: ./contrib/coverage-report --check
-      - run: ./contrib/coverage-report --check-doc
-      - run: ./contrib/i3-suite-summary --check
-      - run: ./contrib/test-census --check-doc
-      - name: oracle's swayward i3 snapshot validates
-        run: |
-          oracle=.cache/sway-ipc-oracle
-          snapshot=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["snapshot"]["swayward"])' "$oracle/pins.toml")
-          "$oracle/contrib/coverage-report" "$oracle/i3/results/$snapshot.toml" --check
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: |
+          nix develop -c bash -euc '
+            shellcheck -S warning contrib/*.sh contrib/oracle-sweep resources/swayward-session
+            ./contrib/test-dev-run.sh
+            ./contrib/test-install-session.sh
+            ./contrib/test-session-environment.sh
+            ./contrib/check-internal-links
+            python3 contrib/test-check-divergence.py
+            python3 contrib/test-tap-count.py
+            python3 contrib/test-targeted-oracle.py
+            python3 contrib/test-oracle-sweep-diff.py
+            python3 contrib/test-oracle-sweep.py
+            ./contrib/fetch-oracle
+            python3 contrib/test-i3-suite-summary.py
+            ./contrib/check-divergence
+            ./contrib/command-census --check
+            ./contrib/coverage-report --unvendored
+            ./contrib/coverage-report --check
+            ./contrib/coverage-report --check-doc
+            ./contrib/i3-suite-summary --check
+            ./contrib/test-census --check-doc
+            oracle=.cache/sway-ipc-oracle
+            snapshot=$(python3 -c '\''import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["snapshot"]["swayward"])'\'' "$oracle/pins.toml")
+            "$oracle/contrib/coverage-report" "$oracle/i3/results/$snapshot.toml" --check
+          '
 
   release-consistency:
     name: release metadata agrees
@@ -176,7 +191,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - run: ./contrib/test-release-consistency
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: nix develop -c ./contrib/test-release-consistency
 
   sway-to-kdl:
     name: sway config translator
@@ -185,7 +202,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - run: python3 contrib/test-sway-to-kdl.py
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: nix develop -c python3 contrib/test-sway-to-kdl.py
 
   wiki-links:
     name: wiki links resolve
@@ -194,8 +213,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           show-progress: false
-      - run: python3 contrib/test-sync-github-wiki.py
-      - run: ./contrib/sync-github-wiki --check
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: nix develop -c bash -euc 'python3 contrib/test-sync-github-wiki.py && ./contrib/sync-github-wiki --check'
 
   fedora:
     name: fedora ${{ matrix.fedora }} build

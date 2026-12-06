@@ -1,13 +1,20 @@
-# Maintained by swayward-wm; adapted from niri's flake. CI: .github/workflows/nix.yml.
+# Maintained by swayward-wm; adapted from niri's flake. CI: .github/workflows/ci.yml.
 {
   description = "Swayward: An i3-compatible Wayland compositor based on niri.";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
     {
       self,
       nixpkgs,
+      rust-overlay,
     }:
     let
       revision = self.shortRev or self.dirtyShortRev or "unknown";
@@ -254,9 +261,10 @@
     in
     {
       checks = forAllSystems (system: {
-        # The debug build runs the sandbox-safe tests (see checkFlags); the release
-        # package is built without tests, exactly as `nix profile install` builds it.
-        inherit (self.packages.${system}) swayward swayward-debug;
+        # The debug build runs the sandbox-safe tests (see checkFlags); release
+        # `swayward` stays in `packages` so CI flake checks don't spend 40+ min
+        # on a full release build on every push.
+        inherit (self.packages.${system}) swayward-debug;
       });
 
       devShells = forAllSystems (
@@ -264,7 +272,16 @@
         let
           pkgs = nixpkgsFor.${system};
           rustfmt' = pkgs.rustfmt.override { asNightly = true; };
+          msrvRust = (pkgs.extend rust-overlay.overlays.default).rust-bin.stable."1.87.0".minimal;
           inherit (self.packages.${system}) swayward;
+          commonNativeBuildInputs = [
+            pkgs.rustPlatform.bindgenHook
+            pkgs.pkg-config
+            pkgs.wrapGAppsHook4 # For `swayward-visual-tests`
+          ];
+          commonBuildInputs = swayward.buildInputs ++ [
+            pkgs.libadwaita # For `swayward-visual-tests`
+          ];
         in
         {
           default = pkgs.mkShell {
@@ -274,19 +291,19 @@
                 cargo
                 clippy
                 cargo-insta
+                curl
+                git
+                perl
+                python3
+                ripgrep
+                shellcheck
                 ;
               inherit rustfmt';
+              inherit (pkgs.xorg) xkbcomp;
             };
 
-            nativeBuildInputs = [
-              pkgs.rustPlatform.bindgenHook
-              pkgs.pkg-config
-              pkgs.wrapGAppsHook4 # For `swayward-visual-tests`
-            ];
-
-            buildInputs = swayward.buildInputs ++ [
-              pkgs.libadwaita # For `swayward-visual-tests`
-            ];
+            nativeBuildInputs = commonNativeBuildInputs;
+            buildInputs = commonBuildInputs;
 
             env = {
               # WARN: Do not overwrite this variable in your shell!
@@ -296,6 +313,16 @@
               # This should only be set with `RUSTFLAGS="$RUSTFLAGS -C your-flags"`
               RUSTFLAGS = swayward.RUSTFLAGS;
             };
+          };
+
+          msrv = pkgs.mkShell {
+            packages = [
+              msrvRust
+              pkgs.git
+            ];
+            nativeBuildInputs = commonNativeBuildInputs;
+            buildInputs = commonBuildInputs;
+            env.RUSTFLAGS = swayward.RUSTFLAGS;
           };
         }
       );
