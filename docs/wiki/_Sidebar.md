@@ -55,6 +55,7 @@ and sway has no equivalent.
 * [Window effects](Window-Effects.md)
 * [Gesture configuration](Configuration:-Gestures.md)
 * [Recent windows](Configuration:-Recent-Windows.md)
+* [Windowed fullscreen](Fullscreen-and-Maximize#windowed-fullscreen)
 
 ## Scripting and IPC
 

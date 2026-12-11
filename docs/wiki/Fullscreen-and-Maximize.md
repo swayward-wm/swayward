@@ -43,8 +43,7 @@ Use `open-fullscreen true` to start a matching window fullscreen. Set it to
 
 ## Windowed fullscreen
 
-Windowed fullscreen tells the application that it is fullscreen without making
-its tile cover the output. This is useful for browser presentations that must
-hide their UI while remaining visible beside other windows.
+Windowed fullscreen (AKA "fake fullscreen") tells the application that it is fullscreen without making its tile cover the output. This is useful for screencasting presentations that must
+hide their UI while remaining visible beside other windows. It's also nice if you simply like the minimal fullscren look of an app but don't actually want it to take up the whole screen.
 
 The `toggle-windowed-fullscreen` action controls this state.
