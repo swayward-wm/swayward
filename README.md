@@ -139,6 +139,12 @@ swaywardmsg -t subscribe -m '["window"]'
 
 `swaywardmsg` ships with swayward; `swaymsg` works too if installed.
 
+To get a `swaymsg` command without installing the `sway` package, symlink it:
+`ln -s "$(command -v swaywardmsg)" ~/.local/bin/swaymsg`. Nix users can install
+the optional `swayward-swaymsg-shim` package instead (flake output
+`packages.<system>.swayward-swaymsg-shim`, also in `overlays.default`). It is
+separate so it never collides with `sway`'s own `swaymsg`.
+
 ### Screen sharing and portals
 
 swayward defaults to `xdg-desktop-portal-gnome` (GNOME window/monitor picker,
