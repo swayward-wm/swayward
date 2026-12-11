@@ -17,6 +17,8 @@ Check these differences before moving a session:
   and the i3 `open` command.
 - **Desktop integration differs.** Swayward defaults to the GNOME portal
   backend for its window picker and dynamic cast target.
+- **No swaymsg** Swayward ships `swaywardmsg` and is compatible with `swaymsg` but does not ship it. Symlinking `swaywardmsg` to the name `swaymsg` allows scripts expecting `swaymsg` to work.
+- **No swaynag** `swaynag` or a direct replacement is not included. [waysay](https://github.com/JoshMcguigan/waysay) is designed to be a drop-in replacement.
 
 The [source-cited decision ledger](https://github.com/swayward-wm/swayward/blob/main/docs/KNOWN_DEVIATIONS.md)
 covers exact command behavior, workspace rules, Xwayland boundaries, and the
