@@ -6,7 +6,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -81,7 +81,7 @@ fn run(args: &[&str], reply: Option<&str>, events: &[(u32, &str)]) -> (Output, D
         thread::sleep(Duration::from_millis(100));
     });
     let started = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_swaywardmsg"))
+    let child = Command::new(env!("CARGO_BIN_EXE_swaywardmsg"))
         .arg("-s")
         .arg(&path)
         .args(args)
@@ -90,18 +90,22 @@ fn run(args: &[&str], reply: Option<&str>, events: &[(u32, &str)]) -> (Output, D
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let output = wait_for_client(child, started);
+    let elapsed = started.elapsed();
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+    (output, elapsed)
+}
+
+fn wait_for_client(mut child: Child, started: Instant) -> Output {
     while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > DEADLINE {
+        if started.elapsed() >= DEADLINE {
             let _ = child.kill();
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    let output = child.wait_with_output().unwrap();
-    let elapsed = started.elapsed();
-    server.join().unwrap();
-    let _ = std::fs::remove_file(&path);
-    (output, elapsed)
+    child.wait_with_output().unwrap()
 }
 
 fn stdout(output: &Output) -> &str {
@@ -113,7 +117,8 @@ const VERSION: &str =
 
 #[test]
 fn message_types_are_case_insensitive() {
-    let (output, _) = run(&["-r", "-t", "GET_VERSION"], Some(VERSION), &[]);
+    let (output, received) = run_capture(&["-r", "-t", "GET_VERSION"], true, true);
+    assert_eq!(received, Some((7, String::new())));
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         stdout(&output),
@@ -241,6 +246,8 @@ fn run_capture(
                 }
             };
             stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(DEADLINE)).unwrap();
+            stream.set_write_timeout(Some(DEADLINE)).unwrap();
             let mut header = [0u8; 14];
             stream.read_exact(&mut header).unwrap();
             let len = u32::from_ne_bytes(header[6..10].try_into().unwrap());
@@ -268,17 +275,28 @@ fn run_capture(
     for arg in args {
         cmd.arg(arg.replace("{SOCK}", &path_str));
     }
-    let output = cmd
+    let started = Instant::now();
+    let child = cmd
         .env_remove("SWAYSOCK")
         .env_remove("I3SOCK")
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let output = wait_for_client(child, started);
 
     if let Some(stop) = stop {
         stop.store(true, Ordering::Relaxed);
     }
-    let received = server.and_then(|h| h.join().unwrap());
     let _ = std::fs::remove_file(&path);
+    let received = server.and_then(|server| {
+        let deadline = Instant::now() + DEADLINE;
+        while !server.is_finished() {
+            assert!(Instant::now() < deadline, "fake IPC server timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+        server.join().unwrap()
+    });
     (output, received)
 }
 

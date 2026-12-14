@@ -241,12 +241,12 @@ fn assert_state(fixture: &mut Fixture) {
 
     let mut serialized_windows = Vec::new();
     collect_window_ids(&tree, &mut serialized_windows);
-    let serialized_windows = serialized_windows.into_iter().collect::<HashSet<_>>();
     assert_eq!(
         serialized_windows.len(),
         swayward.layout.windows().count(),
         "every mapped window must appear exactly once in GET_TREE"
     );
+    let serialized_windows = serialized_windows.into_iter().collect::<HashSet<_>>();
     assert!(swayward.layout.windows().all(|(_, window)| {
         serialized_windows.contains(&crate::ipc::tree::window_id(window.id()))
     }));

@@ -16,7 +16,11 @@ pub(super) fn tap_failure_summary(stdout: &str, stderr: &str) -> String {
 pub(super) fn tap_skips(stdout: &str) -> Vec<&str> {
     stdout
         .lines()
-        .filter(|line| line.starts_with("ok ") && line.contains("# skip"))
+        .filter(|line| {
+            // A top-level zero plan skips the entire file, not just one assertion.
+            line.split([' ', '\t']).next() == Some("1..0")
+                || (line.starts_with("ok ") && line.contains("# skip"))
+        })
         .collect()
 }
 

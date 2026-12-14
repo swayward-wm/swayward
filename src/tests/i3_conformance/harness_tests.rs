@@ -160,6 +160,21 @@ pub(super) fn failure_diagnostics_name_assertions_and_non_tap_panics() {
 }
 
 #[test]
+fn green_file_cannot_skip_all_assertions() {
+    let tap = "1..0 # SKIP missing prerequisite";
+    let run = I3Run {
+        success: true,
+        stdout: format!("{tap}\n"),
+        stderr: String::new(),
+    };
+    assert_eq!(
+        verdict("file.t", true, &run),
+        Err(Verdict::GreenFileSkipped(vec![tap.to_owned()]))
+    );
+    assert_eq!(verdict("file.t", false, &run), Ok(()));
+}
+
+#[test]
 pub(super) fn rejection_allowlist_is_keyed_by_file_and_exact_command() {
     let stderr = "# swayward rejected `layout default`: error\n\
 # swayward rejected `[con_mark=__does_not_exist] focus`: error\n";
