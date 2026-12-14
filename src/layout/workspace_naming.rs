@@ -100,6 +100,14 @@ fn initial_workspace_name_from_action(action: &swayward_config::Action) -> Optio
     }
 }
 
+/// The name a workspace of this identity carries. A plain-numeric workspace
+/// stores no name (see [`sway_identity_from_name`]), but sway created it as
+/// that string and finds its config by it.
+pub(super) fn effective_workspace_name(name: Option<&str>, number: Option<i32>) -> Option<String> {
+    name.map(str::to_owned)
+        .or_else(|| number.map(|number| number.to_string()))
+}
+
 /// Free-function form of [`Layout::workspace_layout_config`], for the creation
 /// sites that already hold a mutable borrow of `self.monitor_set`.
 fn layout_config_for(
@@ -216,8 +224,12 @@ impl<W: LayoutElement> Layout<W> {
     pub(super) fn workspace_layout_config(
         &self,
         name: Option<&str>,
+        number: Option<i32>,
     ) -> Option<swayward_config::LayoutPart> {
-        layout_config_for(&self.workspace_configs, name)
+        layout_config_for(
+            &self.workspace_configs,
+            effective_workspace_name(name, number).as_deref(),
+        )
     }
 
     /// The output and index of the workspace `target` names, preferring a
@@ -334,7 +346,10 @@ impl<W: LayoutElement> Layout<W> {
         let monitor_idx = self
             .initial_monitor_for_workspace(&workspace_name)
             .ok_or_else(|| "cannot create a workspace without an output".to_owned())?;
-        let layout_config = layout_config_for(&self.workspace_configs, name.as_deref());
+        let layout_config = layout_config_for(
+            &self.workspace_configs,
+            effective_workspace_name(name.as_deref(), number).as_deref(),
+        );
         let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set else {
             return Err("cannot create a workspace without an output".into());
         };

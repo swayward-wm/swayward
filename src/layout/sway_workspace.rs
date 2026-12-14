@@ -90,7 +90,7 @@ impl<W: LayoutElement> Layout<W> {
 
     fn create_workspace_at(&mut self, output: &Output, index: usize) -> WorkspaceId {
         let (name, number) = self.next_free_workspace_identity();
-        let layout_config = self.workspace_layout_config(name.as_deref());
+        let layout_config = self.workspace_layout_config(name.as_deref(), number);
         let monitor = self.monitor_for_output_mut(output).unwrap();
         let id = monitor.add_sway_workspace_at(index, name, number, layout_config);
         monitor.sort_sway_workspaces();
@@ -615,7 +615,7 @@ impl<W: LayoutElement> Layout<W> {
             .and_then(|output| self.next_initial_workspace_name_for_output(Some(output)))
             .map(sway_identity_from_name)
             .unwrap_or_else(|| self.next_free_workspace_identity_for_output(old_output));
-        let layout_config = self.workspace_layout_config(identity.0.as_deref());
+        let layout_config = self.workspace_layout_config(identity.0.as_deref(), identity.1);
         (identity, layout_config)
     }
 

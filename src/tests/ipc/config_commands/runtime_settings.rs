@@ -280,6 +280,30 @@ fn workspace_gaps_apply_to_a_later_workspace_of_that_name() {
     assert_eq!(tiled_window_rects_on(&mut fixture, "plain")[0]["x"], 10);
 }
 
+/// A plain-numeric workspace keeps no stored name, but sway created it as
+/// that string and finds its config by it (`workspace_find_config`,
+/// sway/sway/tree/workspace.c:143-150), so `workspace 42 gaps inner 45`
+/// reaches workspace 42 when it is created.
+#[test]
+fn workspace_gaps_apply_to_a_later_numeric_workspace() {
+    let mut config = swayward_config::Config::default();
+    config.layout.gaps = 10.;
+    config.layout.border.off = true;
+    let mut fixture = Fixture::with_config(config);
+    fixture.add_output(1, (1280, 800));
+
+    assert!(crate::command::execute(fixture.niri_state(), "workspace 42 gaps inner 45")[0].success);
+
+    assert!(crate::command::execute(fixture.niri_state(), "workspace 42")[0].success);
+    add_two_tiled_windows(&mut fixture);
+    assert_eq!(tiled_window_rects_on(&mut fixture, "42")[0]["x"], 45);
+
+    // Another number still gets the global default.
+    assert!(crate::command::execute(fixture.niri_state(), "workspace 43")[0].success);
+    add_two_tiled_windows(&mut fixture);
+    assert_eq!(tiled_window_rects_on(&mut fixture, "43")[0]["x"], 10);
+}
+
 /// Sway finds a workspace config with strcmp (`workspace_find_config`,
 /// sway/sway/tree/workspace.c:143-150), so `Web` and `web` keep separate
 /// gaps. It also floors each set outer side at minus that config's inner gap
