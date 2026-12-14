@@ -150,8 +150,11 @@ for the parts that did not:
   setting given through both a connector name and a make-model-serial
   identifier is reported, as swayward uses only the first
   output block that matches an output.
-- **Window rules:** supported `for_window` effects with an `app_id` criterion
-  become `window-rule` blocks. Other criteria or commands are reported.
+- **Window rules:** supported `for_window` effects become `window-rule` blocks.
+  The `app_id`, `title`, `tiling`, `floating` and `urgent` criteria are
+  translated (both `urgent=oldest` and `urgent=latest` map to `is-urgent=true`,
+  without sway's urgency-order selection); other criteria, and `for_window`
+  commands with no window-rule equivalent, are reported.
 - **Seats:** `hide_cursor` and `xcursor_theme` on `seat *` or `seat seat0`
   become the `cursor` block, the later setting winning. Swayward has one seat,
   so other seat names and every other seat directive are reported, as is a

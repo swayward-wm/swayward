@@ -359,12 +359,13 @@ impl Data {
 
     /// Stores `logical_pos` exactly; `pos` is derived from it, never the reverse.
     ///
-    /// Sway never clamps a floating window's position. container_floating_move_to
-    /// translates to the requested coordinates with no bounds check
-    /// (`sway/sway/tree/container.c:1127-1159`), and the drag seatop feeds it raw
-    /// cursor coordinates (`sway/sway/input/seatop_move_floating.c:40`), so a window
-    /// dragged off the screen edge stays there. The only bounds-aware path centers
-    /// rather than clamps (`container_floating_resize_and_center`, :864-908).
+    /// Ordinary moves and drags in sway never clamp a floating window's position.
+    /// `container_floating_move_to` translates to the requested coordinates with no
+    /// bounds check (`sway/sway/tree/container.c:1113-1145`), and the drag seatop
+    /// feeds it raw cursor coordinates (`sway/sway/input/seatop_move_floating.c:40`),
+    /// so a window dragged off the screen edge stays there. Initial placement
+    /// centers rather than clamps (`container_floating_resize_and_center`, :850-894;
+    /// output remapping uses `floating_fix_coordinates`, :818-831).
     ///
     /// niri clamped here instead, keeping a Mutter-derived slice of every window
     /// on screen. That is the opposite rule, and it silently moved windows a sway
@@ -1790,7 +1791,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
     pub fn focus_parent(&mut self) -> bool {
         // The group root's parent is the workspace, not the tree's internal
         // root node, which is not a sway container (`focus_parent`,
-        // sway/commands/focus.c:355-367 via node_get_parent).
+        // sway/commands/focus.c:339-351 via node_get_parent).
         self.active_tree_entry_mut().is_some_and(|entry| {
             entry.tree.focus() != Some(entry.root) && entry.tree.focus_parent()
         })

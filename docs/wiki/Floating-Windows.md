@@ -23,7 +23,7 @@ The sway commands work as they do in sway:
 | `focus floating` / `focus tiling` | focus a specific layer |
 | `sticky enable` | keep a floating window visible across workspaces |
 | `move position <x> <y>` | place it, in pixels or `ppt` |
-| `move absolute position <x> <y>` | place it in output coordinates |
+| `move absolute position <x> <y>` | place it in global layout coordinates |
 | `move position center` | centre it |
 | `resize set <w> <h>` | size it |
 

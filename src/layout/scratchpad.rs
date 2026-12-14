@@ -6,7 +6,7 @@ use super::*;
 /// the toplevel container it hides as a scratchpad container
 /// (sway/tree/root.c:98-123), so the descendants of a hidden group are not
 /// themselves hidden (`container_is_scratchpad_hidden`,
-/// sway/tree/container.c:1696-1698).
+/// sway/tree/container.c:1639-1641).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScratchpadPlace {
     /// A hidden scratchpad container: a hidden view or a hidden group's root.
@@ -116,9 +116,9 @@ impl<W: LayoutElement> Layout<W> {
         let removed = self.scratchpad_trees.remove(index)?;
         let workspace = self.workspace_mut(workspace)?;
         let root = workspace.add_floating_tree(removed, true);
-        // root_scratchpad_show focuses seat_get_focus_inactive(con), the
-        // group's most recently focused view, even when the group itself was
-        // focused when it was hidden (sway/tree/root.c:185-186).
+        // root_scratchpad_show focuses seat_get_focus_inactive(seat, con)
+        // (sway/tree/root.c:198), so focus descends into the group even when
+        // the group itself was focused when hidden; swayward selects a leaf.
         workspace.focus_floating_tree_view(root);
         Some(shown)
     }
@@ -377,7 +377,7 @@ impl<W: LayoutElement> Layout<W> {
     /// Appends `window` to the scratchpad order, or moves it to the end if it
     /// is already there. Sway appends a new scratchpad container and moves a
     /// hidden one to the end (`root_scratchpad_add_container`,
-    /// `root_scratchpad_hide`, sway/tree/root.c:123,227).
+    /// `root_scratchpad_hide`, sway/tree/root.c:123,230).
     fn push_scratchpad_window(&mut self, window: W::Id) {
         self.scratchpad_windows.retain(|id| id != &window);
         self.scratchpad_windows.push(window);

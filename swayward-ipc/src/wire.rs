@@ -1,8 +1,10 @@
 //! Framing for sway's IPC protocol.
 //!
 //! A frame contains the six-byte [`MAGIC`], a native-endian `u32` payload length, a native-endian
-//! `u32` message type, and the payload bytes. This matches sway's `ipc_header` layout
-//! (`sway/include/ipc.h:47-51`). Event types set the high bit, so use [`decode_header_raw`] for an
+//! `u32` message type, and the payload bytes. This matches sway's framing, which writes the magic,
+//! the payload length and the payload type in that order over a `IPC_HEADER_SIZE` buffer
+//! (`sway/sway/ipc-server.c:40-42,941-943`, `sway/common/ipc-client.c:11-13`). Event types set the
+//! high bit, so use [`decode_header_raw`] for an
 //! event stream.
 
 use std::error::Error;
