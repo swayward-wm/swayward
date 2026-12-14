@@ -196,7 +196,7 @@ impl<W: LayoutElement> Layout<W> {
                 .iter()
                 .position(|removed| removed.contains_window(&shown))
             {
-                let active_workspace = self.active_workspace()?.id();
+                let active_workspace = self.prepare_active_workspace_for_scratchpad_show()?;
                 return self.show_scratchpad_tree(index, active_workspace);
             }
             target_index = self
@@ -355,6 +355,21 @@ impl<W: LayoutElement> Layout<W> {
         self.scratchpad_trees
             .iter()
             .map(|removed| (removed.ipc_tree(), removed.is_sticky()))
+    }
+
+    /// Every window below a node in a hidden scratchpad group.
+    pub fn hidden_scratchpad_node_windows(&self, node: NodeId) -> Option<Vec<W::Id>> {
+        let tree = &self
+            .scratchpad_trees
+            .iter()
+            .find(|group| group.tree.contains(node))?
+            .tree;
+        Some(
+            tree.windows()
+                .filter(|(leaf, _)| tree.contains_node(node, *leaf))
+                .map(|(_, window)| window.id().clone())
+                .collect(),
+        )
     }
 
     /// Every node of each hidden scratchpad group, with one of its windows.

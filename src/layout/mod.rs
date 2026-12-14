@@ -115,7 +115,7 @@ swayward_render_elements! {
 pub type LayoutElementRenderSnapshot =
     RenderSnapshot<BakedBuffer<TextureBuffer<GlesTexture>>, BakedBuffer<SolidColorBuffer>>;
 
-type NodeRemap = Vec<(tiling_tree::NodeId, tiling_tree::NodeId)>;
+pub(crate) type NodeRemap = Vec<(tiling_tree::NodeId, tiling_tree::NodeId)>;
 
 pub(crate) struct SwapRemap {
     pub(crate) first: NodeRemap,

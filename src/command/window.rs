@@ -338,16 +338,17 @@ fn set_window_floating(state: &mut State, window: &smithay::desktop::Window, mod
     layout.arrange_sway_workspace_of(window);
 }
 
-pub(super) fn kill(state: &mut State, target: CommandTarget) -> Result<(), CommandOutcome> {
-    let targets = match target {
-        CommandTarget::Window(target) => vec![target.get()],
-        // Sway closes every view in the container, a floating group
-        // included (`cmd_kill`, sway/commands/kill.c:15-31).
-        CommandTarget::Container(workspace, node) => {
-            let windows = state
-                .swayward
-                .layout
-                .container_windows(workspace, node)
+pub(super) fn kill(state: &mut State, subject: Subject) -> Result<(), CommandOutcome> {
+    let targets = match subject {
+        Subject::View(target) => vec![target.get()],
+        // Sway closes every view below the matched container, including
+        // splits in the hidden scratchpad (`cmd_kill`, sway/commands/kill.c:15-31).
+        Subject::Container(node) => {
+            let layout = &state.swayward.layout;
+            let windows = layout
+                .workspace_containing_node(node)
+                .and_then(|workspace| layout.container_windows(workspace, node))
+                .or_else(|| layout.hidden_scratchpad_node_windows(node))
                 .ok_or_else(|| failure("No matching node."))?;
             state
                 .swayward
@@ -841,7 +842,7 @@ pub(super) fn kill_focused(state: &mut State) -> super::HandlerResult {
             state.do_action(Action::CloseWindowById(window), false);
         }
     } else if let Some(target) = super::targeted::focused_target(state) {
-        kill(state, target)?;
+        kill(state, target.into())?;
     }
     Ok(None)
 }

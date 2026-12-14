@@ -716,6 +716,48 @@ fn scratchpad_show_disables_target_workspace_and_global_fullscreen() {
 }
 
 #[test]
+fn scratchpad_show_moving_a_shown_group_clears_destination_fullscreen() {
+    let (mut f, _) = ipc_fixture();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    run_scratchpad_commands(&mut f, &["workspace one", "splith"]);
+    map_scratchpad_test_window(&mut f, client, "pad-1");
+    map_scratchpad_test_window(&mut f, client, "pad-2");
+    run_scratchpad_commands(
+        &mut f,
+        &[
+            "focus parent",
+            "move scratchpad",
+            "scratchpad show",
+            "workspace two",
+        ],
+    );
+    map_scratchpad_test_window(&mut f, client, "fullscreen");
+    run_scratchpad_commands(&mut f, &["fullscreen enable"]);
+    let fullscreen_mode = |tree: &Value| {
+        find_json_node_with_app_id(tree, "fullscreen").unwrap()["fullscreen_mode"].clone()
+    };
+    assert_eq!(fullscreen_mode(&get_tree(&mut f)), 1);
+
+    run_scratchpad_commands(&mut f, &["scratchpad show"]);
+    let tree = get_tree(&mut f);
+    assert_eq!(fullscreen_mode(&tree), 0);
+    let destination = tree["nodes"][1]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ws| ws["name"] == "two")
+        .unwrap();
+    let group = &destination["floating_nodes"][0];
+    for app_id in ["pad-1", "pad-2"] {
+        assert!(
+            find_json_node_with_app_id(group, app_id).is_some(),
+            "{group:#}"
+        );
+    }
+}
+
+#[test]
 fn scratchpad_show_toggles_the_only_window() {
     let (mut f, socket) = ipc_fixture();
     f.add_output(1, (1920, 1080));

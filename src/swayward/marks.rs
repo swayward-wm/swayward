@@ -24,19 +24,17 @@ impl Swayward {
         }
     }
 
-    pub fn remap_container_marks(
-        &mut self,
-        remapped: impl IntoIterator<
-            Item = (
-                crate::layout::tiling_tree::NodeId,
-                crate::layout::tiling_tree::NodeId,
-            ),
-        >,
-    ) {
+    pub(crate) fn remap_container_marks(&mut self, remapped: crate::layout::NodeRemap) {
+        if remapped.is_empty() {
+            return;
+        }
         let moved = remapped
-            .into_iter()
-            .filter_map(|(old, new)| Some((new, self.marks_by_container.remove(&old)?)))
+            .iter()
+            .filter_map(|&(old, new)| Some((new, self.marks_by_container.remove(&old)?)))
             .collect::<Vec<_>>();
+        if let Some(batches) = &mut self.command_node_remaps {
+            batches.push(remapped);
+        }
         for (new, marks) in moved {
             self.marks_by_container
                 .entry(new)

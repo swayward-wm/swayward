@@ -14,6 +14,8 @@ use crate::swayward::State;
 
 pub fn execute(state: &mut State, input: &str) -> Vec<CommandOutcome> {
     state.ipc_begin_workspace_transaction();
+    let outermost = state.swayward.command_node_remaps.is_none();
+    state.swayward.command_node_remaps.get_or_insert_default();
     // Sway expands variables before dispatch, for every argument except the
     // name being defined by `set` (`sway/sway/commands.c:283-285`). This is the
     // single choke point for both IPC commands and key bindings, matching
@@ -85,6 +87,9 @@ pub fn execute(state: &mut State, input: &str) -> Vec<CommandOutcome> {
     // floating group back at the output box (sway/tree/arrange.c:310-316).
     state.swayward.layout.sync_floating_arranges();
     state.ipc_commit_workspace_transaction();
+    if outermost {
+        state.swayward.command_node_remaps = None;
+    }
     outcomes
 }
 
@@ -291,18 +296,25 @@ fn run_focused(state: &mut State, command: Command) -> super::HandlerResult {
 fn execute_one(
     state: &mut State,
     parsed: ParsedCommand,
-    retained_targets: &mut Option<Vec<Match>>,
+    retained_targets: &mut Option<(usize, Vec<Match>)>,
 ) -> CommandOutcome {
-    let targets = match parsed.criteria.as_deref() {
+    let (remap_start, targets) = match parsed.criteria.as_deref() {
         Some(raw) => match criteria::Criteria::parse(raw, focused_con_id(state)) {
             Ok(criteria) => retained_targets
-                .get_or_insert_with(|| matching_targets(state, &criteria))
+                .get_or_insert_with(|| {
+                    let remap_start = state
+                        .swayward
+                        .command_node_remaps
+                        .as_ref()
+                        .map_or(0, Vec::len);
+                    (remap_start, matching_targets(state, &criteria))
+                })
                 .clone(),
             // Sway parses criteria per command and answers a failed parse
             // with CMD_INVALID (`sway/sway/commands.c:236-242`).
             Err(error) => return swayward_ipc::command::parse_error(error),
         },
-        None => Vec::new(),
+        None => (0, Vec::new()),
     };
     if parsed.criteria.is_some() {
         if targets.is_empty() {
@@ -322,34 +334,24 @@ fn execute_one(
         if let Command::SetLayoutOption(option) = &parsed.command {
             return for_each_match(targets, |_| execute_global_setting(state, option));
         }
-        if let Command::Unmark(identifier) = &parsed.command {
-            for found in targets {
-                unmark_target(state, found.target, identifier.as_deref());
-            }
-            return success();
-        }
         // Sway's handlers move seat focus as they run, so the focus a match leaves behind is
         // already on the seat stack when the next match runs: after `move` refocuses the old
         // workspace (sway/commands/move.c:598-608) that view ranks as recently focused even
         // if the next match moves it too.
         return for_each_match(targets, |found| {
-            let outcome = match &parsed.command {
-                Command::Floating(mode) => match window::floating(state, found.subject(), *mode) {
-                    Ok(()) => {
-                        state.ipc_refresh_layout();
-                        success()
-                    }
-                    Err(outcome) => outcome,
-                },
-                command => {
-                    let arrange = super::arrange::before(state, command, Some(found.target));
-                    let outcome = execute_targeted(state, command, found.target);
-                    if let Some(arrange) = arrange.filter(|_| outcome.success) {
-                        super::arrange::after(state, arrange);
-                    }
-                    outcome
-                }
+            let Some(found) = found.resolve(state, remap_start) else {
+                return failure("No matching node.");
             };
+            if let Command::Unmark(identifier) = &parsed.command {
+                unmark_target(state, found.target, identifier.as_deref());
+                return success();
+            }
+            let command = &parsed.command;
+            let arrange = super::arrange::before(state, command, Some(found.target));
+            let outcome = execute_targeted(state, command, found);
+            if let Some(arrange) = arrange.filter(|_| outcome.success) {
+                super::arrange::after(state, arrange);
+            }
             state.update_keyboard_focus();
             outcome
         });

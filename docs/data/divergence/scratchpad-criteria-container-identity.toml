@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/layout/mod.rs", "src/swayward.rs"]
+what = "track container ID remaps during a Sway command list."
+why = "a criteria comma list retains its matched containers (sway/commands.c:240-262), even when a workspace move reuses a different layout node ID."
