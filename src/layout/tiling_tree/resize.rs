@@ -20,7 +20,6 @@ impl<W: LayoutElement> TilingTree<W> {
         if changed {
             self.arrange_after_resize(&old, first);
             self.interactive_resize = None;
-            self.animate_geometry_changes(old, None);
         }
         changed
     }
@@ -538,7 +537,6 @@ impl<W: LayoutElement> TilingTree<W> {
             return false;
         }
         let axes = resize.axes.clone();
-        let old = self.compute_geometry();
         let mut changed = false;
         for axis in axes {
             let moved = if axis.horizontal { delta.x } else { delta.y };
@@ -559,9 +557,6 @@ impl<W: LayoutElement> TilingTree<W> {
                 debug_assert!((current_second - change - target_second).abs() <= 1e-6);
                 changed = true;
             }
-        }
-        if changed {
-            self.animate_geometry_changes(old, None);
         }
         changed
     }
@@ -844,7 +839,6 @@ impl<W: LayoutElement> TilingTree<W> {
         self.arrange_after_resize(&old, target);
         self.interactive_resize = None;
         self.request_window_sizes();
-        self.animate_geometry_changes(old, None);
         true
     }
 
