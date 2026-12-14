@@ -91,7 +91,59 @@ enum Invocation {
     Execute(Options),
 }
 
-fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, String> {
+#[derive(Debug, PartialEq)]
+struct ParseError {
+    message: String,
+    quiet: bool,
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+#[cfg(test)]
+impl PartialEq<&str> for ParseError {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
+}
+
+const LONG_OPTIONS: &[(&str, &str, bool)] = &[
+    ("type", "t", true),
+    ("socket", "s", true),
+    ("help", "h", false),
+    ("version", "v", false),
+    ("raw", "r", false),
+    ("pretty", "p", false),
+    ("quiet", "q", false),
+    ("monitor", "m", false),
+];
+
+fn match_long_option(name: &str, has_value: bool) -> Option<&'static str> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut matched = None;
+    for &(long, flag, takes_value) in LONG_OPTIONS {
+        if long == name {
+            return (!has_value || takes_value).then_some(flag);
+        }
+        if long.starts_with(name) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some((flag, takes_value));
+        }
+    }
+    let (flag, takes_value) = matched?;
+    (!has_value || takes_value).then_some(flag)
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, ParseError> {
     let mut kind = "run_command".to_owned();
     let mut socket = None;
     let mut raw = false;
@@ -102,28 +154,68 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, Stri
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(Invocation::Help),
-            "-v" | "--version" => return Ok(Invocation::Version),
-            "-t" | "--type" => kind = args.next().ok_or("--type needs a value")?,
-            "-s" | "--socket" => socket = Some(args.next().ok_or("--socket needs a value")?),
-            // The later of -r and -p wins, as in swaymsg's getopt loop
-            // (`sway/swaymsg/main.c:484-492`).
-            "-r" | "--raw" => (raw, pretty) = (true, false),
-            "-p" | "--pretty" => (raw, pretty) = (false, true),
-            "-q" | "--quiet" => quiet = true,
-            "-m" | "--monitor" => monitor = true,
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("unknown option: {other}"));
+        if arg == "--" {
+            rest.extend(args);
+            break;
+        }
+
+        let err = |message: String, quiet: bool| ParseError { message, quiet };
+        let (flags, value) = if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            let Some(flag) = match_long_option(name, value.is_some()) else {
+                return Err(err(format!("unknown option: {arg}"), quiet));
+            };
+            (flag, value)
+        } else if let Some(short) = arg.strip_prefix('-').filter(|short| !short.is_empty()) {
+            (short, None)
+        } else {
+            rest.push(arg);
+            continue;
+        };
+
+        let mut flags = flags.chars();
+        while let Some(flag) = flags.next() {
+            match flag {
+                'h' => return Ok(Invocation::Help),
+                'v' => return Ok(Invocation::Version),
+                // The later of -r and -p wins (`sway/swaymsg/main.c:484-492`).
+                'r' => (raw, pretty) = (true, false),
+                'p' => (raw, pretty) = (false, true),
+                'q' => quiet = true,
+                'm' => monitor = true,
+                't' | 's' => {
+                    // A required argument ends a cluster, consuming its suffix
+                    // or the next argv entry even if it starts with a dash.
+                    let suffix = flags.as_str();
+                    let value = value
+                        .or((!suffix.is_empty()).then_some(suffix))
+                        .map(str::to_owned)
+                        .or_else(|| args.next());
+                    if flag == 't' {
+                        kind = value.ok_or_else(|| err("--type needs a value".into(), quiet))?;
+                    } else {
+                        socket =
+                            Some(value.ok_or_else(|| err("--socket needs a value".into(), quiet))?);
+                    }
+                    break;
+                }
+                _ => return Err(err(format!("unknown option: {arg}"), quiet)),
             }
-            other => rest.push(other.to_owned()),
         }
     }
 
-    let msg_type = message_type(&kind).ok_or_else(|| format!("unknown message type: {kind}"))?;
+    let msg_type = message_type(&kind).ok_or_else(|| ParseError {
+        message: format!("unknown message type: {kind}"),
+        quiet,
+    })?;
     if monitor && msg_type != MessageType::Subscribe {
         // `sway/swaymsg/main.c:566-571`.
-        return Err("monitor can only be used with -t subscribe".into());
+        return Err(ParseError {
+            message: "monitor can only be used with -t subscribe".into(),
+            quiet,
+        });
     }
     Ok(Invocation::Execute(Options {
         msg_type,
@@ -230,8 +322,11 @@ fn print_events(
     }
 }
 
-fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let invocation = parse_args(std::env::args().skip(1))?;
+fn run() -> Result<ExitCode, (Box<dyn std::error::Error>, bool)> {
+    let invocation = parse_args(std::env::args().skip(1)).map_err(|err| {
+        let quiet = err.quiet;
+        (Box::new(err) as Box<dyn std::error::Error>, quiet)
+    })?;
     let options = match invocation {
         Invocation::Help => {
             print!("{USAGE}");
@@ -244,12 +339,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Invocation::Execute(options) => options,
     };
 
-    let (mut sock, code, raw) = execute_once(&options)?;
+    let quiet = options.quiet;
+    let (mut sock, code, raw) = execute_once(&options).map_err(|err| (err, quiet))?;
     if code != ExitCode::SUCCESS {
         return Ok(code);
     }
     if options.msg_type == MessageType::Subscribe {
-        return print_events(&mut sock, options.quiet, raw, options.monitor);
+        return print_events(&mut sock, quiet, raw, options.monitor).map_err(|err| (err, quiet));
     }
     Ok(code)
 }
@@ -257,8 +353,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
-        Err(err) => {
-            if !std::env::args().any(|arg| matches!(arg.as_str(), "-q" | "--quiet")) {
+        Err((err, quiet)) => {
+            if !quiet {
                 eprintln!("swaywardmsg: {err}");
             }
             ExitCode::FAILURE
@@ -269,6 +365,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[track_caller]
+    fn options(args: &[&str]) -> Options {
+        let Invocation::Execute(options) =
+            parse_args(args.iter().copied().map(str::to_owned)).unwrap()
+        else {
+            panic!("expected executable options for {args:?}");
+        };
+        options
+    }
 
     #[test]
     fn parse_args_preserves_command_joining_and_flags() {
@@ -293,6 +399,143 @@ mod tests {
         assert_eq!(options.socket.as_deref(), Some("/socket"));
         assert!(options.pretty);
         assert_eq!(options.payload, "workspace 3");
+    }
+
+    #[test]
+    fn parse_args_stops_at_double_dash() {
+        let options = options(&["-", "-r", "before", "--", "-p", "--help", "--", "-"]);
+
+        assert!(options.raw && !options.pretty);
+        assert_eq!(options.payload, "- before -p --help -- -");
+    }
+
+    #[test]
+    fn parse_args_accepts_attached_option_values() {
+        for args in [
+            ["--type=get_tree", "--socket=/tmp/s"],
+            ["-tget_tree", "-s/tmp/s"],
+        ] {
+            let options = options(&args);
+            assert_eq!(options.msg_type, MessageType::GetTree, "{args:?}");
+            assert_eq!(options.socket.as_deref(), Some("/tmp/s"), "{args:?}");
+            assert!(options.payload.is_empty(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parse_args_distinguishes_empty_long_values_from_missing_values() {
+        let options = options(&["--socket=", "payload"]);
+        assert_eq!(options.socket.as_deref(), Some(""));
+        assert_eq!(options.payload, "payload");
+        assert_eq!(
+            parse_args(["--type="].map(str::to_owned)).unwrap_err(),
+            "unknown message type: "
+        );
+        assert_eq!(
+            parse_args(["--raw=yes"].map(str::to_owned)).unwrap_err(),
+            "unknown option: --raw=yes"
+        );
+    }
+
+    #[test]
+    fn parse_args_scans_short_output_flags_in_order() {
+        for (cluster, raw) in [
+            ("-rq", true),
+            ("-pq", false),
+            ("-rpq", false),
+            ("-prq", true),
+        ] {
+            let options = options(&[cluster]);
+            assert!(options.quiet, "{cluster}");
+            assert_eq!((options.raw, options.pretty), (raw, !raw), "{cluster}");
+        }
+    }
+
+    #[test]
+    fn parse_args_handles_message_types_in_short_clusters() {
+        for args in [["-rm", "-tsubscribe"], ["-rmt", "subscribe"]] {
+            let options = options(&args);
+            assert!(options.raw && options.monitor, "{args:?}");
+            assert_eq!(options.msg_type, MessageType::Subscribe, "{args:?}");
+        }
+        let options = options(&["-rqtget_tree"]);
+        assert!(options.raw && options.quiet);
+        assert_eq!(options.msg_type, MessageType::GetTree);
+        assert_eq!(
+            parse_args(["-rm"].map(str::to_owned)).unwrap_err(),
+            "monitor can only be used with -t subscribe"
+        );
+    }
+
+    #[test]
+    fn parse_args_short_cluster_actions_take_effect_at_their_position() {
+        assert_eq!(
+            parse_args(["-rhz", "--unknown"].map(str::to_owned)).unwrap(),
+            Invocation::Help
+        );
+        assert_eq!(
+            parse_args(["-qvh"].map(str::to_owned)).unwrap(),
+            Invocation::Version
+        );
+        assert_eq!(
+            parse_args(["-rzv"].map(str::to_owned)).unwrap_err(),
+            "unknown option: -rzv"
+        );
+    }
+
+    #[test]
+    fn parse_args_short_cluster_required_values_consume_the_next_argument() {
+        let options = options(&["-qs", "--", "-r"]);
+        assert_eq!(options.socket.as_deref(), Some("--"));
+        assert!(options.quiet && options.raw);
+        assert!(options.payload.is_empty());
+        assert_eq!(
+            parse_args(["-rmt"].map(str::to_owned)).unwrap_err(),
+            "--type needs a value"
+        );
+        assert_eq!(
+            parse_args(["-qtv"].map(str::to_owned)).unwrap_err(),
+            "unknown message type: v"
+        );
+    }
+
+    #[test]
+    fn parse_args_tracks_quiet_across_clusters_and_double_dash() {
+        let err = parse_args(["-qtv"].map(str::to_owned)).unwrap_err();
+        assert_eq!(err, "unknown message type: v");
+        assert!(err.quiet);
+
+        let err = parse_args(["--unknown", "-q"].map(str::to_owned)).unwrap_err();
+        assert!(!err.quiet);
+
+        let opts = options(&["--", "-q"]);
+        assert!(!opts.quiet);
+        assert_eq!(opts.payload, "-q");
+    }
+
+    #[test]
+    fn parse_args_accepts_unique_long_option_prefixes() {
+        let opts = options(&["--ty=get_tree", "--so=/tmp/s", "--q"]);
+        assert_eq!(opts.msg_type, MessageType::GetTree);
+        assert_eq!(opts.socket.as_deref(), Some("/tmp/s"));
+        assert!(opts.quiet);
+
+        let opts = options(&["--mon", "--ty", "subscribe", "[\"window\"]"]);
+        assert!(opts.monitor);
+        assert_eq!(opts.msg_type, MessageType::Subscribe);
+        assert_eq!(opts.payload, "[\"window\"]");
+    }
+
+    #[test]
+    fn parse_args_handles_multibyte_utf8_in_short_clusters_without_panicking() {
+        assert_eq!(
+            parse_args(["-rä"].map(str::to_owned)).unwrap_err(),
+            "unknown option: -rä"
+        );
+        assert_eq!(
+            parse_args(["-täödel"].map(str::to_owned)).unwrap_err(),
+            "unknown message type: äödel"
+        );
     }
 
     #[test]

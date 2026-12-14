@@ -209,3 +209,358 @@ fn version_prints_the_swayward_version_without_connecting() {
         )));
     }
 }
+
+/// Run `swaywardmsg` against a one-connection fake IPC server that records the
+/// received `(msg_type, payload)` frame. Any `"{SOCK}"` entry in `args` is
+/// replaced with the temp socket path; if `pass_socket_flag` is true, `-s <path>`
+/// is prepended automatically.
+fn run_capture(
+    args: &[&str],
+    pass_socket_flag: bool,
+    with_server: bool,
+) -> (Output, Option<(u32, String)>) {
+    let path = socket_path();
+    let path_str = path.to_str().unwrap().to_owned();
+    let (server, stop) = if with_server {
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let handle = thread::spawn(move || {
+            let started = Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stop_flag.load(Ordering::Relaxed) || started.elapsed() > DEADLINE {
+                            return None;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut header = [0u8; 14];
+            stream.read_exact(&mut header).unwrap();
+            let len = u32::from_ne_bytes(header[6..10].try_into().unwrap());
+            let msg_type = u32::from_ne_bytes(header[10..14].try_into().unwrap());
+            let mut body = vec![0u8; len as usize];
+            stream.read_exact(&mut body).unwrap();
+            let payload = String::from_utf8(body).unwrap();
+            let reply = if msg_type == 7 {
+                VERSION
+            } else {
+                r#"[{"success": true}]"#
+            };
+            stream.write_all(&frame(msg_type, reply)).unwrap();
+            Some((msg_type, payload))
+        });
+        (Some(handle), Some(stop))
+    } else {
+        (None, None)
+    };
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_swaywardmsg"));
+    if pass_socket_flag {
+        cmd.arg("-s").arg(&path);
+    }
+    for arg in args {
+        cmd.arg(arg.replace("{SOCK}", &path_str));
+    }
+    let output = cmd
+        .env_remove("SWAYSOCK")
+        .env_remove("I3SOCK")
+        .output()
+        .unwrap();
+
+    if let Some(stop) = stop {
+        stop.store(true, Ordering::Relaxed);
+    }
+    let received = server.and_then(|h| h.join().unwrap());
+    let _ = std::fs::remove_file(&path);
+    (output, received)
+}
+
+const VERSION_JSON: &str = "{\n  \"human_readable\": \"1.12-oracle\",\n  \"major\": 1,\n  \
+                            \"loaded_config_file_name\": \"\\/c\"\n}\n";
+const VERSION_PRETTY: &str = "sway version 1.12-oracle\n";
+const CMD_JSON: &str = "[\n  {\n    \"success\": true\n  }\n]\n";
+
+#[test]
+fn cli_option_forms_match_swaymsg_1_12_goldens() {
+    // Each row was captured directly from `swaymsg version 1.12` against the
+    // same fake IPC server (exit code, received frame, stdout, stderr emptiness).
+    struct Golden {
+        name: &'static str,
+        args: &'static [&'static str],
+        pass_socket_flag: bool,
+        with_server: bool,
+        code: i32,
+        received: Option<(u32, &'static str)>,
+        stdout: &'static str,
+        stderr_empty: bool,
+    }
+
+    const GOLDENS: &[Golden] = &[
+        Golden {
+            name: "double_dash_payload",
+            args: &["-", "-r", "before", "--", "-p", "--help", "--", "-"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((0, "- before -p --help -- -")),
+            stdout: CMD_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "double_dash_twice",
+            args: &["a", "--", "b", "--", "c"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((0, "a b -- c")),
+            stdout: CMD_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "double_dash_dash_q_payload",
+            args: &["--", "-q"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((0, "-q")),
+            stdout: CMD_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "long_equals_type",
+            args: &["-r", "--type=get_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: VERSION_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "long_equals_socket",
+            args: &["-r", "--socket={SOCK}", "--type=get_version"],
+            pass_socket_flag: false,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: VERSION_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "long_prefix_type_eq",
+            args: &["-r", "--ty=get_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: VERSION_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "long_prefix_type_sep",
+            args: &["-r", "--ty", "get_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: VERSION_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "long_prefix_socket_eq",
+            args: &["-r", "--so={SOCK}", "-t", "get_version"],
+            pass_socket_flag: false,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: VERSION_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "long_prefix_quiet",
+            args: &["--q", "-t", "get_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: "",
+            stderr_empty: true,
+        },
+        Golden {
+            name: "short_attached_type",
+            args: &["-r", "-tget_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: VERSION_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "short_attached_socket",
+            args: &["-r", "-s{SOCK}", "-tget_version"],
+            pass_socket_flag: false,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: VERSION_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "cluster_rq",
+            args: &["-rq", "-tget_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: "",
+            stderr_empty: true,
+        },
+        Golden {
+            name: "cluster_rp_pretty_wins",
+            args: &["-rp", "-tget_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: VERSION_PRETTY,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "cluster_pr_raw_wins",
+            args: &["-pr", "-tget_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: VERSION_JSON,
+            stderr_empty: true,
+        },
+        Golden {
+            name: "cluster_rqt_attached",
+            args: &["-rqtget_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: "",
+            stderr_empty: true,
+        },
+        Golden {
+            name: "cluster_qs_consumes_socket_next",
+            args: &["-qs", "{SOCK}", "-t", "get_version"],
+            pass_socket_flag: false,
+            with_server: true,
+            code: 0,
+            received: Some((7, "")),
+            stdout: "",
+            stderr_empty: true,
+        },
+        Golden {
+            name: "err_quiet_cluster_silent",
+            args: &["-qtv"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 1,
+            received: None,
+            stdout: "",
+            stderr_empty: true,
+        },
+        Golden {
+            name: "err_nonquiet_cluster_prints",
+            args: &["-tv"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 1,
+            received: None,
+            stdout: "",
+            stderr_empty: false,
+        },
+        Golden {
+            name: "err_double_dash_q_prints_when_no_socket",
+            args: &["--", "-q"],
+            pass_socket_flag: false,
+            with_server: false,
+            code: 1,
+            received: None,
+            stdout: "",
+            stderr_empty: false,
+        },
+        Golden {
+            name: "err_long_bool_with_value",
+            args: &["--raw=yes"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 1,
+            received: None,
+            stdout: "",
+            stderr_empty: false,
+        },
+        Golden {
+            name: "err_unknown_long",
+            args: &["--unknown"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 1,
+            received: None,
+            stdout: "",
+            stderr_empty: false,
+        },
+        Golden {
+            name: "err_utf8_cluster_flag",
+            args: &["-rä"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 1,
+            received: None,
+            stdout: "",
+            stderr_empty: false,
+        },
+        Golden {
+            name: "err_utf8_attached_type",
+            args: &["-täödel"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 1,
+            received: None,
+            stdout: "",
+            stderr_empty: false,
+        },
+        Golden {
+            name: "err_monitor_without_subscribe",
+            args: &["-rm", "-tget_version"],
+            pass_socket_flag: true,
+            with_server: true,
+            code: 1,
+            received: None,
+            stdout: "",
+            stderr_empty: false,
+        },
+    ];
+
+    for g in GOLDENS {
+        let (output, received) = run_capture(g.args, g.pass_socket_flag, g.with_server);
+        assert_eq!(output.status.code(), Some(g.code), "{}: {output:?}", g.name);
+        assert_eq!(
+            received.as_ref().map(|(t, p)| (*t, p.as_str())),
+            g.received,
+            "{}",
+            g.name
+        );
+        assert_eq!(stdout(&output), g.stdout, "{}", g.name);
+        assert_eq!(
+            output.stderr.is_empty(),
+            g.stderr_empty,
+            "{}: stderr={:?}",
+            g.name,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
