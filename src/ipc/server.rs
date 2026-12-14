@@ -200,6 +200,30 @@ impl IpcServer {
     }
 }
 
+/// Append `bytes` to `out` escaped the way json-c escapes a string, which is
+/// how sway writes a tick payload and a command error it builds from client
+/// bytes (`json-c/json_object.c:json_escape_str`, used by
+/// `json_object_new_string`): `"`, `\` and `/` take a backslash, the named
+/// control characters take their short form, every other byte below 0x20
+/// becomes `\u00XX`, and a byte at or above 0x80 is copied unchanged, so a
+/// payload that is not UTF-8 still reaches the client byte for byte.
+pub(super) fn json_escape_into(bytes: &[u8], out: &mut Vec<u8>) {
+    for &byte in bytes {
+        match byte {
+            b'"' => out.extend_from_slice(br#"\""#),
+            b'\\' => out.extend_from_slice(br"\\"),
+            b'/' => out.extend_from_slice(br"\/"),
+            0x08 => out.extend_from_slice(br"\b"),
+            0x0c => out.extend_from_slice(br"\f"),
+            b'\n' => out.extend_from_slice(br"\n"),
+            b'\r' => out.extend_from_slice(br"\r"),
+            b'\t' => out.extend_from_slice(br"\t"),
+            0x00..=0x1f => out.extend_from_slice(format!("\\u{byte:04x}").as_bytes()),
+            byte => out.push(byte),
+        }
+    }
+}
+
 impl Drop for IpcServer {
     fn drop(&mut self) {
         if let Some(socket_path) = &self.socket_path {

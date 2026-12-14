@@ -45,10 +45,14 @@ pub(super) async fn dispatch(ctx: &ClientCtx, msg_type: MessageType, payload: &[
             let input = match String::from_utf8(payload.to_vec()) {
                 Ok(input) => input,
                 Err(_) => {
+                    // Sway formats the command into the error and hands the
+                    // result to json-c (`sway/sway/commands.c:255-262`), so
+                    // the payload is escaped while bytes at or above 0x80
+                    // survive unchanged.
                     let mut reply =
                         br#"[ { "success": false, "parse_error": true, "error": "Unknown\/invalid command '"#
                             .to_vec();
-                    reply.extend_from_slice(payload);
+                    json_escape_into(payload, &mut reply);
                     reply.extend_from_slice(br#"'" } ]"#);
                     return reply;
                 }
