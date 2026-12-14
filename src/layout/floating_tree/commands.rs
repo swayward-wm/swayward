@@ -993,7 +993,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
             let entry = &mut self.tree_entries[idx];
             entry.rect.loc += amount;
             // container_floating_translate moves the children along
-            // (sway/sway/tree/container.c:1113-1128).
+            // (sway/sway/tree/container.c:1062-1077).
             if let Some(anchor) = &mut entry.ipc_anchor {
                 *anchor += amount;
             }

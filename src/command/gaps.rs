@@ -33,7 +33,7 @@ pub(super) fn defaults(
     // workspaces inherit, and does not touch any existing workspace
     // (`sway/sway/commands/gaps.c:48-91`). Live workspaces in swayward
     // pin their own gaps over base options in `Workspace::update_config`
-    // (`src/layout/workspace.rs:515-521`), so writing the default here
+    // (`src/layout/workspace.rs:483-484`), so writing the default here
     // cannot disturb them and cannot fight `gaps ... set`, which writes
     // the per-workspace state instead.
     {

@@ -21,15 +21,24 @@ sway 1.12.
 | In-process i3 suite (green files) | `cargo test --all` | `test` job | |
 | Live IPC soak | `contrib/live-ipc-soak` | | 1 and 2 headless outputs |
 | Black-box oracle runs | `contrib/sway-ipc-run`, `contrib/i3-suite-run` in the oracle | | |
-| Clippy, rustfmt, MSRV, feature combinations | `./contrib/fast-gate` | `clippy`, `rustfmt`, `msrv`, `build` jobs | |
-| Repository checks | `./contrib/fast-gate` | `internal-links`, `wiki-links`, `sway-to-kdl`, `release-consistency` jobs | |
+| Clippy and rustfmt | `./contrib/fast-gate` | `clippy`, `rustfmt` jobs | |
+| MSRV and feature combinations | `nix develop .#msrv -c cargo check --all-targets`, the `cargo check` / `cargo build` feature matrix in [`ci.yml`](https://github.com/swayward-wm/swayward/blob/main/.github/workflows/ci.yml) | `msrv`, `build` jobs | |
+| Internal-link, divergence, coverage and census checks | `./contrib/fast-gate` | `internal-links` job | |
+| Wiki links, sway-to-kdl, release metadata | `./contrib/sync-github-wiki --check`, `python3 contrib/test-sway-to-kdl.py`, `./contrib/test-release-consistency` | `wiki-links`, `sway-to-kdl`, `release-consistency` jobs | |
 | Visual tests | `cargo run -p swayward-visual-tests` | `visual-tests` job (build only) | |
 
 `./contrib/fast-gate` runs, in order: nightly `cargo fmt --check`,
 `contrib/check-rustfmt-fragments`, `cargo clippy --all --all-targets -- -D warnings`,
 `cargo test --all`, `contrib/check-internal-links`, `contrib/check-divergence`,
-and `contrib/coverage-report --check`. When the change touches `src/layout/`, it
-also runs both slow layout gates at 20,000 cases.
+`contrib/coverage-report --check`, `contrib/coverage-report --check-doc`,
+`contrib/i3-suite-summary --check`, `contrib/test-census --check-doc`, and
+`python3 contrib/test-i3-suite-summary.py`. When the diff against `${FAST_GATE_BASE:-origin/main}` touches
+`src/layout/`, it also runs both slow layout gates at 20,000 cases; when it touches `contrib/sway-to-kdl*`, `contrib/test-sway-to-kdl.py`,
+`swayward-config/`, `src/tests/i3_conformance/`, `src/tests/i3_conformance.rs`,
+`tests/i3/`, or `contrib/coverage-report`, it runs the i3 pass ratchet. It
+does not run the MSRV check, the feature-combination matrix, the sway-to-kdl
+translator tests, the wiki-link check or the release-consistency check; those
+run in CI, or locally with the commands in the table above.
 
 Black-box oracle runs start real sway and swayward binaries and take hours
 across the full corpus, so they run outside CI against pinned commits.

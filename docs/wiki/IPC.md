@@ -22,7 +22,15 @@ already support sway should use that protocol instead of invoking the
 ## Compatibility contract
 
 Successful replies use sway's JSON schemas. An unsupported request returns a
-well-formed failure object instead of hanging or returning a private schema:
+well-formed failure object instead of hanging or returning a private schema.
+`GET_CONFIG` and `SYNC` (message type 11) are special-cased to answer without
+an `error` field, matching sway's `IPC_SYNC` reply:
+
+```json
+{"success": false}
+```
+
+Every other unknown or unimplemented request returns:
 
 ```json
 {"success":false,"error":"not implemented"}

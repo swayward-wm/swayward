@@ -18,11 +18,11 @@ Until now, **focus** has always meant "a window is highlighted." But the tree ha
 
 ### What you'll see
 
-Focus a window normally — the border wraps just that window. Press `Mod+A`: the border **expands** to wrap the entire parent container, possibly multiple windows. That's swayward saying "focus is now on the container, not the window."
+Focus a window normally — only that window gets the focused border styling. Press `Mod+A`: **every visible window inside the parent container** picks up that styling (in a tabbed or stacked branch, only the active child is drawn). swayward draws the focused border on each visible descendant view rather than one border around the container, but the meaning is the same: "focus is now on the container, not the window."
 
 Press `Mod+A` again and focus expands to the grandparent, then farther up until
-it reaches the workspace. The border is not becoming ambitious. It is showing
-you the scope of the next command.
+it reaches the workspace, widening the focused scope each time. The highlight is
+not becoming ambitious. It is showing you the scope of the next command.
 
 Press `Mod+Ctrl+A` to walk back down. Swayward remembers which child you came from. It remembers a surprising amount, for a program whose public image is rectangles.
 
@@ -38,7 +38,7 @@ Press `Mod+Ctrl+A` to walk back down. Swayward remembers which child you came fr
 
 | What the compositor draws | What the tree remembers |
 | --- | --- |
-| ![A focus border surrounding the branch that contains windows B and C](_assets/shots/tree-03-parent-focus-v3.png) | ![The nested splitv branch selected as the focused container](_assets/shots/tree-03-parent-focus.svg) |
+| ![The workspace after focus parent on the nested splitv branch containing windows B and C](_assets/shots/tree-03-parent-focus-v3.png) | ![The nested splitv branch selected as the focused container](_assets/shots/tree-03-parent-focus.svg) |
 
 ### Why this matters
 
