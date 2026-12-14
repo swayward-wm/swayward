@@ -68,8 +68,9 @@ inputs.swayward = {
 
 Without `follows`, a host on a newer `glibc` than swayward's `flake.lock` can
 fail to open the GPU render node (`MESA-LOADER: version 'GLIBC_2.xx' not found`).
-The flake exports the `swayward` and `swayward-debug` packages, an overlay, and
-a development shell.
+The flake exports the `swayward` and `swayward-debug` packages, the optional
+`swayward-swaymsg-shim` package (a `swaymsg` symlink to `swaywardmsg`), an
+overlay, and a development shell.
 
 The recipes behind the planned packages live in the repository and build in
 clean containers, but no one outside the project has installed from them yet.

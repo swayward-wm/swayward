@@ -252,6 +252,32 @@
           };
         };
 
+      # Kept as a separate, optional package rather than part of `swayward`:
+      # `swayward` itself installs `swaywardmsg`, so it never collides with
+      # `sway`. Shipping `bin/swaymsg` inside it would collide with `sway` in
+      # the same Nix profile, so the compatibility symlink is opt-in.
+      swayward-swaymsg-shim-package =
+        {
+          lib,
+          runCommand,
+          swayward,
+        }:
+        runCommand "swayward-swaymsg-shim-${revision}"
+          {
+            meta = {
+              description = "swaymsg-compatible symlink to swayward's swaywardmsg";
+              homepage = "https://github.com/swayward-wm/swayward";
+              inherit (swayward.meta) license platforms;
+              mainProgram = "swaymsg";
+            };
+          }
+          ''
+            mkdir -p "$out/bin"
+            ln -s ${lib.getExe' swayward "swaywardmsg"} "$out/bin/swaymsg"
+            # Fail the build instead of installing a dangling symlink.
+            test -x "$out/bin/swaymsg"
+          '';
+
       inherit (nixpkgs) lib;
       # Support all Linux systems that the nixpkgs flake exposes
       systems = lib.intersectLists lib.systems.flakeExposed lib.platforms.linux;
@@ -263,8 +289,12 @@
       checks = forAllSystems (system: {
         # The debug build runs the sandbox-safe tests (see checkFlags); release
         # `swayward` stays in `packages` so CI flake checks don't spend 40+ min
-        # on a full release build on every push.
+        # on a full release build on every push. Point the shim check at
+        # `swayward-debug` for the same reason.
         inherit (self.packages.${system}) swayward-debug;
+        swayward-swaymsg-shim = nixpkgsFor.${system}.callPackage swayward-swaymsg-shim-package {
+          swayward = self.packages.${system}.swayward-debug;
+        };
       });
 
       devShells = forAllSystems (
@@ -347,6 +377,12 @@
         {
           inherit swayward;
 
+          # Optional `swaymsg` compatibility shim; see the comment on
+          # `swayward-swaymsg-shim-package`.
+          swayward-swaymsg-shim = nixpkgsFor.${system}.callPackage swayward-swaymsg-shim-package {
+            inherit swayward;
+          };
+
           # NOTE: This is for development purposes only
           #
           # It is primarily to help with quickly iterating on
@@ -370,6 +406,7 @@
 
       overlays.default = final: _: {
         swayward = final.callPackage swayward-package { };
+        swayward-swaymsg-shim = final.callPackage swayward-swaymsg-shim-package { };
       };
     };
 }

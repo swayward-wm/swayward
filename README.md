@@ -104,8 +104,9 @@ With Nix, where `VERSION` is the release version:
 nix profile install github:swayward-wm/swayward/swayward-vVERSION
 ```
 
-The flake provides `swayward`, `swayward-debug`, and a dev shell
-(`nix flake check` runs the tests that work in the Nix sandbox). Without Nix, see
+The flake provides `swayward`, `swayward-debug`, `swayward-swaymsg-shim`, and a
+dev shell (`nix flake check` runs the tests that work in the Nix sandbox).
+Without Nix, see
 [Build swayward](docs/BUILDING.md) (needs Rust 1.87+ and standard Wayland
 compositor build dependencies).
 
@@ -137,7 +138,24 @@ swaywardmsg 'workspace 3'
 swaywardmsg -t subscribe -m '["window"]'
 ```
 
-`swaywardmsg` ships with swayward; `swaymsg` works too if installed.
+`swaywardmsg` ships with swayward; `swaymsg` works too if installed. For scripts
+that call `swaymsg` by name, add a symlink:
+
+```sh
+mkdir -p ~/.local/bin && ln -s "$(command -v swaywardmsg)" ~/.local/bin/swaymsg
+```
+
+Make sure `~/.local/bin` is on your `PATH`. With Nix, the flake's optional
+`swayward-swaymsg-shim` package installs the same symlink:
+
+```sh
+nix profile install github:swayward-wm/swayward#swayward-swaymsg-shim
+```
+
+The `swayward` package itself stays collision-free with `sway`, because it only
+installs `swaywardmsg`; the shim is a separate, optional package. Installing the
+shim alongside `sway` in the same Nix profile does collide, since both provide
+`bin/swaymsg`.
 
 ### Screen sharing and portals
 
