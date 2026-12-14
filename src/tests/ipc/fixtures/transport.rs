@@ -75,12 +75,37 @@ fn try_read_ipc_reply_with_remainder(
     read_frame(fixture, stream, response, Duration::from_millis(200))
 }
 
+/// A decoded frame, its message type and raw payload, and the bytes read past
+/// it.
+type RawFrame = ((u32, Vec<u8>), Vec<u8>);
+
+/// Like `read_ipc_reply_with_remainder`, but keeps the payload's raw bytes: a
+/// tick payload need not be UTF-8.
+fn read_ipc_frame_bytes(
+    fixture: &mut Fixture,
+    stream: &mut UnixStream,
+    response: Vec<u8>,
+) -> RawFrame {
+    read_frame_bytes(fixture, stream, response, Duration::from_secs(1))
+        .expect("timed out waiting for IPC reply")
+}
+
 fn read_frame(
+    fixture: &mut Fixture,
+    stream: &mut UnixStream,
+    response: Vec<u8>,
+    timeout: Duration,
+) -> Option<((u32, String), Vec<u8>)> {
+    let ((msg_type, payload), remainder) = read_frame_bytes(fixture, stream, response, timeout)?;
+    Some(((msg_type, String::from_utf8(payload).unwrap()), remainder))
+}
+
+fn read_frame_bytes(
     fixture: &mut Fixture,
     stream: &mut UnixStream,
     mut response: Vec<u8>,
     timeout: Duration,
-) -> Option<((u32, String), Vec<u8>)> {
+) -> Option<RawFrame> {
     stream.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + timeout;
     loop {
@@ -102,10 +127,7 @@ fn read_frame(
             let (msg_type, payload_len) = swayward_ipc::wire::decode_header_raw(header).unwrap();
             let payload_len = payload_len as usize;
             if response.len() >= swayward_ipc::wire::HEADER_SIZE + payload_len {
-                let payload = String::from_utf8(
-                    response[swayward_ipc::wire::HEADER_SIZE..][..payload_len].to_vec(),
-                )
-                .unwrap();
+                let payload = response[swayward_ipc::wire::HEADER_SIZE..][..payload_len].to_vec();
                 let consumed = swayward_ipc::wire::HEADER_SIZE + payload_len;
                 let remainder = response.split_off(consumed);
                 return Some(((msg_type, payload), remainder));

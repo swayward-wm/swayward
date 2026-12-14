@@ -175,13 +175,15 @@ pub(super) async fn handle_client(
 
         if msg_type == Some(MessageType::Subscribe) {
             let msg_type = MessageType::Subscribe;
-            let Some(subscriptions) = parse_subscriptions(&payload) else {
+            let Subscriptions { applied, valid } = parse_subscriptions(&payload);
+            if !valid && applied.is_empty() {
                 write
                     .write_all(&encode(msg_type, r#"{"success": false}"#))
                     .await
                     .context("error writing IPC reply")?;
                 continue;
-            };
+            }
+            let subscriptions = applied;
             refresh_event_state(&ctx).await;
             // Sway has no event queue: it appends to the client's write
             // buffer and drops the client past its size limit
@@ -202,16 +204,21 @@ pub(super) async fn handle_client(
                 id,
                 event_streams: ctx.event_streams.clone(),
             };
+            let reply = if valid {
+                r#"{"success": true}"#
+            } else {
+                r#"{"success": false}"#
+            };
             write
-                .write_all(&encode(msg_type, r#"{"success": true}"#))
+                .write_all(&encode(msg_type, reply))
                 .await
                 .context("error writing IPC reply")?;
 
-            if subscriptions.iter().any(|event| event == "tick") {
+            if valid && subscriptions.iter().any(|event| event == "tick") {
                 write
                     .write_all(&swayward_ipc::wire::encode_raw(
                         SwayEventType::Tick as u32,
-                        r#"{"first":true,"payload":""}"#,
+                        FIRST_TICK,
                     ))
                     .await
                     .context("error writing initial tick event")?;
@@ -261,26 +268,65 @@ pub(super) async fn refresh_event_state(ctx: &ClientCtx) {
     }
 }
 
-pub(super) fn parse_subscriptions(payload: &[u8]) -> Option<Vec<String>> {
-    let subscriptions: Vec<String> = serde_json::from_slice(payload).ok()?;
-    subscriptions
-        .iter()
-        .all(|event| {
-            matches!(
-                event.as_str(),
-                "workspace"
-                    | "output"
-                    | "mode"
-                    | "shutdown"
-                    | "window"
-                    | "barconfig_update"
-                    | "bar_state_update"
-                    | "binding"
-                    | "tick"
-                    | "input"
-            )
-        })
-        .then_some(subscriptions)
+/// Byte-identical to sway's initial tick, spaces included: it writes this as
+/// a C string literal rather than serialising it
+/// (`sway/sway/ipc-server.c:779-781`).
+const FIRST_TICK: &str = r#"{"first": true, "payload": ""}"#;
+
+/// A parsed `IPC_SUBSCRIBE` payload.
+pub(super) struct Subscriptions {
+    /// The event families up to the first unsupported entry. Sway sets each
+    /// valid mask as it walks the array and keeps the ones it already set
+    /// when it then rejects the request (`sway/sway/ipc-server.c:720-792`).
+    pub(super) applied: Vec<String>,
+    /// Whether every entry parsed and named a supported event family.
+    pub(super) valid: bool,
+}
+
+pub(super) fn parse_subscriptions(payload: &[u8]) -> Subscriptions {
+    // Parse as a JSON array of arbitrary values so non-string entries like
+    // `["tick", 5]` still retain every valid subscription before the offending
+    // element, matching sway's `json_object_array_get_idx` loop
+    // (`sway/sway/ipc-server.c:720-792`).
+    let Ok(requested) = serde_json::from_slice::<Vec<serde_json::Value>>(payload) else {
+        return Subscriptions {
+            applied: Vec::new(),
+            valid: false,
+        };
+    };
+    let mut applied = Vec::with_capacity(requested.len());
+    for entry in requested {
+        let Some(event) = entry.as_str() else {
+            return Subscriptions {
+                applied,
+                valid: false,
+            };
+        };
+        if matches!(
+            event,
+            "workspace"
+                | "output"
+                | "mode"
+                | "shutdown"
+                | "window"
+                | "barconfig_update"
+                | "bar_state_update"
+                | "binding"
+                | "tick"
+                | "input"
+        ) {
+            applied.push(event.to_owned());
+        } else {
+            return Subscriptions {
+                applied,
+                valid: false,
+            };
+        }
+    }
+    Subscriptions {
+        applied,
+        valid: true,
+    }
 }
 
 async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result<()> {
@@ -370,31 +416,30 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
                     continue;
                 };
                 let msg_type = MessageType::Subscribe;
-                let Some(requested) = parse_subscriptions(&payload) else {
-                    // sway replies `{"success": false}` to an unparseable or
-                    // unsupported subscribe and keeps the client
-                    // (`sway/sway/ipc-server.c:733-765`).
-                    queue_ipc_message(
-                        &mut write_buffer,
-                        &mut write_buffer_size,
-                        &encode(msg_type, r#"{"success": false}"#),
-                    )?;
-                    continue;
-                };
+                // sway replies `{"success": false}` to an unparseable or
+                // unsupported subscribe and keeps the client, along with the
+                // masks it set before the bad entry
+                // (`sway/sway/ipc-server.c:733-765`).
+                let Subscriptions { applied, valid } = parse_subscriptions(&payload);
                 refresh_event_state(&ctx).await;
-                let send_first_tick = requested.iter().any(|event| event == "tick");
-                subscriptions.extend(requested);
+                let send_first_tick = valid && applied.iter().any(|event| event == "tick");
+                subscriptions.extend(applied);
                 tick.set(subscriptions.contains("tick"));
+                let reply = if valid {
+                    r#"{"success": true}"#
+                } else {
+                    r#"{"success": false}"#
+                };
                 queue_ipc_message(
                     &mut write_buffer,
                     &mut write_buffer_size,
-                    &encode(msg_type, r#"{"success": true}"#),
+                    &encode(msg_type, reply),
                 )?;
                 if send_first_tick {
                     queue_ipc_message(
                         &mut write_buffer,
                         &mut write_buffer_size,
-                        &encode_raw(SwayEventType::Tick as u32, r#"{"first":true,"payload":""}"#),
+                        &encode_raw(SwayEventType::Tick as u32, FIRST_TICK),
                     )?;
                 }
                 continue;
@@ -404,13 +449,18 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
             }
             StreamInput::Event(event) => event,
         };
-        // Sway inserts the raw payload bytes into the tick event's JSON
-        // (`sway/sway/ipc-server.c:480-492,671-676`), so a payload that is not
-        // UTF-8 reaches subscribers byte for byte rather than through serde.
+        // Sway builds the tick event with json-c
+        // (`sway/sway/ipc-server.c:480-492,671-676`), which escapes the
+        // payload but copies bytes at or above 0x80 unchanged, so a payload
+        // that is not UTF-8 reaches subscribers byte for byte rather than
+        // through serde.
         if let Event::Tick { payload, first } = &event {
             if subscriptions.contains("tick") {
+                // Sway passes a NUL-terminated C string to `json_object_new_string`,
+                // so any embedded NUL truncates the tick payload.
+                let c_payload = payload.split(|&b| b == 0).next().unwrap_or(&[]);
                 let mut json = format!(r#"{{ "first": {first}, "payload": ""#).into_bytes();
-                json.extend_from_slice(payload);
+                json_escape_into(c_payload, &mut json);
                 json.extend_from_slice(br#"" }"#);
                 let buf = swayward_ipc::wire::encode_raw_bytes(SwayEventType::Tick as u32, &json);
                 queue_ipc_message(&mut write_buffer, &mut write_buffer_size, &buf)?;

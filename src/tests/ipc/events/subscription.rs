@@ -93,6 +93,36 @@ fn subscribing_to_all_sway_event_families_succeeds() {
 }
 
 #[test]
+fn a_rejected_subscribe_keeps_the_families_before_the_bad_entry() {
+    // Sway sets each valid event mask as it walks the array and only then
+    // fails on an unsupported entry, so the client stays subscribed to the
+    // families it named first (`sway/sway/ipc-server.c:720-792`).
+    let (mut fixture, socket) = ipc_fixture();
+    fixture.add_output(1, (1920, 1080));
+    let client = fixture.add_client();
+    let mut subscriber = UnixStream::connect(&socket).unwrap();
+    subscriber
+        .write_all(&swayward_ipc::wire::encode(
+            MessageType::Subscribe,
+            r#"["window","bogus"]"#,
+        ))
+        .unwrap();
+    let ((msg_type, payload), remainder) =
+        read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
+    assert_eq!(msg_type, MessageType::Subscribe as u32);
+    assert_eq!(payload, r#"{"success": false}"#);
+    assert!(remainder.is_empty());
+
+    map_test_window(&mut fixture, client, "partial-subscribe");
+    fixture.niri_state().ipc_refresh_layout();
+    let ((event_type, payload), _) =
+        read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
+    assert_eq!(event_type, EVENT_WINDOW);
+    let event = serde_json::from_str::<Value>(&payload).unwrap();
+    assert_eq!(event["change"], "new");
+}
+
+#[test]
 fn input_subscription_emits_added_and_removed_with_get_inputs_payload() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
