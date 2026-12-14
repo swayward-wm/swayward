@@ -21,3 +21,14 @@ Check these differences before moving a session:
 The [source-cited decision ledger](https://github.com/swayward-wm/swayward/blob/main/docs/KNOWN_DEVIATIONS.md)
 covers exact command behavior, workspace rules, Xwayland boundaries, and the
 reasons behind each deliberate difference.
+
+## Features Inherited from Niri
+
+These are additive features that Swayward keeps from niri. No sway client can
+observe them, and sway has no equivalent.
+
+* [Animations](./Configuration:-Animations.md)
+* [Window effects](Window-Effects.md)
+* [Gesture configuration](./Configuration:-Gestures.md)
+* [Recent windows](./Configuration:-Recent-Windows.md)
+* [Windowed fullscreen](Fullscreen-and-Maximize.md#windowed-fullscreen)
