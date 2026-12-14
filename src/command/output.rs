@@ -84,12 +84,20 @@ pub(super) fn configure(
         state.ipc_suppress_workspace_moves();
     }
     let targets = if target == "*" {
-        state
-            .swayward
-            .global_space
-            .outputs()
-            .map(|output| output.name())
-            .collect::<Vec<_>>()
+        // Sway expands the wildcard over every output it knows, disabled ones
+        // included (`apply_output_config_to_outputs`,
+        // sway/sway/config/output.c:729-743), so `output * enable` brings a
+        // disabled output back.
+        let mut names = state
+            .backend
+            .ipc_outputs()
+            .lock()
+            .unwrap()
+            .values()
+            .map(|output| output.name.clone())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
     } else {
         vec![target]
     };

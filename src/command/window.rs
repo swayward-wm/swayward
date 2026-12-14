@@ -380,36 +380,33 @@ pub(super) fn resize_set(
     width: Option<ResizeAmount>,
     height: Option<ResizeAmount>,
 ) -> Result<(), CommandOutcome> {
-    let floating = match target {
-        CommandTarget::Window(target) => state
-            .swayward
-            .layout
-            .windows()
-            .any(|(_, mapped)| mapped.id() == target && mapped.is_floating()),
-        CommandTarget::Container(workspace, node) => state
-            .swayward
-            .layout
-            .floating_tree_root(workspace, node)
-            .is_some(),
-    };
+    // The same resolution as `resize grow|shrink`: the mapped window's own
+    // flag lags a `floating enable` earlier in the same command.
+    let target = ResolvedResizeTarget::resolve(state, target)?;
+    let floating = target.is_floating();
     let width = width.and_then(|amount| set_size_change(amount, floating));
     let height = height.and_then(|amount| set_size_change(amount, floating));
     match target {
-        CommandTarget::Window(_) => {
-            let window = target_window(state, target, "command requires a window target")?;
-            if state.swayward.layout.is_scratchpad_hidden(&window) {
-                return Err(failure("Cannot resize a hidden scratchpad container"));
-            }
+        ResolvedResizeTarget::Window { window, .. } => {
             state
                 .swayward
                 .layout
                 .set_window_size_sway(&window, width, height);
         }
-        CommandTarget::Container(workspace, node) => {
-            if let Some(root) = state.swayward.layout.floating_tree_root(workspace, node) {
-                set_floating_tree_size(state, workspace, root, width, height);
-                return Ok(());
-            }
+        ResolvedResizeTarget::FloatingRoot { workspace, root } => {
+            set_floating_tree_size(state, workspace, root, width, height);
+        }
+        ResolvedResizeTarget::FloatingChild {
+            workspace,
+            root,
+            node,
+        } => {
+            state
+                .swayward
+                .layout
+                .set_floating_tree_node_size_sway(workspace, root, node, width, height);
+        }
+        ResolvedResizeTarget::Container { workspace, node } => {
             state
                 .swayward
                 .layout
@@ -464,6 +461,14 @@ enum ResolvedResizeTarget {
         workspace: crate::layout::workspace::WorkspaceId,
         root: crate::layout::tiling_tree::NodeId,
     },
+    /// A split nested inside a floating group: `container_is_floating` is
+    /// false for it (sway/commands/resize.c:523), so it resizes like a tiled
+    /// container, but against its own tree rather than the workspace's.
+    FloatingChild {
+        workspace: crate::layout::workspace::WorkspaceId,
+        root: crate::layout::tiling_tree::NodeId,
+        node: crate::layout::tiling_tree::NodeId,
+    },
 }
 
 impl ResolvedResizeTarget {
@@ -494,8 +499,17 @@ impl ResolvedResizeTarget {
                 Ok(Self::Window { window, floating })
             }
             CommandTarget::Container(workspace, node) => Ok(
-                match state.swayward.layout.floating_tree_root(workspace, node) {
-                    Some(root) => Self::FloatingRoot { workspace, root },
+                match state
+                    .swayward
+                    .layout
+                    .floating_tree_root_for_node(workspace, node)
+                {
+                    Some(root) if root == node => Self::FloatingRoot { workspace, root },
+                    Some(root) => Self::FloatingChild {
+                        workspace,
+                        root,
+                        node,
+                    },
                     None => Self::Container { workspace, node },
                 },
             ),
@@ -600,6 +614,42 @@ fn apply_resize(
             .swayward
             .layout
             .resize_tiling_node_edge(workspace, node, resize_edge(direction), change),
+        (
+            ResolvedResizeTarget::FloatingChild {
+                workspace,
+                root,
+                node,
+            },
+            ResizeAxis::Width,
+        ) => state
+            .swayward
+            .layout
+            .resize_floating_tree_node(workspace, root, node, true, change),
+        (
+            ResolvedResizeTarget::FloatingChild {
+                workspace,
+                root,
+                node,
+            },
+            ResizeAxis::Height,
+        ) => state
+            .swayward
+            .layout
+            .resize_floating_tree_node(workspace, root, node, false, change),
+        (
+            ResolvedResizeTarget::FloatingChild {
+                workspace,
+                root,
+                node,
+            },
+            direction,
+        ) => state.swayward.layout.resize_floating_tree_node_edge(
+            workspace,
+            root,
+            node,
+            resize_edge(direction),
+            change,
+        ),
         (ResolvedResizeTarget::FloatingRoot { workspace, root }, axis) => {
             // resize_change picked px or the unitless default for a floating
             // target; a ppt-only request never reaches here.

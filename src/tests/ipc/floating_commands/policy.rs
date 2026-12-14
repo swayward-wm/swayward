@@ -1526,6 +1526,70 @@ fn moving_a_sticky_fullscreen_floating_view_on_its_output_is_refused() {
     assert_eq!(names, ["1"], "no workspace was created");
 }
 
+/// A split nested inside a floating group lives in that group's tree, not in
+/// the workspace's tiling. `container_is_floating` is false for it
+/// (sway/commands/resize.c:523), so it resizes like a tiled container, but
+/// against its siblings in the group rather than finding nothing.
+#[test]
+fn resizing_a_split_nested_in_a_floating_group_resizes_inside_the_group() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    for app_id in ["group-first", "group-second"] {
+        let window = f.client(client).create_window();
+        window.xdg_toplevel.set_app_id(app_id.into());
+        window.commit();
+        let surface = window.surface.clone();
+        f.roundtrip(client);
+        let window = f.client(client).window(&surface);
+        window.attach_new_buffer();
+        window.ack_last_and_commit();
+        f.double_roundtrip(client);
+    }
+    // The group holds `group-first` and a V split wrapping `group-second`.
+    for command in [
+        "focus parent",
+        "floating enable",
+        "focus child",
+        "split v",
+        "focus parent",
+    ] {
+        let outcome = crate::command::execute(f.niri_state(), command);
+        assert!(outcome[0].success, "{command}: {outcome:?}");
+    }
+
+    let widths = |f: &mut Fixture| {
+        f.niri_state().ipc_refresh_layout();
+        let swayward = f.swayward();
+        let tree = serde_json::to_value(describe_tree(
+            &swayward.layout,
+            &swayward.global_space,
+            &swayward.marks_by_window,
+            &swayward.marks_by_container,
+        ))
+        .unwrap();
+        ["group-first", "group-second"].map(|app_id| {
+            find_json_node_with_app_id(&tree, app_id).unwrap()["rect"]["width"]
+                .as_i64()
+                .unwrap()
+        })
+    };
+    let before = widths(&mut f);
+
+    let grow = crate::command::execute(f.niri_state(), "resize grow left 100 px");
+    assert!(grow[0].success, "{grow:?}");
+    let grown = widths(&mut f);
+    assert!(grown[0] < before[0], "before={before:?} after={grown:?}");
+    assert!(grown[1] > before[1], "before={before:?} after={grown:?}");
+
+    // `resize set` reaches the same split, in ppt of the group.
+    let set = crate::command::execute(f.niri_state(), "resize set width 25 ppt");
+    assert!(set[0].success, "{set:?}");
+    let after = widths(&mut f);
+    assert!(after[1] < grown[1], "grown={grown:?} after={after:?}");
+    assert!(after[0] > grown[0], "grown={grown:?} after={after:?}");
+}
+
 #[test]
 fn directional_resize_of_a_floating_group_child_resizes_inside_the_group() {
     // A floating group's child is not itself floating, so sway resizes it like

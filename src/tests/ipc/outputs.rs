@@ -60,6 +60,30 @@ fn headless_output_disable_evacuates_workspaces_and_enable_reconnects_it() {
     assert_eq!(fixture.swayward().layout.outputs().count(), 2);
 }
 
+/// The wildcard expands over every known output, disabled ones included
+/// (`apply_output_config_to_outputs`, sway/sway/config/output.c:729-743), so
+/// `output * enable` brings a disabled output back.
+#[test]
+fn output_wildcard_enable_reaches_a_disabled_output() {
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (800, 600));
+    fixture.add_output(2, (1024, 768));
+
+    assert!(crate::command::execute(fixture.niri_state(), "output headless-2 disable")[0].success);
+    assert_eq!(fixture.swayward().layout.outputs().count(), 1);
+
+    assert!(crate::command::execute(fixture.niri_state(), "output * enable")[0].success);
+    let mut names = fixture
+        .swayward()
+        .layout
+        .outputs()
+        .map(|output| output.name())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["headless-1", "headless-2"]);
+    fixture.swayward().layout.verify_invariants();
+}
+
 /// `output <name> toggle` disables an enabled output and enables a disabled
 /// one, found by name among every known output
 /// (`sway/sway/commands/output/toggle.c:17-30`).

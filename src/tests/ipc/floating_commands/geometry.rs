@@ -295,6 +295,39 @@ fn move_position_uses_workspace_coordinates_and_rejects_absolute_ppt() {
     }
 }
 
+/// `floating enable, resize set width 500` floats the view and then sets 500
+/// px: sway re-reads `container_is_floating` for each subcommand
+/// (sway/commands/resize.c:523), so the unitless amount is px and not ppt.
+#[test]
+fn resize_set_after_floating_enable_in_one_command_uses_pixels() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1000, 800));
+    let client = f.add_client();
+    let window = f.client(client).create_window();
+    window.commit();
+    let surface = window.surface.clone();
+    f.roundtrip(client);
+    let window = f.client(client).window(&surface);
+    window.attach_new_buffer();
+    window.ack_last_and_commit();
+    f.double_roundtrip(client);
+
+    let outcome = crate::command::execute(f.niri_state(), "floating enable, resize set width 500");
+    assert!(outcome.iter().all(|reply| reply.success), "{outcome:?}");
+
+    f.niri_state().ipc_refresh_layout();
+    let swayward = f.swayward();
+    let tree = serde_json::to_value(describe_tree(
+        &swayward.layout,
+        &swayward.global_space,
+        &Default::default(),
+        &Default::default(),
+    ))
+    .unwrap();
+    let floating = find_json_node(&tree, "floating_con", false).unwrap();
+    assert_eq!(floating["rect"]["width"], 500, "{floating}");
+}
+
 /// Oracle: floating_window_ppt_resize_rejected and floating_toggle_ppt_resize.
 /// A floating view resizes only in px or unitless amounts; a ppt-only resize
 /// is refused and leaves the window alone (sway/commands/resize.c:523-537),

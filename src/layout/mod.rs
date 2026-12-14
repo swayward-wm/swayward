@@ -3654,8 +3654,11 @@ impl<W: LayoutElement> Layout<W> {
         })
     }
 
-    /// The floating group root `node` names on `workspace_id`, if it is one.
-    pub fn floating_tree_root(
+    /// The root of the floating group holding `node` on `workspace_id`, which
+    /// is `node` itself when it is the root. A nested split inside a group is
+    /// no floating container of sway's, but it still lives in that group's
+    /// tree rather than in the workspace's tiling.
+    pub fn floating_tree_root_for_node(
         &self,
         workspace_id: workspace::WorkspaceId,
         node: tiling_tree::NodeId,
@@ -3664,7 +3667,54 @@ impl<W: LayoutElement> Layout<W> {
             .workspaces()
             .find(|(_, _, ws)| ws.id() == workspace_id)?
             .2;
-        (workspace.floating().tree_root_for_node(node) == Some(node)).then_some(node)
+        workspace.floating().tree_root_for_node(node)
+    }
+
+    /// Resizes a split nested inside the floating group rooted at `root`,
+    /// with the tiled semantics sway gives a non-floating container.
+    pub fn resize_floating_tree_node(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        root: tiling_tree::NodeId,
+        node: tiling_tree::NodeId,
+        width: bool,
+        change: SizeChange,
+    ) -> Option<bool> {
+        let workspace = self.workspace_mut(workspace_id)?;
+        let tree = workspace.floating_tree_mut(root)?;
+        Some(tree.resize_node_dimension(node, width, change))
+    }
+
+    /// See [`Layout::resize_floating_tree_node`]; this one moves one edge.
+    pub fn resize_floating_tree_node_edge(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        root: tiling_tree::NodeId,
+        node: tiling_tree::NodeId,
+        edge: ResizeEdge,
+        change: SizeChange,
+    ) -> Option<bool> {
+        let workspace = self.workspace_mut(workspace_id)?;
+        let tree = workspace.floating_tree_mut(root)?;
+        Some(tree.resize_node_edge_command(node, edge, change))
+    }
+
+    /// `resize set` on a split nested inside the floating group rooted at
+    /// `root`; see [`Layout::resize_floating_tree_node`].
+    pub fn set_floating_tree_node_size_sway(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        root: tiling_tree::NodeId,
+        node: tiling_tree::NodeId,
+        width: Option<SizeChange>,
+        height: Option<SizeChange>,
+    ) {
+        let Some(workspace) = self.workspace_mut(workspace_id) else {
+            return;
+        };
+        if let Some(tree) = workspace.floating_tree_mut(root) {
+            tree.set_node_size_sway(node, width, height);
+        }
     }
 
     /// Grows or shrinks a floating group root in px; see
@@ -5179,7 +5229,7 @@ impl<W: LayoutElement> Layout<W> {
         });
         let new_workspace_layout_config = new_workspace_identity
             .as_ref()
-            .and_then(|(name, _)| self.workspace_layout_config(name.as_deref()));
+            .and_then(|(name, number)| self.workspace_layout_config(name.as_deref(), *number));
 
         match &mut self.monitor_set {
             MonitorSet::Normal {

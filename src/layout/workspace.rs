@@ -2478,6 +2478,12 @@ impl<W: LayoutElement> Workspace<W> {
             .tree_root_resize_begin(window, edges, automatic_maximum)
     }
 
+    /// The tiling tree of the floating group rooted at `root`, for commands
+    /// that address a split nested inside the group.
+    pub fn floating_tree_mut(&mut self, root: NodeId) -> Option<&mut TilingTree<W>> {
+        self.floating.tree_mut(root)
+    }
+
     pub fn set_floating_tree_size(
         &mut self,
         root: NodeId,
