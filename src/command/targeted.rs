@@ -289,11 +289,8 @@ pub(super) fn set_client_colors(
     state.swayward.queue_redraw_all();
 }
 
-fn run_targeted(
-    state: &mut State,
-    command: &Command,
-    target: CommandTarget,
-) -> super::HandlerResult {
+fn run_targeted(state: &mut State, command: &Command, found: Match) -> super::HandlerResult {
+    let target = found.target;
     match command {
         Command::Mark {
             add,
@@ -372,9 +369,9 @@ fn run_targeted(
         }
         Command::TitleFormat(format) => super::handled(window::title_format(state, target, format)),
         Command::Border(border) => super::handled(window::border(state, target, border)),
-        Command::Floating(mode) => super::handled(window::floating(state, target.into(), *mode)),
+        Command::Floating(mode) => super::handled(window::floating(state, found.subject(), *mode)),
         Command::Urgent(value) => super::handled(window::urgent(state, target, value)),
-        Command::Kill => super::handled(window::kill(state, target)),
+        Command::Kill => super::handled(window::kill(state, found.subject())),
         Command::ResizeSet { width, height } => {
             super::handled(window::resize_set(state, target, *width, *height))
         }
@@ -439,9 +436,9 @@ fn run_targeted(
 pub(super) fn execute_targeted(
     state: &mut State,
     command: &Command,
-    target: CommandTarget,
+    found: Match,
 ) -> CommandOutcome {
-    match run_targeted(state, command, target) {
+    match run_targeted(state, command, found) {
         Ok(_) => {
             state.ipc_refresh_layout();
             success()
@@ -808,6 +805,34 @@ pub(super) struct Match {
 }
 
 impl Match {
+    /// Resolve a retained split after earlier handlers moved it. Resolve the
+    /// saved identity, not the criteria: a command may have changed the mark.
+    pub fn resolve(mut self, state: &State, remap_start: usize) -> Option<Self> {
+        let Some(mut node) = self.node else {
+            return Some(self);
+        };
+        if let Some(remaps) = &state.swayward.command_node_remaps {
+            for batch in remaps.iter().skip(remap_start) {
+                if let Some(&(_, new)) = batch.iter().find(|&&(old, _)| old == node) {
+                    node = new;
+                }
+            }
+        }
+        let layout = &state.swayward.layout;
+        self.node = Some(node);
+        self.target = if let Some(workspace) = layout.workspace_containing_node(node) {
+            CommandTarget::Container(workspace, node)
+        } else {
+            let (_, representative) = layout.scratchpad_tree_nodes().find(|(id, _)| *id == node)?;
+            let mapped = layout
+                .windows()
+                .find(|(_, mapped)| &mapped.window == representative)?
+                .1;
+            CommandTarget::Window(mapped.id())
+        };
+        Some(self)
+    }
+
     /// What the criteria matched, by stable id, for a handler that resolves
     /// the live container when it runs, as sway's handlers read the matched
     /// container pointer (sway/commands.c:240-262). A comma list keeps its

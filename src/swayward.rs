@@ -290,6 +290,8 @@ pub struct Swayward {
     pub marks: HashMap<String, MappedId>,
     pub marks_by_window: WindowMarks,
     pub marks_by_container: ContainerMarks,
+    /// Node-ID remaps during an active command list, in mutation order.
+    pub(crate) command_node_remaps: Option<Vec<crate::layout::NodeRemap>>,
     pub runtime_window_rules: Vec<RuntimeWindowRule>,
     pub for_window: Vec<(String, String, crate::criteria::Criteria)>,
     /// Runtime `for_window` criteria added since the last successful reload.
@@ -1293,6 +1295,7 @@ impl Swayward {
             marks: HashMap::new(),
             marks_by_window: HashMap::new(),
             marks_by_container: HashMap::new(),
+            command_node_remaps: None,
             runtime_window_rules: Vec::new(),
             for_window: Vec::new(),
             runtime_for_window: HashSet::new(),

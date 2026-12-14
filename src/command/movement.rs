@@ -949,7 +949,7 @@ fn swap_across_workspaces(
     {
         return Err(failure("Can only swap with containers and views"));
     }
-    let remapped = state
+    let mut remapped = state
         .swayward
         .layout
         .swap_tiling_nodes_between_workspaces(
@@ -959,9 +959,8 @@ fn swap_across_workspaces(
             destination_node,
         )
         .map_err(failure)?;
-    state
-        .swayward
-        .remap_container_marks(remapped.first.into_iter().chain(remapped.second));
+    remapped.first.extend(remapped.second);
+    state.swayward.remap_container_marks(remapped.first);
     Ok(())
 }
 

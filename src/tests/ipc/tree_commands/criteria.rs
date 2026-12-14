@@ -419,6 +419,61 @@ fn criteria_kill_closes_every_descendant_of_every_matched_split() {
 }
 
 #[test]
+fn criteria_kill_closes_every_descendant_of_a_hidden_scratchpad_split() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    let mut surfaces = Vec::new();
+    for _ in 0..3 {
+        surfaces.push(windows::map_window(&mut f, client, Default::default()));
+    }
+    f.swayward().layout.nest_or_unnest_window_left(None);
+    for command in ["focus parent", "mark grp", "move scratchpad"] {
+        let reply = crate::command::execute(f.niri_state(), command);
+        assert!(reply[0].success, "{command}: {reply:?}");
+    }
+
+    let reply = crate::command::execute(f.niri_state(), "[con_mark=grp] kill");
+    assert!(reply[0].success, "{reply:?}");
+    f.double_roundtrip(client);
+    let closed = surfaces
+        .iter()
+        .map(|surface| f.client(client).window(surface).close_requested)
+        .collect::<Vec<_>>();
+    assert_eq!(closed, [false, true, true]);
+}
+
+#[test]
+fn criteria_comma_kill_follows_a_split_moved_to_another_workspace() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    let mut surfaces = Vec::new();
+    for _ in 0..3 {
+        surfaces.push(windows::map_window(&mut f, client, Default::default()));
+    }
+    f.swayward().layout.nest_or_unnest_window_left(None);
+    for command in ["focus parent", "mark grp"] {
+        let reply = crate::command::execute(f.niri_state(), command);
+        assert!(reply[0].success, "{command}: {reply:?}");
+    }
+
+    // An empty destination can reuse its existing root for the incoming split.
+    let reply = crate::command::execute(
+        f.niri_state(),
+        "[con_mark=grp] move container to workspace two, kill",
+    );
+    assert_eq!(reply.len(), 2, "{reply:?}");
+    assert!(reply.iter().all(|outcome| outcome.success), "{reply:?}");
+    f.double_roundtrip(client);
+    let closed = surfaces
+        .iter()
+        .map(|surface| f.client(client).window(surface).close_requested)
+        .collect::<Vec<_>>();
+    assert_eq!(closed, [false, true, true]);
+}
+
+#[test]
 fn kill_closes_every_descendant_of_the_focused_split() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
