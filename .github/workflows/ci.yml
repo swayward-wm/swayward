@@ -167,10 +167,10 @@ jobs:
             ./contrib/check-internal-links
             python3 contrib/test-check-divergence.py
             python3 contrib/test-tap-count.py
+            ./contrib/fetch-oracle
             python3 contrib/test-targeted-oracle.py
             python3 contrib/test-oracle-sweep-diff.py
             python3 contrib/test-oracle-sweep.py
-            ./contrib/fetch-oracle
             python3 contrib/test-i3-suite-summary.py
             ./contrib/check-divergence
             ./contrib/command-census --check

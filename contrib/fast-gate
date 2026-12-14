@@ -5,7 +5,12 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 
-cargo +nightly fmt --all -- --check
+# Nix provides nightly-enabled rustfmt without a rustup cargo proxy.
+if command -v rustup >/dev/null 2>&1 && cargo +nightly --version >/dev/null 2>&1; then
+    cargo +nightly fmt --all -- --check
+else
+    cargo fmt --all -- --check
+fi
 ./contrib/check-rustfmt-fragments
 cargo clippy --all --all-targets -- -D warnings
 cargo test --all
