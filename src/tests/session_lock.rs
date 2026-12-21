@@ -282,3 +282,52 @@ fn a_skipped_lock_redraw_is_retried_until_the_client_is_confirmed() {
     wait_for_locked(&mut fixture, client);
     lock.unlock_and_destroy();
 }
+
+#[test]
+fn inactive_output_clears_unfinished_animations_and_settles_to_idle() {
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (800, 600));
+    let output = fixture
+        .swayward()
+        .output_state
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+
+    let swayward = fixture.swayward();
+    swayward.monitors_active = false;
+    swayward
+        .output_state
+        .get_mut(&output)
+        .unwrap()
+        .unfinished_animations_remain = true;
+    swayward.queue_redraw(&output);
+
+    let seq_before = fixture
+        .swayward()
+        .output_state
+        .get(&output)
+        .unwrap()
+        .frame_callback_sequence;
+
+    wait_until(
+        &mut fixture,
+        "inactive output estimated VBlank timer to settle to Idle",
+        |fixture| {
+            matches!(
+                fixture
+                    .swayward()
+                    .output_state
+                    .get(&output)
+                    .unwrap()
+                    .redraw_state,
+                RedrawState::Idle
+            )
+        },
+    );
+
+    let state = fixture.swayward().output_state.get(&output).unwrap();
+    assert!(!state.unfinished_animations_remain);
+    assert_eq!(state.frame_callback_sequence, seq_before.wrapping_add(1));
+}

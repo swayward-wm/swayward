@@ -1762,7 +1762,12 @@ impl Tty {
             return;
         };
         if !swayward.output_power.get(name).copied().unwrap_or(true) {
-            output_state.redraw_state = RedrawState::Idle;
+            if let RedrawState::WaitingForEstimatedVBlank(token)
+            | RedrawState::WaitingForEstimatedVBlankAndQueued(token) =
+                mem::replace(&mut output_state.redraw_state, RedrawState::Idle)
+            {
+                swayward.event_loop.remove(token);
+            }
             return;
         }
 

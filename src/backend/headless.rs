@@ -350,7 +350,6 @@ impl Headless {
     pub fn render(&mut self, swayward: &mut Swayward, output: &Output) -> RenderResult {
         #[cfg(test)]
         if mem::take(&mut self.skip_next_render) {
-            swayward.output_state.get_mut(output).unwrap().redraw_state = RedrawState::Idle;
             return RenderResult::Skipped;
         }
         let states = RenderElementStates::default();
