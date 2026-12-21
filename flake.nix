@@ -288,16 +288,53 @@
       nixpkgsFor = forAllSystems (system: nixpkgs.legacyPackages.${system});
     in
     {
-      checks = forAllSystems (system: {
-        # The debug build runs the sandbox-safe tests (see checkFlags); release
-        # `swayward` stays in `packages` so CI flake checks don't spend 40+ min
-        # on a full release build on every push. Point the shim check at
-        # `swayward-debug` for the same reason.
-        inherit (self.packages.${system}) swayward-debug;
-        swayward-swaymsg-shim = nixpkgsFor.${system}.callPackage swayward-swaymsg-shim-package {
-          swayward = self.packages.${system}.swayward-debug;
-        };
-      });
+      checks = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgsFor.${system};
+
+          portalBackends = [
+            "xdg-desktop-portal-gnome"
+            "xdg-desktop-portal-gtk"
+          ];
+          evaluated = nixpkgs.lib.nixosSystem {
+            system = system;
+            modules = [
+              self.nixosModules.default
+              {
+                programs.swayward.enable = true;
+                system.stateVersion = "26.05";
+              }
+            ];
+          };
+          installedPortals = map (pkg: pkg.pname or pkg.name) evaluated.config.xdg.portal.extraPortals;
+          missingPortals = lib.filter (name: !(builtins.elem name installedPortals)) portalBackends;
+        in
+        {
+          # The debug build runs the sandbox-safe tests (see checkFlags); release
+          # `swayward` stays in `packages` so CI flake checks don't spend 40+ min
+          # on a full release build on every push. Point the shim check at
+          # `swayward-debug` for the same reason.
+          inherit (self.packages.${system}) swayward-debug;
+          swayward-swaymsg-shim = pkgs.callPackage swayward-swaymsg-shim-package {
+            swayward = self.packages.${system}.swayward-debug;
+          };
+
+          # Evaluation-only: nothing to build, but a dropped backend fails
+          # `nix flake check` here instead of leaving screenshots, screencasts
+          # and file choosers without a portal implementation on a user's system.
+          nixos-module-portals = pkgs.runCommand "swayward-nixos-module-portals" { } (
+            assert lib.assertMsg (missingPortals == [ ]) ''
+              programs.swayward does not install ${lib.concatStringsSep ", " missingPortals} in
+              xdg.portal.extraPortals. Keep that option a plain list: a lib.mkDefault
+              list is discarded when another module sets it at normal priority.
+            '';
+            ''
+              touch $out
+            ''
+          );
+        }
+      );
 
       devShells = forAllSystems (
         system:
@@ -409,6 +446,65 @@
       overlays.default = final: _: {
         swayward = final.callPackage swayward-package { };
         swayward-swaymsg-shim = final.callPackage swayward-swaymsg-shim-package { };
+      };
+
+      nixosModules = rec {
+        swayward =
+          {
+            config,
+            lib,
+            pkgs,
+            ...
+          }:
+          let
+            cfg = config.programs.swayward;
+            system = pkgs.stdenv.hostPlatform.system;
+          in
+          {
+            options.programs.swayward = {
+              enable = lib.mkEnableOption "swayward, an i3/sway-compatible Wayland compositor";
+
+              package = lib.mkOption {
+                type = lib.types.package;
+                default = self.packages.${system}.swayward;
+                defaultText = lib.literalExpression "swayward.packages.\${pkgs.stdenv.hostPlatform.system}.swayward";
+                description = "The swayward package to install.";
+              };
+
+              swaymsgShim = lib.mkEnableOption "the `swaymsg` compatibility symlink to `swaywardmsg`";
+            };
+
+            config = lib.mkIf cfg.enable {
+              environment.systemPackages = [
+                cfg.package
+              ]
+              ++ lib.optional cfg.swaymsgShim (
+                pkgs.callPackage swayward-swaymsg-shim-package {
+                  swayward = cfg.package;
+                }
+              );
+
+              services.displayManager.sessionPackages = [ cfg.package ];
+              systemd.packages = [ cfg.package ];
+
+              # Portal backends named by resources/swayward-portals.conf.
+              xdg.portal = {
+                enable = lib.mkDefault true;
+                extraPortals = [
+                  pkgs.xdg-desktop-portal-gnome
+                  pkgs.xdg-desktop-portal-gtk
+                ];
+                configPackages = [ cfg.package ];
+              };
+
+              security.polkit.enable = lib.mkDefault true;
+              hardware.graphics.enable = lib.mkDefault true;
+              programs.dconf.enable = lib.mkDefault true;
+              services.gnome.gnome-keyring.enable = lib.mkDefault true;
+            };
+          };
+
+        default = swayward;
       };
     };
 }

@@ -67,6 +67,8 @@ VCS:            {{{ git_dir_vcs }}}
 Source:         {{{ git_dir_pack }}}
 
 BuildRequires:  cargo-rpm-macros >= 26
+BuildRequires:  rust >= 1.88
+BuildRequires:  cargo >= 1.88
 BuildRequires:  pkgconfig(udev)
 BuildRequires:  pkgconfig(gbm)
 BuildRequires:  pkgconfig(xkbcommon)
@@ -107,6 +109,9 @@ Recommends:     gnome-keyring
 # Optional: sway's own client. swayward ships swaywardmsg, so sway is not
 # required to drive the IPC socket.
 Suggests:       sway
+# Companion suite packages (shipped in the same COPR repository).
+Suggests:       swaywardlock
+Suggests:       swaywardgreet
 
 # Suggested utilities, bound in the default config
 Recommends:     foot

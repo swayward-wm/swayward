@@ -104,8 +104,54 @@ With Nix, where `VERSION` is the release version:
 nix profile install github:swayward-wm/swayward/swayward-vVERSION
 ```
 
-The flake provides `swayward`, `swayward-debug`, `swayward-swaymsg-shim`, and a
-dev shell (`nix flake check` runs the tests that work in the Nix sandbox).
+The flake provides `swayward`, `swayward-debug`, `swayward-swaymsg-shim`, a
+NixOS module, and a dev shell (`nix flake check` runs the tests that work in the
+Nix sandbox).
+
+### NixOS
+
+`nixosModules.default` installs the package and wires up a session:
+
+```nix
+{
+  inputs.swayward.url = "github:swayward-wm/swayward/swayward-vVERSION";
+
+  outputs = { nixpkgs, swayward, ... }: {
+    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
+      modules = [
+        swayward.nixosModules.default
+        {
+          nixpkgs.hostPlatform = "x86_64-linux";
+          programs.swayward.enable = true;
+        }
+        ({ pkgs, ... }: {
+          # X11 applications need the satellite compositor on PATH.
+          environment.systemPackages = [ pkgs.xwayland-satellite ];
+        })
+      ];
+    };
+  };
+}
+```
+
+`programs.swayward.enable` installs the package, registers the session with the
+display manager, ships its systemd user units, and configures `xdg.portal` from
+the package's `swayward-portals.conf` together with both backends that file
+names: `xdg-desktop-portal-gnome` for screenshots, screencasts, and global
+shortcuts, `gnome-keyring` for secrets, and `xdg-desktop-portal-gtk` as the
+fallback (with `RemoteDesktop` disabled). Your own `xdg.portal.extraPortals`
+entries merge with the shipped list; everything else it turns on (polkit,
+gnome-keyring, `dconf`, `hardware.graphics`) is `lib.mkDefault`, so your own
+settings win.
+
+| Option | Default | Effect |
+|---|---|---|
+| `package` | the flake's `swayward` | which build to install; the flake's own, so it does not follow your nixpkgs pin |
+| `swaymsgShim` | `false` | add the `bin/swaymsg` symlink for scripts that call sway's client by name |
+
+Leave `swaymsgShim` off when `sway` is installed too: both provide
+`bin/swaymsg`, and the two collide in `environment.systemPackages`.
+
 Without Nix, see
 [Build swayward](docs/BUILDING.md) (needs Rust 1.88+ and standard Wayland
 compositor build dependencies).
