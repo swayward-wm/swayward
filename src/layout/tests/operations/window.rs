@@ -28,14 +28,14 @@ pub(super) fn apply(op: Op, layout: &mut Layout<TestWindow>) -> Applied {
             mut params,
             next_to_id,
         } => {
+            if layout.has_window(&params.id) {
+                return Applied::Done;
+            }
+
             let mut found_next_to = false;
 
             if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
-                let win_id = move_.tile.window().0.id;
-                if win_id == params.id {
-                    return Applied::Done;
-                }
-                if win_id == next_to_id {
+                if move_.tile.window().0.id == next_to_id {
                     found_next_to = true;
                 }
             }
@@ -44,28 +44,16 @@ pub(super) fn apply(op: Op, layout: &mut Layout<TestWindow>) -> Applied {
                 MonitorSet::Normal { monitors, .. } => {
                     for mon in monitors {
                         for ws in &mut mon.workspaces {
-                            for win in ws.windows() {
-                                if win.0.id == params.id {
-                                    return Applied::Done;
-                                }
-
-                                if win.0.id == next_to_id {
-                                    found_next_to = true;
-                                }
+                            if ws.windows().any(|win| win.0.id == next_to_id) {
+                                found_next_to = true;
                             }
                         }
                     }
                 }
                 MonitorSet::NoOutputs { workspaces, .. } => {
                     for ws in workspaces {
-                        for win in ws.windows() {
-                            if win.0.id == params.id {
-                                return Applied::Done;
-                            }
-
-                            if win.0.id == next_to_id {
-                                found_next_to = true;
-                            }
+                        if ws.windows().any(|win| win.0.id == next_to_id) {
+                            found_next_to = true;
                         }
                     }
                 }
@@ -95,25 +83,17 @@ pub(super) fn apply(op: Op, layout: &mut Layout<TestWindow>) -> Applied {
             mut params,
             ws_name,
         } => {
+            if layout.has_window(&params.id) {
+                return Applied::Done;
+            }
+
             let ws_name = format!("ws{ws_name}");
             let mut ws_id = None;
-
-            if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
-                if move_.tile.window().0.id == params.id {
-                    return Applied::Done;
-                }
-            }
 
             match &mut layout.monitor_set {
                 MonitorSet::Normal { monitors, .. } => {
                     for mon in monitors {
                         for ws in &mut mon.workspaces {
-                            for win in ws.windows() {
-                                if win.0.id == params.id {
-                                    return Applied::Done;
-                                }
-                            }
-
                             if ws
                                 .name
                                 .as_ref()
@@ -126,12 +106,6 @@ pub(super) fn apply(op: Op, layout: &mut Layout<TestWindow>) -> Applied {
                 }
                 MonitorSet::NoOutputs { workspaces, .. } => {
                     for ws in workspaces {
-                        for win in ws.windows() {
-                            if win.0.id == params.id {
-                                return Applied::Done;
-                            }
-                        }
-
                         if ws
                             .name
                             .as_ref()
