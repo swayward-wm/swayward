@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/swayward.rs"]
+what = "carry one flag for the running `move <direction>`, set by the move itself, so the command arrange epilogue knows whether the container moved."
+why = "`cmd_move` arranges only when the move moved something (`sway/commands/move.c:715-718`); the move already returns that, so the epilogue reads the report instead of fingerprinting every workspace's tiling tree before and after each handler."

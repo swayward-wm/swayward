@@ -34,7 +34,7 @@ pub(crate) use outputs::{sway_subpixel_hinting, sway_transform};
 use visibility::*;
 use workspaces::describe_workspace_node;
 pub use workspaces::describe_workspaces;
-pub(crate) use workspaces::describe_workspaces_with_marks;
+pub(crate) use workspaces::{describe_workspaces_with_marks, stacked_roots};
 
 const ROOT_ID: i64 = 1;
 const SCRATCH_OUTPUT_ID: i64 = i32::MAX as i64;

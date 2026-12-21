@@ -875,3 +875,35 @@ fn tiling_criteria_skip_a_fullscreen_hinted_floater() {
     assert_eq!(marks("parent"), serde_json::json!(["tiled"]));
     assert_eq!(marks("dialog"), serde_json::json!([]));
 }
+
+/// Sway tests `view_has_executed_criteria` immediately before it records the
+/// criterion and runs it (`view_execute_criteria`, sway/tree/view.c:800-817),
+/// so a rule whose command re-enters the walk (`mark` rechecks the marked
+/// view, sway/tree/container.c:1582-1600) still runs exactly once. Checking
+/// the record only while picking the rules lets the re-entrant walk run a
+/// rule the outer walk then runs again.
+#[test]
+fn a_reentrant_for_window_rule_runs_once() {
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (1920, 1080));
+    for rule in [
+        r#"for_window [app_id="^reentrant$"] mark --add first"#,
+        // `mark --add --toggle` is its own inverse, so a second execution
+        // takes the mark back off.
+        r#"for_window [app_id="^reentrant$"] mark --add --toggle second"#,
+    ] {
+        let outcome = crate::command::execute(fixture.niri_state(), rule);
+        assert!(outcome[0].success, "{rule}: {outcome:?}");
+    }
+
+    let client = fixture.add_client();
+    map_test_window(&mut fixture, client, "reentrant");
+
+    let marks = fixture
+        .swayward()
+        .marks_by_window
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(marks, vec![vec!["first".to_owned(), "second".to_owned()]]);
+}

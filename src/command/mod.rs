@@ -28,7 +28,7 @@ pub(crate) use settings::{global_setting_executions, reset_global_setting_execut
 pub use targeted::run_for_window;
 use targeted::tiling_target;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CommandTarget {
     Window(crate::window::mapped::MappedId),
     Container(
@@ -60,11 +60,27 @@ pub(super) fn mapped_window(
     state: &crate::swayward::State,
     id: crate::window::mapped::MappedId,
 ) -> Option<smithay::desktop::Window> {
+    mapped_window_on_output(state, id).map(|(_, window)| window)
+}
+
+/// A mapped window with the output it sits on, which a window under an
+/// interactive move has none of.
+pub(super) fn mapped_window_on_output(
+    state: &crate::swayward::State,
+    id: crate::window::mapped::MappedId,
+) -> Option<(Option<&smithay::output::Output>, smithay::desktop::Window)> {
     state
         .swayward
         .layout
         .windows()
-        .find_map(|(_, mapped)| (mapped.id() == id).then(|| mapped.window.clone()))
+        .find_map(|(monitor, mapped)| {
+            (mapped.id() == id).then(|| {
+                (
+                    monitor.map(|monitor| monitor.output()),
+                    mapped.window.clone(),
+                )
+            })
+        })
 }
 
 pub(crate) fn create_output(

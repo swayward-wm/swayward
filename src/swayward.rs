@@ -306,6 +306,14 @@ pub struct Swayward {
     pub marks_by_container: ContainerMarks,
     /// Node-ID remaps during an active command list, in mutation order.
     pub(crate) command_node_remaps: Option<Vec<crate::layout::NodeRemap>>,
+    /// Whether the running `move <direction>` moved its container.
+    ///
+    /// `cmd_move` arranges only when the move moved something
+    /// (sway/commands/move.c:715-718). The move itself knows, so it reports
+    /// here and [`crate::command::arrange`] reads it; the alternative is
+    /// fingerprinting every workspace's tree before and after the handler to
+    /// rediscover what the move already returned.
+    pub(crate) command_moved_container: bool,
     pub runtime_window_rules: Vec<RuntimeWindowRule>,
     pub for_window: Vec<(crate::criteria::Criteria, String)>,
     /// Runtime `for_window` criteria added since the last successful reload.
@@ -1375,6 +1383,7 @@ impl Swayward {
             marks_by_window: HashMap::new(),
             marks_by_container: HashMap::new(),
             command_node_remaps: None,
+            command_moved_container: false,
             runtime_window_rules: Vec::new(),
             for_window: Vec::new(),
             runtime_for_window: HashSet::new(),

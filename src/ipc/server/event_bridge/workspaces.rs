@@ -1,17 +1,17 @@
 use super::*;
 
 impl State {
-    pub(super) fn ipc_refresh_workspaces(&self, current_tree: &swayward_ipc::Node) {
+    pub(super) fn ipc_refresh_workspaces(
+        &self,
+        current_tree: &TreeIndex,
+        previous_tree: Option<&TreeIndex>,
+    ) {
         let Some(server) = &self.swayward.ipc_server else {
             return;
         };
 
         let _span = tracy_client::span!("State::ipc_refresh_workspaces");
 
-        let previous_tree = serde_json::from_str::<swayward_ipc::Node>(
-            &server.query_state.borrow().event_baseline_tree,
-        )
-        .ok();
         let mut state = server.event_stream_state.borrow_mut();
         let state = &mut state.workspaces;
 
@@ -26,11 +26,7 @@ impl State {
             .cloned();
         let old_focused_node = old_focused
             .as_ref()
-            .and_then(|workspace| {
-                previous_tree
-                    .as_ref()
-                    .and_then(|tree| find_workspace_by_id(tree, workspace.id))
-            })
+            .and_then(|workspace| previous_tree.and_then(|tree| tree.workspace(workspace.id)))
             .cloned()
             .map(|mut workspace| {
                 workspace.focused = false;
@@ -42,7 +38,7 @@ impl State {
         let mut need_workspaces_changed = false;
         for (mon, ws_idx, ws) in layout.workspaces() {
             let id = ws.id().get();
-            let Some(current_node) = find_workspace_by_id(current_tree, id) else {
+            let Some(current_node) = current_tree.workspace(id) else {
                 continue;
             };
             seen.insert(id);
@@ -68,7 +64,7 @@ impl State {
 
             let output_name = mon.map(|mon| mon.output_name());
             if ipc_ws.name != ws.sway_name() {
-                if let Some(current) = find_workspace_by_id(current_tree, id).cloned() {
+                if let Some(current) = current_tree.workspace(id).cloned() {
                     events.push(Event::WorkspaceRenamed {
                         current: Box::new(current),
                     });
@@ -103,7 +99,7 @@ impl State {
             // Check if this workspace became focused.
             let is_focused = Some(id) == focused_ws_id;
             if is_focused && !ipc_ws.is_focused {
-                if let Some(mut current) = find_workspace_by_id(current_tree, id).cloned() {
+                if let Some(mut current) = current_tree.workspace(id).cloned() {
                     current.focused = true;
                     events.push(Event::WorkspaceFocusChanged {
                         old: old_focused_node.clone(),
@@ -124,7 +120,7 @@ impl State {
         if old_focused.is_some_and(|workspace| !seen.contains(&workspace.id)) {
             events.retain(|event| !matches!(event, Event::WorkspaceFocusChanged { .. }));
             if let Some(id) = focused_ws_id {
-                if let Some(mut current) = find_workspace_by_id(current_tree, id).cloned() {
+                if let Some(mut current) = current_tree.workspace(id).cloned() {
                     current.focused = true;
                     events.push(Event::WorkspaceFocusChanged {
                         old: old_focused_node.clone(),
@@ -141,8 +137,7 @@ impl State {
             .filter(|workspace| !seen.contains(&workspace.id))
         {
             if let Some(mut current) = previous_tree
-                .as_ref()
-                .and_then(|tree| find_workspace_by_id(tree, workspace.id))
+                .and_then(|tree| tree.workspace(workspace.id))
                 .cloned()
             {
                 current.nodes.clear();
@@ -182,7 +177,7 @@ impl State {
                 .workspaces()
                 .filter_map(|(mon, ws_idx, ws)| {
                     let id = ws.id().get();
-                    find_workspace_by_id(current_tree, id).map(|_| Workspace {
+                    current_tree.workspace(id).map(|_| Workspace {
                         id,
                         idx: u8::try_from(ws_idx + 1).unwrap_or(u8::MAX),
                         name: ws.sway_name(),

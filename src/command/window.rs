@@ -543,33 +543,39 @@ fn resize_change(
     }
 }
 
-fn resize_edge(axis: ResizeAxis) -> crate::utils::ResizeEdge {
-    match axis {
-        ResizeAxis::Up => crate::utils::ResizeEdge::TOP,
-        ResizeAxis::Down => crate::utils::ResizeEdge::BOTTOM,
-        ResizeAxis::Left => crate::utils::ResizeEdge::LEFT,
-        ResizeAxis::Right => crate::utils::ResizeEdge::RIGHT,
-        ResizeAxis::Width | ResizeAxis::Height => unreachable!(),
+/// A parsed resize axis as sway's handlers read it: `width` and `height`
+/// resize the container on that axis, while a direction resizes the one edge
+/// it names (`resize_adjust_tiled`, sway/sway/commands/resize.c:276-371).
+#[derive(Clone, Copy)]
+struct ResizeDirection {
+    /// The single edge a directional resize moves; `None` for `width` and
+    /// `height`, which move both edges of their axis.
+    edge: Option<crate::utils::ResizeEdge>,
+    horizontal: bool,
+}
+
+impl From<ResizeAxis> for ResizeDirection {
+    fn from(axis: ResizeAxis) -> Self {
+        use crate::utils::ResizeEdge;
+        let (edge, horizontal) = match axis {
+            ResizeAxis::Width => (None, true),
+            ResizeAxis::Height => (None, false),
+            ResizeAxis::Up => (Some(ResizeEdge::TOP), false),
+            ResizeAxis::Down => (Some(ResizeEdge::BOTTOM), false),
+            ResizeAxis::Left => (Some(ResizeEdge::LEFT), true),
+            ResizeAxis::Right => (Some(ResizeEdge::RIGHT), true),
+        };
+        Self { edge, horizontal }
     }
 }
 
 fn apply_resize(
     state: &mut State,
     target: ResolvedResizeTarget,
-    axis: ResizeAxis,
+    axis: ResizeDirection,
     change: SizeChange,
 ) -> Option<bool> {
-    let edge_and_axis = |axis| match axis {
-        ResizeAxis::Width => (None, true),
-        ResizeAxis::Height => (None, false),
-        direction => {
-            let edge = resize_edge(direction);
-            (
-                Some(edge),
-                edge.intersects(crate::utils::ResizeEdge::LEFT_RIGHT),
-            )
-        }
-    };
+    let ResizeDirection { edge, horizontal } = axis;
     if let (
         ResolvedResizeTarget::Window {
             window,
@@ -581,7 +587,6 @@ fn apply_resize(
         // A fullscreen floating view is still in `ws->floating`, so sway resizes its
         // pending box (sway/commands/resize.c:180-230). Oracle rows
         // fullscreen_floating_view_px_resize, fullscreen_floating_view_px_grow_two_outputs.
-        let (edge, horizontal) = edge_and_axis(axis);
         if let Some(changed) = state
             .swayward
             .layout
@@ -590,78 +595,34 @@ fn apply_resize(
             return Some(changed);
         }
     }
-    match (target, axis) {
-        (ResolvedResizeTarget::Window { window, .. }, ResizeAxis::Width) => state
-            .swayward
-            .layout
-            .set_window_width(Some(&window), change),
-        (ResolvedResizeTarget::Window { window, .. }, ResizeAxis::Height) => state
-            .swayward
-            .layout
-            .set_window_height(Some(&window), change),
-        (ResolvedResizeTarget::Container { workspace, node }, ResizeAxis::Width) => state
-            .swayward
-            .layout
-            .resize_tiling_node(workspace, node, true, change),
-        (ResolvedResizeTarget::Container { workspace, node }, ResizeAxis::Height) => state
-            .swayward
-            .layout
-            .resize_tiling_node(workspace, node, false, change),
-        (ResolvedResizeTarget::Window { window, .. }, direction) => state
-            .swayward
-            .layout
-            .resize_window_edge(Some(&window), resize_edge(direction), change),
-        (ResolvedResizeTarget::Container { workspace, node }, direction) => state
-            .swayward
-            .layout
-            .resize_tiling_node_edge(workspace, node, resize_edge(direction), change),
-        (
-            ResolvedResizeTarget::FloatingChild {
-                workspace,
-                root,
-                node,
-            },
-            ResizeAxis::Width,
-        ) => state
-            .swayward
-            .layout
-            .resize_floating_tree_node(workspace, root, node, true, change),
-        (
-            ResolvedResizeTarget::FloatingChild {
-                workspace,
-                root,
-                node,
-            },
-            ResizeAxis::Height,
-        ) => state
-            .swayward
-            .layout
-            .resize_floating_tree_node(workspace, root, node, false, change),
-        (
-            ResolvedResizeTarget::FloatingChild {
-                workspace,
-                root,
-                node,
-            },
-            direction,
-        ) => state.swayward.layout.resize_floating_tree_node_edge(
+    let layout = &mut state.swayward.layout;
+    match target {
+        ResolvedResizeTarget::Window { window, .. } => match edge {
+            None if horizontal => layout.set_window_width(Some(&window), change),
+            None => layout.set_window_height(Some(&window), change),
+            Some(edge) => layout.resize_window_edge(Some(&window), edge, change),
+        },
+        ResolvedResizeTarget::Container { workspace, node } => match edge {
+            None => layout.resize_tiling_node(workspace, node, horizontal, change),
+            Some(edge) => layout.resize_tiling_node_edge(workspace, node, edge, change),
+        },
+        ResolvedResizeTarget::FloatingChild {
             workspace,
             root,
             node,
-            resize_edge(direction),
-            change,
-        ),
-        (ResolvedResizeTarget::FloatingRoot { workspace, root }, axis) => {
+        } => match edge {
+            None => layout.resize_floating_tree_node(workspace, root, node, horizontal, change),
+            Some(edge) => {
+                layout.resize_floating_tree_node_edge(workspace, root, node, edge, change)
+            }
+        },
+        ResolvedResizeTarget::FloatingRoot { workspace, root } => {
             // resize_change picked px or the unitless default for a floating
             // target; a ppt-only request never reaches here.
             let (SizeChange::AdjustFixed(amount) | SizeChange::SetFixed(amount)) = change else {
                 return Some(false);
             };
-            let (edge, horizontal) = edge_and_axis(axis);
-            state
-                .swayward
-                .layout
-                .adjust_floating_tree_size(workspace, root, edge, horizontal, amount)
+            layout.adjust_floating_tree_size(workspace, root, edge, horizontal, amount)
         }
     }
 }
@@ -687,7 +648,7 @@ pub(super) fn resize(
         ));
     }
     let change = resize_change(grow, first, second, target.is_floating());
-    if apply_resize(state, target, axis, change) == Some(false) {
+    if apply_resize(state, target, axis.into(), change) == Some(false) {
         return Err(swayward_ipc::command::parse_error(
             "Cannot resize any further",
         ));

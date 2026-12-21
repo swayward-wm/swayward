@@ -149,36 +149,15 @@ pub(super) async fn handle_client(
             Err(err) => return Err(err).context("error reading IPC header"),
         }
 
-        if &header == CLOSE_SENTINEL {
+        let Some(frame) = read_frame(&mut read, &header).await? else {
             return Ok(());
-        }
-        // Decode the frame before interpreting the type. A request type this
-        // build does not model must still get a reply: sway answers IPC_SYNC
-        // with {"success": false} (`sway/sway/ipc-server.c:919-924`) and keeps
-        // the connection open for anything else (`ipc-server.c:927-929`).
-        let (raw_type, payload_len) = decode_header_raw(&header).inspect_err(|_| {
-            warn!(
-                bytes = %header.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" "),
-                ascii = %String::from_utf8_lossy(&header),
-                "invalid IPC header"
-            );
-        })?;
-        let msg_type = MessageType::try_from(raw_type).ok();
-        trace!(?msg_type, raw_type, payload_len, "received IPC request");
-        if payload_len > MAX_PAYLOAD_SIZE {
-            anyhow::bail!("IPC payload exceeds {MAX_PAYLOAD_SIZE} bytes");
-        }
-        let mut payload = vec![0; payload_len as usize];
-        read.read_exact(&mut payload)
-            .await
-            .context("error reading IPC payload")?;
+        };
 
-        if msg_type == Some(MessageType::Subscribe) {
-            let msg_type = MessageType::Subscribe;
-            let Subscriptions { applied, valid } = parse_subscriptions(&payload);
+        if frame.msg_type == Some(MessageType::Subscribe) {
+            let Subscriptions { applied, valid } = parse_subscriptions(&frame.payload);
             if !valid && applied.is_empty() {
                 write
-                    .write_all(&encode(msg_type, r#"{"success": false}"#)?)
+                    .write_all(&encode(MessageType::Subscribe, subscribe_reply(valid))?)
                     .await
                     .context("error writing IPC reply")?;
                 continue;
@@ -204,24 +183,11 @@ pub(super) async fn handle_client(
                 id,
                 event_streams: ctx.event_streams.clone(),
             };
-            let reply = if valid {
-                r#"{"success": true}"#
-            } else {
-                r#"{"success": false}"#
-            };
-            write
-                .write_all(&encode(msg_type, reply)?)
-                .await
-                .context("error writing IPC reply")?;
-
-            if valid && subscriptions.iter().any(|event| event == "tick") {
+            for message in subscribe_messages(&subscriptions, valid)? {
                 write
-                    .write_all(&swayward_ipc::wire::encode_raw(
-                        SwayEventType::Tick as u32,
-                        FIRST_TICK,
-                    )?)
+                    .write_all(&message)
                     .await
-                    .context("error writing initial tick event")?;
+                    .context("error writing IPC reply")?;
             }
             return handle_event_stream_client(EventStreamClient {
                 registration,
@@ -236,15 +202,12 @@ pub(super) async fn handle_client(
             .await;
         }
 
-        let reply = match msg_type {
-            Some(msg_type) => dispatch(&ctx, msg_type, &payload).await,
-            // IPC_SYNC, sway/include/ipc.h:20: sway decided not to support it
-            // and replies success:false rather than closing the socket.
-            None if raw_type == IPC_SYNC => br#"{"success": false}"#.to_vec(),
-            None => br#"{"success":false,"error":"not implemented"}"#.to_vec(),
-        };
+        let reply = request_reply(&ctx, &frame).await;
         write
-            .write_all(&swayward_ipc::wire::encode_raw_bytes(raw_type, &reply)?)
+            .write_all(&swayward_ipc::wire::encode_raw_bytes(
+                frame.raw_type,
+                &reply,
+            )?)
             .await
             .context("error writing IPC reply")?;
     }
@@ -253,6 +216,84 @@ pub(super) async fn handle_client(
 /// `IPC_SYNC`, `sway/include/ipc.h:20`. Not a `MessageType`: sway never
 /// implemented it and only keeps the code reserved.
 const IPC_SYNC: u32 = 11;
+
+/// One decoded IPC request.
+struct Frame {
+    raw_type: u32,
+    /// `None` for a request type this build does not model.
+    msg_type: Option<MessageType>,
+    payload: Vec<u8>,
+}
+
+/// Validate a filled header and read the payload that follows it, or `None`
+/// when the header is the close sentinel.
+///
+/// The frame is decoded before its type is interpreted. A request type this
+/// build does not model must still get a reply: sway answers IPC_SYNC with
+/// {"success": false} (`sway/sway/ipc-server.c:919-924`) and keeps the
+/// connection open for anything else (`ipc-server.c:927-929`).
+async fn read_frame(
+    read: &mut (impl AsyncRead + Unpin),
+    header: &[u8; HEADER_SIZE],
+) -> anyhow::Result<Option<Frame>> {
+    if header == CLOSE_SENTINEL {
+        return Ok(None);
+    }
+    let (raw_type, payload_len) = decode_header_raw(header).inspect_err(|_| {
+        warn!(
+            bytes = %header.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" "),
+            ascii = %String::from_utf8_lossy(header),
+            "invalid IPC header"
+        );
+    })?;
+    let msg_type = MessageType::try_from(raw_type).ok();
+    trace!(?msg_type, raw_type, payload_len, "received IPC request");
+    if payload_len > MAX_PAYLOAD_SIZE {
+        anyhow::bail!("IPC payload exceeds {MAX_PAYLOAD_SIZE} bytes");
+    }
+    let mut payload = vec![0; payload_len as usize];
+    read.read_exact(&mut payload)
+        .await
+        .context("error reading IPC payload")?;
+    Ok(Some(Frame {
+        raw_type,
+        msg_type,
+        payload,
+    }))
+}
+
+/// The reply to one request, subscribe aside.
+async fn request_reply(ctx: &ClientCtx, frame: &Frame) -> Vec<u8> {
+    match frame.msg_type {
+        Some(msg_type) => dispatch(ctx, msg_type, &frame.payload).await,
+        // IPC_SYNC, sway/include/ipc.h:20: sway decided not to support it
+        // and replies success:false rather than closing the socket.
+        None if frame.raw_type == IPC_SYNC => br#"{"success": false}"#.to_vec(),
+        None => br#"{"success":false,"error":"not implemented"}"#.to_vec(),
+    }
+}
+
+/// sway replies `{"success": false}` to an unparseable or unsupported
+/// subscribe and keeps the client, along with the masks it set before the bad
+/// entry (`sway/sway/ipc-server.c:733-765`).
+fn subscribe_reply(valid: bool) -> &'static str {
+    if valid {
+        r#"{"success": true}"#
+    } else {
+        r#"{"success": false}"#
+    }
+}
+
+/// What sway writes back for an `IPC_SUBSCRIBE`: the reply, then the initial
+/// tick when the client just subscribed to `tick`
+/// (`sway/sway/ipc-server.c:770-784`).
+fn subscribe_messages(applied: &[String], valid: bool) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut messages = vec![encode(MessageType::Subscribe, subscribe_reply(valid))?];
+    if valid && applied.iter().any(|event| event == "tick") {
+        messages.push(encode_raw(SwayEventType::Tick as u32, FIRST_TICK)?);
+    }
+    Ok(messages)
+}
 
 pub(super) async fn refresh_event_state(ctx: &ClientCtx) {
     let (reply, receiver) = async_channel::bounded(1);
@@ -385,62 +426,30 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
                     continue;
                 }
                 header_filled = 0;
-                if &header == CLOSE_SENTINEL {
+                let Some(frame) = read_frame(&mut read, &header).await? else {
                     return Ok(());
-                }
-                let (raw_type, payload_len) = decode_header_raw(&header)?;
-                if payload_len > MAX_PAYLOAD_SIZE {
-                    anyhow::bail!("IPC payload exceeds {MAX_PAYLOAD_SIZE} bytes");
-                }
-                let mut payload = vec![0; payload_len as usize];
-                read.read_exact(&mut payload)
-                    .await
-                    .context("error reading IPC payload")?;
-                let msg_type = MessageType::try_from(raw_type).ok();
+                };
                 // A subscribed connection stays a normal IPC connection in
                 // sway: `IPC_SUBSCRIBE` only sets `subscribed_events` and the
                 // client keeps being served by `ipc_client_handle_command`
                 // (`sway/sway/ipc-server.c:730-784`). Answer queries and
                 // commands here rather than dropping the client.
-                let Some(MessageType::Subscribe) = msg_type else {
-                    let reply = match msg_type {
-                        Some(msg_type) => dispatch(&ctx, msg_type, &payload).await,
-                        None if raw_type == IPC_SYNC => br#"{"success": false}"#.to_vec(),
-                        None => br#"{"success":false,"error":"not implemented"}"#.to_vec(),
-                    };
+                let Some(MessageType::Subscribe) = frame.msg_type else {
+                    let reply = request_reply(&ctx, &frame).await;
                     queue_ipc_message(
                         &mut write_buffer,
                         &mut write_buffer_size,
-                        &swayward_ipc::wire::encode_raw_bytes(raw_type, &reply)?,
+                        &swayward_ipc::wire::encode_raw_bytes(frame.raw_type, &reply)?,
                     )?;
                     continue;
                 };
-                let msg_type = MessageType::Subscribe;
-                // sway replies `{"success": false}` to an unparseable or
-                // unsupported subscribe and keeps the client, along with the
-                // masks it set before the bad entry
-                // (`sway/sway/ipc-server.c:733-765`).
-                let Subscriptions { applied, valid } = parse_subscriptions(&payload);
+                let Subscriptions { applied, valid } = parse_subscriptions(&frame.payload);
                 refresh_event_state(&ctx).await;
-                let send_first_tick = valid && applied.iter().any(|event| event == "tick");
+                let messages = subscribe_messages(&applied, valid)?;
                 subscriptions.extend(applied);
                 tick.set(subscriptions.contains("tick"));
-                let reply = if valid {
-                    r#"{"success": true}"#
-                } else {
-                    r#"{"success": false}"#
-                };
-                queue_ipc_message(
-                    &mut write_buffer,
-                    &mut write_buffer_size,
-                    &encode(msg_type, reply)?,
-                )?;
-                if send_first_tick {
-                    queue_ipc_message(
-                        &mut write_buffer,
-                        &mut write_buffer_size,
-                        &encode_raw(SwayEventType::Tick as u32, FIRST_TICK)?,
-                    )?;
+                for message in messages {
+                    queue_ipc_message(&mut write_buffer, &mut write_buffer_size, &message)?;
                 }
                 continue;
             }

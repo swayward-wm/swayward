@@ -1,437 +1,14 @@
+//! Criteria matching, marks, and the target helpers both dispatch tables
+//! share.
+
 use std::time::Duration;
 
 use swayward_ipc::command::FocusedNode;
 use swayward_ipc::{criteria, CommandOutcome};
 
-use super::movement::{
-    move_position, move_target_to_mark, move_target_to_workspace, move_workspace_to_output,
-};
-use super::{
-    execute, failure, focus, layout, movement, scratchpad, success, window, ClientColorClass,
-    Command, CommandTarget, Direction,
-};
+use super::{execute, failure, CommandTarget};
 use crate::swayward::State;
 use crate::window::mapped::ShortcutsInhibitPolicy;
-
-fn move_target_to_adjacent_output(
-    state: &mut State,
-    target: CommandTarget,
-    direction: Direction,
-    activate: crate::layout::ActivateWindow,
-) {
-    let (reference, window) = match target {
-        CommandTarget::Window(target) => {
-            let Some(found) = state
-                .swayward
-                .layout
-                .windows()
-                .find_map(|(monitor, mapped)| {
-                    (mapped.id() == target).then(|| {
-                        (
-                            monitor.map(|monitor| monitor.output()),
-                            mapped.window.clone(),
-                        )
-                    })
-                })
-            else {
-                return;
-            };
-            found
-        }
-        CommandTarget::Container(workspace, _) => {
-            let Some((_, workspace)) = state.swayward.layout.find_workspace_by_id(workspace) else {
-                return;
-            };
-            let Some(window) = workspace
-                .active_window()
-                .map(|mapped| mapped.window.clone())
-            else {
-                return;
-            };
-            let reference = state
-                .swayward
-                .layout
-                .windows()
-                .find_map(|(monitor, mapped)| {
-                    (mapped.window == window)
-                        .then(|| monitor.map(|monitor| monitor.output()))
-                        .flatten()
-                });
-            (reference, window)
-        }
-    };
-    // Sway's `container_move_to_next_output` asks `output_get_in_direction`
-    // for the output adjacent to the reference output's centre and stops at
-    // the layout edge (sway/commands/move.c:277-298, sway/tree/output.c:316-331).
-    let Some(reference) = reference else {
-        return;
-    };
-    let Some(reference_point) = state
-        .swayward
-        .global_space
-        .output_geometry(reference)
-        .map(crate::utils::center)
-    else {
-        return;
-    };
-    if let Some(output) = state
-        .swayward
-        .adjacent_output(reference, reference_point, direction)
-    {
-        let layout_direction = match direction {
-            Direction::Left => crate::layout::tiling_tree::Direction::Left,
-            Direction::Right => crate::layout::tiling_tree::Direction::Right,
-            Direction::Up => crate::layout::tiling_tree::Direction::Up,
-            Direction::Down => crate::layout::tiling_tree::Direction::Down,
-        };
-        match target {
-            CommandTarget::Window(_) => state.swayward.layout.move_window_to_output_from_direction(
-                &window,
-                &output,
-                layout_direction,
-                activate,
-            ),
-            CommandTarget::Container(workspace, node) => {
-                // `container_move_in_direction` leaves the seat focus alone
-                // (sway/commands/move.c:168-196, 277-298, 715-744), so a focused
-                // container keeps focus on its new output.
-                let focused = state
-                    .swayward
-                    .layout
-                    .active_workspace()
-                    .is_some_and(|active| {
-                        active.id() == workspace && active.focused_container_node() == Some(node)
-                    });
-                let layout = &mut state.swayward.layout;
-                let moved = layout.move_tiling_subtree_to_output_from_direction(
-                    workspace,
-                    node,
-                    &output,
-                    layout_direction,
-                );
-                if let Some(moved) = moved {
-                    if focused {
-                        layout.focus_tiling_node(moved.workspace, moved.node);
-                    }
-                    state.swayward.remap_container_marks(moved.remapped);
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn move_direction(
-    state: &mut State,
-    target: CommandTarget,
-    direction: Direction,
-    pixels: Option<i32>,
-    activate: crate::layout::ActivateWindow,
-    focused: bool,
-) -> CommandOutcome {
-    if matches!(
-        target,
-        CommandTarget::Window(target)
-            if state.swayward.layout.windows().any(|(_, mapped)| {
-                mapped.id() == target
-                    && state.swayward.layout.fullscreen_mode(&mapped.window)
-                        == Some(crate::layout::tiling_tree::FullscreenMode::Global)
-            })
-    ) {
-        return success();
-    }
-    let layout_direction = match direction {
-        Direction::Left => crate::layout::tiling_tree::Direction::Left,
-        Direction::Right => crate::layout::tiling_tree::Direction::Right,
-        Direction::Up => crate::layout::tiling_tree::Direction::Up,
-        Direction::Down => crate::layout::tiling_tree::Direction::Down,
-    };
-    let moved_within_workspace = if focused {
-        move_focused_direction(state, target, direction, layout_direction, activate)
-    } else {
-        match move_targeted_direction(state, target, direction, layout_direction, pixels, activate)
-        {
-            Ok(moved) => moved,
-            Err(outcome) => return outcome,
-        }
-    };
-    state.swayward.queue_redraw_all();
-    if moved_within_workspace && focused {
-        if let CommandTarget::Window(window) = target {
-            state.ipc_refresh_layout();
-            if let Some(server) = &state.swayward.ipc_server {
-                server.send_event(swayward_ipc::legacy::Event::WindowMoved {
-                    id: crate::ipc::tree::window_id(window),
-                });
-            }
-        }
-    }
-    success()
-}
-
-/// `move <direction>` on the focused container: tiled moves follow the
-/// focus, and a move that leaves the workspace edge crosses outputs.
-fn move_focused_direction(
-    state: &mut State,
-    target: CommandTarget,
-    direction: Direction,
-    layout_direction: crate::layout::tiling_tree::Direction,
-    activate: crate::layout::ActivateWindow,
-) -> bool {
-    let moved = match target {
-        CommandTarget::Container(workspace, node) => state
-            .swayward
-            .layout
-            .move_tiling_node_in_direction(workspace, node, layout_direction),
-        CommandTarget::Window(_) => match direction {
-            Direction::Left => state.swayward.layout.move_left(),
-            Direction::Right => state.swayward.layout.move_right(),
-            Direction::Up => state.swayward.layout.move_up(),
-            Direction::Down => state.swayward.layout.move_down(),
-        },
-    };
-    // A workspace-fullscreen container only considers outputs; anything
-    // inside a fullscreen ancestor stays put (sway/commands/move.c:303-312,
-    // 326-330).
-    let layout = &state.swayward.layout;
-    if !moved
-        && (layout.focused_fullscreen_mode().is_none()
-            || layout.focused_container_fullscreen_mode()
-                == Some(crate::layout::tiling_tree::FullscreenMode::Workspace))
-    {
-        move_target_to_adjacent_output(state, target, direction, activate);
-    }
-    moved
-}
-
-/// `move <direction>` on a criteria target.
-fn move_targeted_direction(
-    state: &mut State,
-    target: CommandTarget,
-    direction: Direction,
-    layout_direction: crate::layout::tiling_tree::Direction,
-    pixels: Option<i32>,
-    activate: crate::layout::ActivateWindow,
-) -> Result<bool, CommandOutcome> {
-    let target = match target {
-        CommandTarget::Window(target) => target,
-        CommandTarget::Container(workspace, node) => {
-            return Ok(state.swayward.layout.move_tiling_node_in_direction(
-                workspace,
-                node,
-                layout_direction,
-            ));
-        }
-    };
-    let window = state
-        .swayward
-        .layout
-        .windows()
-        .find_map(|(_, mapped)| (mapped.id() == target).then(|| mapped.window.clone()));
-    let Some(window) = window else {
-        return Err(failure("No matching node."));
-    };
-    let moved = state.swayward.layout.move_window_in_direction(
-        &window,
-        layout_direction,
-        f64::from(pixels.unwrap_or(10)),
-    );
-    if moved {
-        state.swayward.layout.rehome_floating_window(&window);
-    } else {
-        move_target_to_adjacent_output(state, CommandTarget::Window(target), direction, activate);
-    }
-    Ok(moved)
-}
-
-pub(super) fn set_client_colors(
-    state: &mut State,
-    class: ClientColorClass,
-    colors: swayward_ipc::command::ClientColors,
-) {
-    let colors = swayward_config::TitlebarColors {
-        border_color: swayward_config::Color::from_rgba8_unpremul(
-            colors.border[0],
-            colors.border[1],
-            colors.border[2],
-            colors.border[3],
-        ),
-        background_color: swayward_config::Color::from_rgba8_unpremul(
-            colors.background[0],
-            colors.background[1],
-            colors.background[2],
-            colors.background[3],
-        ),
-        text_color: swayward_config::Color::from_rgba8_unpremul(
-            colors.text[0],
-            colors.text[1],
-            colors.text[2],
-            colors.text[3],
-        ),
-    };
-    let mut config = state.swayward.config.borrow_mut();
-    *config.layout.titlebar.colors_mut(class) = colors;
-    state.swayward.layout.update_config(&config);
-    drop(config);
-    state.swayward.queue_redraw_all();
-}
-
-fn run_targeted(state: &mut State, command: &Command, found: Match) -> super::HandlerResult {
-    let target = found.target;
-    match command {
-        Command::Mark {
-            add,
-            toggle,
-            identifier,
-        } => {
-            mark_target(state, target, identifier, *add, *toggle);
-            Ok(None)
-        }
-        Command::Unmark(identifier) => {
-            unmark_target(state, target, identifier.as_deref());
-            Ok(None)
-        }
-        Command::Swap(swap_target) => {
-            super::handled_outcome(movement::swap_target(state, target, swap_target))
-        }
-        Command::MoveDirection { direction, pixels } => super::handled_outcome(move_direction(
-            state,
-            target,
-            *direction,
-            *pixels,
-            crate::layout::ActivateWindow::No,
-            false,
-        )),
-        Command::MovePosition(position) => {
-            move_position(state, Some(target), position).map_err(failure)?;
-            state.swayward.queue_redraw_all();
-            Ok(None)
-        }
-        Command::MoveToWorkspace {
-            target: workspace_target,
-            auto_back_and_forth,
-        } => {
-            let auto_back_and_forth = *auto_back_and_forth
-                && state
-                    .swayward
-                    .config
-                    .borrow()
-                    .input
-                    .workspace_auto_back_and_forth;
-            super::handled_outcome(move_target_to_workspace(
-                state,
-                target,
-                workspace_target.clone(),
-                true,
-                auto_back_and_forth,
-            ))
-        }
-        Command::MoveToMark(mark) => {
-            movement::refuse_global_fullscreen_move(state, target)?;
-            super::handled_outcome(move_target_to_mark(state, target, mark))
-        }
-        Command::MoveWorkspaceToOutput(output) => {
-            super::handled_outcome(move_workspace_to_output(state, Some(target), output))
-        }
-        Command::MoveToOutput(output) => movement::to_output_targeted(state, target, output),
-        Command::MoveScratchpad => super::handled(scratchpad::move_targeted(state, target)),
-        Command::ScratchpadShow => super::handled(scratchpad::show_targeted(state, target)),
-        Command::Fullscreen { mode, global } => {
-            super::handled(layout::fullscreen_targeted(state, target, *mode, *global))
-        }
-        Command::ShortcutsInhibitor(enable) => {
-            super::handled(set_shortcuts_inhibitor(state, target, *enable))
-        }
-        Command::InhibitIdle(mode) => super::handled(set_inhibit_idle(state, target, *mode)),
-        Command::AllowTearing(allow) => super::handled(set_allow_tearing(state, target, *allow)),
-        Command::MaxRenderTime(msec) => super::handled(set_max_render_time(state, target, *msec)),
-        Command::Sticky(value) => super::handled(window::sticky(state, target, value)),
-        Command::SetClientColors { class, colors } => {
-            set_client_colors(state, *class, *colors);
-            Ok(None)
-        }
-        Command::Opacity(value) => super::handled(window::opacity(state, target, *value, false)),
-        Command::OpacityRelative(value) => {
-            super::handled(window::opacity(state, target, *value, true))
-        }
-        Command::TitleFormat(format) => super::handled(window::title_format(state, target, format)),
-        Command::Border(border) => super::handled(window::border(state, target, border)),
-        Command::Floating(mode) => super::handled(window::floating(state, found.subject(), *mode)),
-        Command::Urgent(value) => super::handled(window::urgent(state, target, value)),
-        Command::Kill => super::handled(window::kill(state, found.subject())),
-        Command::ResizeSet { width, height } => {
-            super::handled(window::resize_set(state, target, *width, *height))
-        }
-        Command::Resize {
-            grow,
-            axis,
-            first,
-            second,
-        } => super::handled(window::resize(state, target, *grow, *axis, *first, *second)),
-        Command::Focus => super::handled(focus::targeted(state, target)),
-        Command::FocusWorkspace => super::handled(focus::targeted_workspace(state, target)),
-        Command::FocusDirection(direction) => {
-            super::handled(focus::targeted_direction(state, target, *direction))
-        }
-        Command::FocusOutput(identifier) => super::handled(focus::output(state, identifier)),
-        Command::Layout(value) => super::handled(layout::targeted(state, target, *value)),
-        Command::LayoutToggle(toggle) => {
-            super::handled(layout::toggle_targeted(state, target, toggle))
-        }
-        Command::LayoutDefault => super::handled(layout::default_targeted(state, target)),
-        Command::Split(value) => super::handled(layout::split_targeted(state, target, *value)),
-        Command::RenameWorkspace { old, new_name } => {
-            super::workspace::rename_targeted(state, target, old.as_ref(), new_name)
-        }
-        Command::Nop => Ok(None),
-        // A global handler: the matched container is irrelevant.
-        Command::SetLayoutOption(option) => {
-            Err(super::settings::execute_global_setting(state, option))
-        }
-        Command::FocusParent
-        | Command::FocusChild
-        | Command::FocusNext
-        | Command::FocusPrev
-        | Command::FocusNextSibling
-        | Command::FocusPrevSibling
-        | Command::FocusFloating
-        | Command::FocusTiling
-        | Command::FocusModeToggle
-        | Command::Workspace { .. }
-        | Command::AssignWorkspace { .. }
-        | Command::Reload
-        | Command::Exit
-        | Command::CreateOutput
-        | Command::InputSwitchLayout { .. }
-        | Command::Output { .. }
-        | Command::Gaps { .. }
-        | Command::GapsDefaults { .. }
-        | Command::WorkspaceGaps { .. }
-        | Command::Mode { .. }
-        | Command::Set { .. }
-        | Command::Bind { .. }
-        | Command::SwitchBind { .. }
-        | Command::Exec { .. }
-        | Command::Assign { .. }
-        | Command::NoFocus { .. }
-        | Command::ForWindow { .. } => Err(failure(
-            "criteria targets are not implemented for this command yet",
-        )),
-    }
-}
-
-pub(super) fn execute_targeted(
-    state: &mut State,
-    command: &Command,
-    found: Match,
-) -> CommandOutcome {
-    match run_targeted(state, command, found) {
-        Ok(_) => {
-            state.ipc_refresh_layout();
-            success()
-        }
-        Err(outcome) => outcome,
-    }
-}
 
 pub(super) fn tiling_target(
     state: &State,
@@ -837,8 +414,9 @@ impl Match {
 /// before children, then the hidden scratchpad
 /// (`sway/sway/tree/root.c:246-261`, `sway/sway/tree/workspace.c:836-850`).
 fn collect_candidates(state: &State) -> Vec<Candidate> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
+    use crate::layout::floating_tree::StackSlot;
     use crate::layout::tiling_tree::{IpcNode, IpcNodeKind};
 
     let layout = &state.swayward.layout;
@@ -903,25 +481,34 @@ fn collect_candidates(state: &State) -> Vec<Candidate> {
             &mut candidates,
             &mut snapshots,
         );
-        // GET_TREE's floating_nodes order: plain floating windows and
-        // floating groups, reversed (src/ipc/tree/workspaces.rs).
-        let plain_floating = workspace
-            .tiles_with_ipc_layouts()
-            .map(|(tile, _)| tile.window())
-            .filter(|mapped| workspace.is_floating_for_ipc(&mapped.window))
-            .map(|mapped| mapped.id())
+        // `workspace_for_each_container` walks `workspace->floating` in the
+        // one order GET_TREE serialises it in, so both read the same
+        // stacking (`crate::ipc::tree::stacked_roots`).
+        let mut groups = workspace
+            .ipc_floating_trees()
+            .map(|(root, tree, _)| (root, tree))
             .collect::<Vec<_>>();
-        for id in plain_floating.into_iter().rev() {
-            // A fullscreen floater stays parentless on the floating list, so
-            // it is still floating to criteria.
-            if let Some(mut snapshot) = snapshots.remove(&id) {
-                snapshot.floating = true;
-                candidates.push(Candidate::Window(snapshot));
+        for slot in crate::ipc::tree::stacked_roots(workspace) {
+            match slot {
+                StackSlot::Window(window) => {
+                    // A fullscreen floater stays parentless on the floating
+                    // list, so it is still floating to criteria.
+                    let Some(mapped) = mapped_by_window.get(&window) else {
+                        continue;
+                    };
+                    if let Some(mut snapshot) = snapshots.remove(&mapped.id()) {
+                        snapshot.floating = true;
+                        candidates.push(Candidate::Window(snapshot));
+                    }
+                }
+                StackSlot::Tree(root) => {
+                    let Some(index) = groups.iter().position(|(id, _)| *id == root) else {
+                        continue;
+                    };
+                    let (_, tree) = groups.remove(index);
+                    push_tree(tree, true, &mut candidates, &mut snapshots);
+                }
             }
-        }
-        let groups = workspace.ipc_floating_trees().collect::<Vec<_>>();
-        for (_, tree, _) in groups.into_iter().rev() {
-            push_tree(tree, true, &mut candidates, &mut snapshots);
         }
     }
     // A hidden scratchpad group has no workspace, so a match on one of its
@@ -956,7 +543,7 @@ fn collect_candidates(state: &State) -> Vec<Candidate> {
     let hidden = layout
         .scratchpad_windows()
         .map(|mapped| mapped.id())
-        .collect::<Vec<_>>();
+        .collect::<HashSet<_>>();
     let (hidden, rest): (Vec<_>, Vec<_>) = order.into_iter().partition(|id| hidden.contains(id));
     // A scratchpad container counts as floating whatever it was before it
     // was hidden, so `[tiling]` never matches it and `[floating]` does. The
@@ -965,7 +552,7 @@ fn collect_candidates(state: &State) -> Vec<Candidate> {
     let hidden_tiles = layout
         .scratchpad_tiles()
         .map(|(mapped, _)| mapped.id())
-        .collect::<Vec<_>>();
+        .collect::<HashSet<_>>();
     for id in hidden {
         if let Some(mut snapshot) = snapshots.remove(&id) {
             snapshot.floating = hidden_tiles.contains(&id);
@@ -980,120 +567,141 @@ fn collect_candidates(state: &State) -> Vec<Candidate> {
     candidates
 }
 
-/// The candidates `criteria` selects, in walk order, each target once.
-///
-/// Sway applies a criteria command to its matches in this order
-/// (`sway/sway/criteria.c:500-512`), so a command whose effect depends on
-/// order, such as `mark` moving a mark between targets, ends as sway does.
-pub(super) fn matching_targets(state: &State, criteria: &criteria::Criteria) -> Vec<Match> {
-    let candidates = collect_candidates(state);
-    let windows = || {
-        candidates.iter().filter_map(|candidate| match candidate {
-            Candidate::Window(snapshot) => Some(snapshot),
-            Candidate::Container(..) => None,
-        })
-    };
-    // `__focused__` compares against the focused view, so with a split or
-    // the workspace focused it matches nothing (`criteria_matches_view`,
-    // sway/sway/criteria.c:193-197, 453-465).
-    let focused_id = focused_id(state).filter(|_| focused_node(state) == FocusedNode::View);
-    // `con_id=__focused__` resolves against the seat's focused container,
-    // which may be a split with no view in it, so it is not the focused
-    // view's id (`sway/sway/criteria.c:682-690`).
-    let focus = criteria::Focus {
-        view: windows()
-            .find(|snapshot| Some(snapshot.id) == focused_id)
-            .map(|snapshot| snapshot.info(state))
-            .unwrap_or_default(),
-        con_id: focused_con_id(state),
-    };
-    if let Some(order) = criteria.urgent() {
-        // Sway stable-sorts the urgent views by urgency time and takes the
-        // oldest or the latest (`sway/sway/criteria.c:434-447`).
-        let mut urgent = windows()
-            .filter(|snapshot| criteria.matches(&snapshot.info(state), &focus))
-            .collect::<Vec<_>>();
-        urgent.sort_by_key(|snapshot| snapshot.urgent_since);
-        if matches!(order, criteria::Urgent::Latest) {
-            urgent.reverse();
-        }
-        return urgent
-            .first()
-            .map(|snapshot| Match {
-                target: CommandTarget::Window(snapshot.id),
-                node: None,
-            })
-            .into_iter()
-            .collect();
+/// One walk of every criteria candidate, reusable across the criteria of a
+/// command list or a `for_window` run.
+pub(super) struct Candidates(Vec<Candidate>);
+
+impl Candidates {
+    pub fn collect(state: &State) -> Self {
+        Self(collect_candidates(state))
     }
-    let mut targets: Vec<Match> = Vec::new();
-    for candidate in &candidates {
-        let found = match candidate {
-            Candidate::Window(snapshot) => criteria
-                .matches(&snapshot.info(state), &focus)
-                .then_some(Match {
+
+    /// The candidates `criteria` selects, in walk order, each target once.
+    ///
+    /// Sway applies a criteria command to its matches in this order
+    /// (`sway/sway/criteria.c:500-512`), so a command whose effect depends
+    /// on order, such as `mark` moving a mark between targets, ends as sway
+    /// does.
+    pub fn matching(&self, state: &State, criteria: &criteria::Criteria) -> Vec<Match> {
+        let candidates = &self.0;
+        let windows = || {
+            candidates.iter().filter_map(|candidate| match candidate {
+                Candidate::Window(snapshot) => Some(snapshot),
+                Candidate::Container(..) => None,
+            })
+        };
+        // `__focused__` compares against the focused view, so with a split or
+        // the workspace focused it matches nothing (`criteria_matches_view`,
+        // sway/sway/criteria.c:193-197, 453-465).
+        let focused_id = focused_id(state).filter(|_| focused_node(state) == FocusedNode::View);
+        // `con_id=__focused__` resolves against the seat's focused container,
+        // which may be a split with no view in it, so it is not the focused
+        // view's id (`sway/sway/criteria.c:682-690`).
+        let focus = criteria::Focus {
+            view: windows()
+                .find(|snapshot| Some(snapshot.id) == focused_id)
+                .map(|snapshot| snapshot.info(state))
+                .unwrap_or_default(),
+            con_id: focused_con_id(state),
+        };
+        if let Some(order) = criteria.urgent() {
+            // Sway stable-sorts the urgent views by urgency time and takes the
+            // oldest or the latest (`sway/sway/criteria.c:434-447`).
+            let mut urgent = windows()
+                .filter(|snapshot| criteria.matches(&snapshot.info(state), &focus))
+                .collect::<Vec<_>>();
+            urgent.sort_by_key(|snapshot| snapshot.urgent_since);
+            if matches!(order, criteria::Urgent::Latest) {
+                urgent.reverse();
+            }
+            return urgent
+                .first()
+                .map(|snapshot| Match {
                     target: CommandTarget::Window(snapshot.id),
                     node: None,
-                }),
-            Candidate::Container(target, node) => {
-                let marks = state
-                    .swayward
-                    .marks_by_container
-                    .get(node)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                criteria
-                    .matches_container(crate::ipc::tree::container_id(*node) as u64, marks, &focus)
-                    .then_some(Match {
-                        target: *target,
-                        node: Some(*node),
-                    })
-            }
-        };
-        if let Some(found) =
-            found.filter(|found| !targets.iter().any(|seen| seen.target == found.target))
-        {
-            targets.push(found);
+                })
+                .into_iter()
+                .collect();
         }
+        let mut seen = std::collections::HashSet::new();
+        let mut targets: Vec<Match> = Vec::new();
+        for candidate in candidates {
+            let found = match candidate {
+                Candidate::Window(snapshot) => criteria
+                    .matches(&snapshot.info(state), &focus)
+                    .then_some(Match {
+                        target: CommandTarget::Window(snapshot.id),
+                        node: None,
+                    }),
+                Candidate::Container(target, node) => {
+                    let marks = state
+                        .swayward
+                        .marks_by_container
+                        .get(node)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    criteria
+                        .matches_container(
+                            crate::ipc::tree::container_id(*node) as u64,
+                            marks,
+                            &focus,
+                        )
+                        .then_some(Match {
+                            target: *target,
+                            node: Some(*node),
+                        })
+                }
+            };
+            if let Some(found) = found.filter(|found| seen.insert(found.target)) {
+                targets.push(found);
+            }
+        }
+        targets
     }
-    targets
 }
 
-fn matching_ids(
-    state: &State,
-    criteria: &criteria::Criteria,
-) -> Vec<crate::window::mapped::MappedId> {
-    matching_targets(state, criteria)
-        .into_iter()
-        .filter_map(|found| match found.target {
-            CommandTarget::Window(id) => Some(id),
-            CommandTarget::Container(_, _) => None,
-        })
-        .collect()
+/// One criteria block's matches, for a caller with no walk to reuse.
+pub(super) fn matching_targets(state: &State, criteria: &criteria::Criteria) -> Vec<Match> {
+    Candidates::collect(state).matching(state, criteria)
 }
 
 /// Execute newly matching runtime `for_window` criteria once for this window.
 ///
-/// Sway records a criterion before executing its command, which also prevents a
-/// mark-producing rule from recursively executing itself.
+/// Sway collects the matching criteria once (`criteria_for_view`), then walks
+/// that list checking `view_has_executed_criteria` immediately before it
+/// records and runs each one (`view_execute_criteria`,
+/// sway/sway/tree/view.c:800-817). A rule whose command re-enters this walk,
+/// as `mark` does when it rechecks the marked view
+/// (sway/sway/tree/container.c:1582-1600), may therefore run a rule the
+/// outer walk has not reached yet; the record it leaves stops the outer walk
+/// from running it a second time.
 pub fn run_for_window(state: &mut State, id: crate::window::mapped::MappedId) {
-    let commands = state
+    if state.swayward.for_window.is_empty() {
+        return;
+    }
+    let candidates = Candidates::collect(state);
+    let target = CommandTarget::Window(id);
+    let rules = state
         .swayward
         .for_window
         .iter()
-        .filter_map(|(criteria, command)| {
-            let key = (id, criteria.raw().to_owned(), command.clone());
-            (!state.swayward.executed_for_window.contains(&key)
-                && matching_ids(state, criteria).contains(&id))
-            .then_some(key)
+        .filter(|(criteria, _)| {
+            candidates
+                .matching(state, criteria)
+                .iter()
+                .any(|found| found.target == target)
         })
+        .map(|(criteria, command)| (criteria.raw().to_owned(), command.clone()))
         .collect::<Vec<_>>();
-    for (id, raw, command) in commands {
-        let targeted = format!("[con_id={}] {command}", crate::ipc::tree::window_id(id));
-        state
+    for (raw, command) in rules {
+        if !state
             .swayward
             .executed_for_window
-            .insert((id, raw, command));
+            .insert((id, raw, command.clone()))
+        {
+            continue;
+        }
+        let targeted = format!("[con_id={}] {command}", crate::ipc::tree::window_id(id));
         let _ = execute(state, &targeted);
     }
 }

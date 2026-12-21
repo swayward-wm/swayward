@@ -132,10 +132,11 @@ pub(super) fn sway_event(
             serde_json::json!({"change":change,"container":container}),
         ),
         Event::WindowMoved { id } => {
-            let container =
-                serde_json::from_str::<serde_json::Value>(&query_state.event_baseline_tree)
-                    .ok()
-                    .and_then(|tree| find_node_by_id(&tree, id).cloned());
+            let container = query_state
+                .event_baseline_tree
+                .as_ref()
+                .and_then(|tree| find_node(tree, id))
+                .map(|node| serde_json::to_value(node).unwrap_or_default());
             (
                 SwayEventType::Window,
                 serde_json::json!({"change":"move","container":container}),

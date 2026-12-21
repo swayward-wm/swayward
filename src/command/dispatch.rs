@@ -1,16 +1,17 @@
+//! Sway's command list runner, and the two dispatch tables it feeds: one
+//! for a command with a criteria block and one for a command without
+//! (`sway/sway/commands.c:276-330`).
+
 use swayward_ipc::command::parse_with_variables;
 use swayward_ipc::CommandOutcome;
 
 use super::settings::execute_global_setting;
-use super::targeted::{
-    execute_targeted, focused_con_id, mark_focused, matching_targets, set_client_colors,
-    unmark_focused, unmark_target, Match,
-};
-use super::{
-    bindings, failure, focus, gaps, layout, movement, output, rules, scratchpad, session, success,
-    window, workspace, Command, ParsedCommand,
-};
+use super::targeted::{focused_con_id, matching_targets, Match};
+use super::{failure, focus, success, Command, ParsedCommand};
 use crate::swayward::State;
+
+mod criteria;
+mod focused;
 
 pub fn execute(state: &mut State, input: &str) -> Vec<CommandOutcome> {
     state.ipc_begin_workspace_transaction();
@@ -138,176 +139,41 @@ fn for_each_match<T>(
     last_failure.unwrap_or_else(success)
 }
 
-fn run_focused(state: &mut State, command: Command) -> super::HandlerResult {
-    match command {
-        Command::Swap(target) => movement::swap_focused(state, target),
-        // A bare `focus` without criteria has no container to focus
-        // (sway/sway/commands/focus.c:381-383).
-        Command::Focus => Err(failure("No container to focus was specified.")),
-        Command::FocusWorkspace => Err(failure("No container to focus was specified.")),
-        Command::FocusDirection(direction) => Ok(focus::direction(state, direction)),
-        Command::FocusOutput(identifier) => super::handled(focus::output(state, &identifier)),
-        Command::FocusParent => {
-            focus::parent(state);
-            Ok(None)
-        }
-        Command::FocusChild => {
-            focus::child(state);
-            Ok(None)
-        }
-        Command::FocusNext => Ok(focus::next_or_prev(state, true)),
-        Command::FocusPrev => Ok(focus::next_or_prev(state, false)),
-        Command::FocusNextSibling => Ok(focus::next_prev_sibling(state, true)),
-        Command::FocusPrevSibling => Ok(focus::next_prev_sibling(state, false)),
-        Command::FocusFloating => focus::mode(state, true),
-        Command::FocusTiling => focus::mode(state, false),
-        Command::FocusModeToggle => focus::mode_toggle(state),
-        Command::MoveDirection { direction, pixels } => {
-            movement::direction_focused(state, direction, pixels)
-        }
-        Command::MovePosition(position) => movement::position_focused(state, position),
-        Command::MoveToWorkspace {
-            target,
-            auto_back_and_forth,
-        } => movement::to_workspace_focused(state, target, auto_back_and_forth),
-        Command::MoveToMark(mark) => movement::to_mark_focused(state, &mark),
-        Command::MoveToOutput(target) => movement::to_output_focused(state, &target),
-        Command::MoveWorkspaceToOutput(target) => {
-            movement::workspace_to_output_focused(state, &target)
-        }
-        Command::MoveScratchpad => scratchpad::move_focused(state),
-        Command::ScratchpadShow => scratchpad::show_focused(state),
-        Command::LayoutDefault => super::handled(layout::default(state)),
-        Command::LayoutToggle(cycle) => super::handled(layout::toggle(state, &cycle)),
-        Command::Layout(value) => super::handled(layout::set(state, value)),
-        Command::Split(value) => super::handled(layout::split(state, value)),
-        Command::Fullscreen { mode, global } => {
-            layout::fullscreen(state, mode, global);
-            Ok(None)
-        }
-        Command::Opacity(value) => window::opacity_focused(state, value, false),
-        Command::OpacityRelative(value) => window::opacity_focused(state, value, true),
-        Command::TitleFormat(format) => window::title_format_focused(state, &format),
-        Command::ShortcutsInhibitor(enable) => window::shortcuts_inhibitor_focused(state, enable),
-        Command::InhibitIdle(mode) => window::inhibit_idle_focused(state, mode),
-        Command::AllowTearing(allow) => window::allow_tearing_focused(state, allow),
-        Command::MaxRenderTime(msec) => window::max_render_time_focused(state, msec),
-        Command::Sticky(value) => window::sticky_focused(state, &value),
-        Command::Border(border) => window::border_focused(state, &border),
-        Command::Floating(mode) => window::floating_focused(state, mode),
-        Command::Urgent(value) => window::urgent_focused(state, &value),
-        Command::Workspace {
-            target,
-            auto_back_and_forth,
-        } => workspace::activate(state, target, auto_back_and_forth),
-        Command::AssignWorkspace { target, outputs } => workspace::assign(state, target, &outputs),
-        Command::RenameWorkspace { old, new_name } => workspace::rename(state, old, new_name),
-        Command::Kill => window::kill_focused(state),
-        Command::ResizeSet { width, height } => window::resize_set_focused(state, width, height),
-        Command::Resize {
-            grow,
-            axis,
-            first,
-            second,
-        } => window::resize_focused(state, grow, axis, first, second),
-        Command::Reload => session::reload(state),
-        Command::Exit => session::exit(state),
-        Command::CreateOutput => output::create(state),
-        Command::InputSwitchLayout { identifier, target } => {
-            output::switch_layout(state, &identifier, target)
-        }
-        Command::Output { target, actions } => output::configure(state, target, actions),
-        Command::SetClientColors { class, colors } => {
-            set_client_colors(state, class, colors);
-            Ok(None)
-        }
-        Command::SetLayoutOption(option) => Err(execute_global_setting(state, &option)),
-        Command::Gaps {
-            inner,
-            sides,
-            all,
-            operation,
-            amount,
-        } => gaps::update(state, inner, sides, all, operation, amount),
-        Command::GapsDefaults {
-            inner,
-            sides,
-            amount,
-        } => gaps::defaults(state, inner, sides, amount),
-        Command::WorkspaceGaps {
-            name,
-            inner,
-            sides,
-            amount,
-        } => gaps::workspace(state, name, inner, sides, amount),
-        Command::Mode {
-            name,
-            pango_markup,
-            subcommand,
-        } => bindings::mode(state, name, pango_markup, subcommand),
-        Command::Set { name, value } => {
-            bindings::set_variable(state, name, value);
-            Ok(None)
-        }
-        Command::Bind {
-            key,
-            command,
-            keycode,
-            release,
-            locked,
-            inhibited,
-            no_repeat,
-            input_device,
-        } => bindings::bind(
-            state,
-            bindings::BindingCommand {
-                key,
-                command,
-                keycode,
-                release,
-                locked,
-                inhibited,
-                no_repeat,
-                input_device,
-            },
-        ),
-        Command::SwitchBind {
-            switch,
-            command,
-            locked,
-        } => bindings::switch_bind(state, switch, command, locked),
-        Command::Nop => Ok(None),
-        Command::Exec {
-            command,
-            no_startup_id,
-        } => session::exec(state, command, no_startup_id),
-        Command::Mark {
-            add,
-            toggle,
-            identifier,
-        } => mark_focused(state, add, toggle, &identifier),
-        Command::Unmark(identifier) => unmark_focused(state, identifier.as_deref()),
-        Command::Assign { criteria, target } => rules::assign(state, criteria, target),
-        Command::NoFocus { criteria } => rules::no_focus(state, criteria),
-        Command::ForWindow { criteria, command } => rules::for_window(state, criteria, command),
-    }
+/// How one entry of a command list is dispatched.
+enum Dispatch {
+    /// No criteria block: the handler runs once against the seat's focused
+    /// container (`sway/sway/commands.c:181-200`).
+    Focused,
+    /// A criteria block: the handler runs once per match, in walk order
+    /// (`sway/sway/commands.c:305-326`).
+    Matches {
+        /// Where this command's node remaps start, so a retained match an
+        /// earlier command moved resolves to the node it became.
+        remap_start: usize,
+        targets: Vec<Match>,
+    },
+    /// The entry is answered before any handler runs; this is its outcome.
+    Answered(CommandOutcome),
 }
 
-fn execute_one(
-    state: &mut State,
-    parsed: ParsedCommand,
-    retained_targets: &mut Option<(usize, Vec<Match>)>,
-) -> CommandOutcome {
-    let (remap_start, targets) = match parsed.criteria.as_ref() {
+impl Dispatch {
+    fn resolve(
+        state: &mut State,
+        parsed: &ParsedCommand,
+        retained_targets: &mut Option<(usize, Vec<Match>)>,
+    ) -> Self {
+        let Some(criteria) = parsed.criteria.as_ref() else {
+            return Self::Focused;
+        };
         // The block was parsed, and its regexes compiled, when the command
         // was parsed. Only `con_id=__focused__` depends on the focus the
         // command runs under, and sway treats a block that resolves to
         // nothing as empty (`sway/sway/criteria.c:19-42`), which its handler
         // answers with CMD_INVALID (`sway/sway/commands.c:236-242`).
-        Some(criteria) if criteria.is_empty_with(focused_con_id(state)) => {
-            return swayward_ipc::command::parse_error("Criteria is empty");
+        if criteria.is_empty_with(focused_con_id(state)) {
+            return Self::Answered(swayward_ipc::command::parse_error("Criteria is empty"));
         }
-        Some(criteria) => retained_targets
+        let (remap_start, targets) = retained_targets
             .get_or_insert_with(|| {
                 let remap_start = state
                     .swayward
@@ -316,12 +182,9 @@ fn execute_one(
                     .map_or(0, Vec::len);
                 (remap_start, matching_targets(state, criteria))
             })
-            .clone(),
-        None => (0, Vec::new()),
-    };
-    if parsed.criteria.is_some() {
+            .clone();
         if targets.is_empty() {
-            return failure("No matching node.");
+            return Self::Answered(failure("No matching node."));
         }
         if matches!(parsed.command, Command::Exit | Command::Reload) {
             let name = if matches!(parsed.command, Command::Exit) {
@@ -329,53 +192,85 @@ fn execute_one(
             } else {
                 "reload"
             };
-            return failure(format!("criteria are not supported for {name}"));
+            return Self::Answered(failure(format!("criteria are not supported for {name}")));
         }
-        // Every layout option is a sway global handler, and sway runs a
-        // handler once per criteria match whether or not it reads the matched
-        // container (`sway/sway/commands.c:305-326`).
-        if let Command::SetLayoutOption(option) = &parsed.command {
-            return for_each_match(targets, |_| execute_global_setting(state, option));
+        Self::Matches {
+            remap_start,
+            targets,
         }
-        // Sway's handlers move seat focus as they run, so the focus a match leaves behind is
-        // already on the seat stack when the next match runs: after `move` refocuses the old
-        // workspace (sway/commands/move.c:598-608) that view ranks as recently focused even
-        // if the next match moves it too.
-        return for_each_match(targets, |found| {
-            let Some(found) = found.resolve(state, remap_start) else {
-                return failure("No matching node.");
-            };
-            if let Command::Unmark(identifier) = &parsed.command {
-                unmark_target(state, found.target, identifier.as_deref());
-                return success();
-            }
-            let command = &parsed.command;
-            let arrange = super::arrange::before(state, command, Some(found.target));
-            let outcome = execute_targeted(state, command, found);
-            if let Some(arrange) = arrange.filter(|_| outcome.success) {
-                super::arrange::after(state, arrange);
-            }
-            state.update_keyboard_focus();
-            outcome
-        });
     }
+}
 
-    let arrange = super::arrange::before(
-        state,
-        &parsed.command,
-        super::targeted::focused_target(state),
-    );
-    let action = match run_focused(state, parsed.command) {
+/// The epilogue both dispatch tables share.
+///
+/// Sway's handler arranges what it changed before it returns
+/// (`sway/sway/tree/arrange.c:310-316`), so the IPC view of the layout is
+/// re-baselined after that arrange. A handler that answered with `Err`
+/// returns that outcome as it stands, including the few successful outcomes
+/// that intentionally skip this epilogue.
+fn finish(
+    state: &mut State,
+    arrange: Option<super::arrange::PendingArrange>,
+    handled: super::HandlerResult,
+) -> CommandOutcome {
+    let action = match handled {
         Ok(action) => action,
         Err(outcome) => return outcome,
     };
     if let Some(arrange) = arrange {
         super::arrange::after(state, arrange);
     }
-
     if let Some(action) = action {
         state.do_action(action, false);
     }
     state.ipc_refresh_layout();
     success()
+}
+
+fn execute_one(
+    state: &mut State,
+    parsed: ParsedCommand,
+    retained_targets: &mut Option<(usize, Vec<Match>)>,
+) -> CommandOutcome {
+    match Dispatch::resolve(state, &parsed, retained_targets) {
+        Dispatch::Answered(outcome) => outcome,
+        Dispatch::Focused => {
+            let target = super::targeted::focused_target(state);
+            let arrange = super::arrange::before(state, &parsed.command, target);
+            let handled = focused::run(state, parsed.command);
+            finish(state, arrange, handled)
+        }
+        // Sway's handlers move seat focus as they run, so the focus a match leaves behind is
+        // already on the seat stack when the next match runs: after `move` refocuses the old
+        // workspace (sway/commands/move.c:598-608) that view ranks as recently focused even
+        // if the next match moves it too.
+        Dispatch::Matches {
+            remap_start,
+            targets,
+        } => {
+            let command = &parsed.command;
+            for_each_match(targets, |found| {
+                // Every layout option is a sway global handler, and sway runs
+                // a handler once per criteria match whether or not it reads
+                // the matched container (`sway/sway/commands.c:305-326`), so
+                // the match is not resolved for one.
+                if let Command::SetLayoutOption(option) = command {
+                    return execute_global_setting(state, option);
+                }
+                let Some(found) = found.resolve(state, remap_start) else {
+                    return failure("No matching node.");
+                };
+                let arrange = super::arrange::before(state, command, Some(found.target));
+                let handled = criteria::run(state, command, found);
+                // Early-return `Err(success())` (e.g. `unmark`) intentionally skips
+                // both the arrange epilogue and `update_keyboard_focus`.
+                let skip_focus = matches!(&handled, Err(outcome) if outcome.success);
+                let outcome = finish(state, arrange, handled);
+                if !skip_focus {
+                    state.update_keyboard_focus();
+                }
+                outcome
+            })
+        }
+    }
 }

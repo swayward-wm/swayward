@@ -3,8 +3,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct QueryState {
     pub(super) loaded_config_file_name: String,
-    /// The serialised tree the event diff last ran against.
-    pub(super) event_baseline_tree: String,
+    /// The tree the event diff last ran against, as it was described.
+    pub(super) event_baseline_tree: Option<swayward_ipc::Node>,
 }
 
 pub(crate) fn ipc_outputs_snapshot(state: &State) -> crate::backend::IpcOutputMap {
@@ -224,6 +224,9 @@ fn tree_focus(node: &swayward_ipc::Node) -> Option<i64> {
         .find_map(tree_focus)
 }
 
+/// The node with `id` in a serialised tree, for tests that read a `GET_TREE`
+/// reply off the wire. The event bridge indexes the typed tree instead.
+#[cfg(test)]
 pub(crate) fn find_node_by_id(value: &serde_json::Value, id: i64) -> Option<&serde_json::Value> {
     if value.get("id").and_then(serde_json::Value::as_i64) == Some(id) {
         return Some(value);
@@ -235,37 +238,6 @@ pub(crate) fn find_node_by_id(value: &serde_json::Value, id: i64) -> Option<&ser
             .iter()
             .find_map(|child| find_node_by_id(child, id))
     })
-}
-
-pub(super) fn find_parent_of_node(
-    value: &serde_json::Value,
-    id: i64,
-) -> Option<&serde_json::Value> {
-    ["nodes", "floating_nodes"].into_iter().find_map(|key| {
-        let children = value.get(key)?.as_array()?;
-        if children
-            .iter()
-            .any(|child| child.get("id").and_then(serde_json::Value::as_i64) == Some(id))
-        {
-            return Some(value);
-        }
-        children
-            .iter()
-            .find_map(|child| find_parent_of_node(child, id))
-    })
-}
-
-pub(super) fn find_workspace_by_tree_id(
-    node: &swayward_ipc::Node,
-    id: i64,
-) -> Option<&swayward_ipc::Node> {
-    if node.node_type == swayward_ipc::NodeType::Workspace && node.id == id {
-        return Some(node);
-    }
-    node.nodes
-        .iter()
-        .chain(&node.floating_nodes)
-        .find_map(|child| find_workspace_by_tree_id(child, id))
 }
 
 pub(super) fn find_focused_node(node: &swayward_ipc::Node) -> Option<&swayward_ipc::Node> {
@@ -290,21 +262,6 @@ pub(super) fn clear_workspace_focus(node: &mut swayward_ipc::Node, hide: bool) {
     for child in node.nodes.iter_mut().chain(&mut node.floating_nodes) {
         clear_workspace_focus(child, hide);
     }
-}
-
-pub(super) fn find_workspace_by_id(
-    node: &swayward_ipc::Node,
-    id: u64,
-) -> Option<&swayward_ipc::Node> {
-    if node.node_type == swayward_ipc::NodeType::Workspace
-        && node.id == crate::ipc::tree::workspace_id(id)
-    {
-        return Some(node);
-    }
-    node.nodes
-        .iter()
-        .chain(&node.floating_nodes)
-        .find_map(|child| find_workspace_by_id(child, id))
 }
 
 /// Append every mark in the tree, parent before child, matching sway's

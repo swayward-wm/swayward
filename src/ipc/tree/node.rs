@@ -75,208 +75,312 @@ pub(crate) fn describe_tiling<'a, I>(
     container_marks: &ContainerMarks,
 ) -> Option<Node> {
     match node {
-        IpcNode::Split {
-            id,
-            layout,
-            title: _,
-            percent,
-            rect,
-            focus,
-            focused,
-            fullscreen_mode,
-            sticky,
-            children,
-        } => {
-            let children = children
-                .into_iter()
-                .filter_map(|child| {
-                    let id = match &child {
-                        IpcNode::Split { id, .. } | IpcNode::Leaf { id, .. } => *id,
-                    };
-                    describe_tiling(child, find_window, workspace_rect, marks, container_marks)
-                        .map(|node| (id, node))
-                })
-                .collect::<Vec<_>>();
-            let focus = focus
+        IpcNode::Split { .. } => {
+            describe_split(node, find_window, workspace_rect, marks, container_marks)
+        }
+        IpcNode::Leaf { .. } => describe_leaf(node, find_window, workspace_rect, marks),
+    }
+}
+
+/// One [`IpcNode::Split`] and the subtree below it.
+fn describe_split<'a, I>(
+    split: IpcNode<I>,
+    find_window: &impl Fn(&I) -> Option<&'a Mapped>,
+    workspace_rect: Rect,
+    marks: &WindowMarks,
+    container_marks: &ContainerMarks,
+) -> Option<Node> {
+    let IpcNode::Split {
+        id,
+        layout,
+        title: _,
+        percent,
+        rect,
+        focus,
+        focused,
+        fullscreen_mode,
+        sticky,
+        children,
+    } = split
+    else {
+        return None;
+    };
+    let (children, focus) = describe_split_children(
+        children,
+        &focus,
+        find_window,
+        workspace_rect,
+        marks,
+        container_marks,
+    );
+    let mut node = common_node(CommonNodeContext {
+        id: container_id(id),
+        node_type: NodeType::Con,
+        layout: ipc_layout(layout),
+        orientation: orientation(layout),
+        name: None,
+        rect: offset_rect(rect, workspace_rect),
+        nodes: children,
+        floating_nodes: vec![],
+        focus,
+        focused,
+        properties: NodeProperties::None {},
+    });
+    node.floating = Some("auto_off".into());
+    node.percent = percent;
+    node.scratchpad_state = Some("none".into());
+    node.fullscreen_mode = fullscreen_mode;
+    node.sticky = sticky;
+    node.marks = container_marks.get(&id).cloned().unwrap_or_default();
+    // A split reports whether any view below it is urgent
+    // (`container_has_urgent_child`, sway/sway/ipc-json.c:728-730).
+    node.urgent = node.nodes.iter().any(|child| child.urgent);
+    Some(node)
+}
+
+/// A split's described children, and its focus stack translated to their IPC
+/// ids. A child the layout no longer backs drops out of both.
+fn describe_split_children<'a, I>(
+    children: Vec<IpcNode<I>>,
+    focus: &[NodeId],
+    find_window: &impl Fn(&I) -> Option<&'a Mapped>,
+    workspace_rect: Rect,
+    marks: &WindowMarks,
+    container_marks: &ContainerMarks,
+) -> (Vec<Node>, Vec<i64>) {
+    let children = children
+        .into_iter()
+        .filter_map(|child| {
+            let id = match &child {
+                IpcNode::Split { id, .. } | IpcNode::Leaf { id, .. } => *id,
+            };
+            describe_tiling(child, find_window, workspace_rect, marks, container_marks)
+                .map(|node| (id, node))
+        })
+        .collect::<Vec<_>>();
+    let focus = focus
+        .iter()
+        .filter_map(|id| {
+            children
                 .iter()
-                .filter_map(|id| {
-                    children
-                        .iter()
-                        .find_map(|(child_id, node)| (child_id == id).then_some(node.id))
-                })
-                .collect();
-            let children = children.into_iter().map(|(_, node)| node).collect();
-            let mut node = common_node(CommonNodeContext {
-                id: container_id(id),
-                node_type: NodeType::Con,
-                layout: ipc_layout(layout),
-                orientation: orientation(layout),
-                name: None,
-                rect: offset_rect(rect, workspace_rect),
-                nodes: children,
-                floating_nodes: vec![],
-                focus,
-                focused,
-                properties: NodeProperties::None {},
-            });
-            node.floating = Some("auto_off".into());
-            node.percent = percent;
-            node.scratchpad_state = Some("none".into());
-            node.fullscreen_mode = fullscreen_mode;
-            node.sticky = sticky;
-            node.marks = container_marks.get(&id).cloned().unwrap_or_default();
-            // A split reports whether any view below it is urgent
-            // (`container_has_urgent_child`, sway/sway/ipc-json.c:728-730).
-            node.urgent = node.nodes.iter().any(|child| child.urgent);
-            Some(node)
+                .find_map(|(child_id, node)| (child_id == id).then_some(node.id))
+        })
+        .collect();
+    (children.into_iter().map(|(_, node)| node).collect(), focus)
+}
+
+/// One [`IpcNode::Leaf`], the view it holds and the boxes GET_TREE reports
+/// for it.
+fn describe_leaf<'a, I>(
+    leaf: IpcNode<I>,
+    find_window: &impl Fn(&I) -> Option<&'a Mapped>,
+    workspace_rect: Rect,
+    marks: &WindowMarks,
+) -> Option<Node> {
+    let IpcNode::Leaf {
+        window,
+        percent,
+        focused,
+        fullscreen_mode,
+        rect,
+        deco_rect,
+        border,
+        border_edges,
+        sticky,
+        mapped_under_fullscreen,
+        moved_under_fullscreen,
+        unarranged,
+        ..
+    } = leaf
+    else {
+        return None;
+    };
+    let Some(mapped) = find_window(&window) else {
+        warn!("omitting stale tree leaf from IPC output");
+        return None;
+    };
+    let frame = leaf_frame(LeafFrameContext {
+        mapped_under_fullscreen,
+        fullscreen_mode,
+        rect,
+        deco_rect,
+        border,
+        border_edges,
+        workspace_rect,
+    });
+    let mut node = describe_window(WindowNodeContext {
+        mapped,
+        rect: frame.rect,
+        border: frame.border,
+        border_width: frame.border_width,
+        window_rect: leaf_window_rect(&frame, fullscreen_mode, percent, workspace_rect),
+        node_type: NodeType::Con,
+        floating: "auto_off",
+        parent: None,
+        marks,
+        in_scratchpad: false,
+        visible: true,
+    });
+    node.percent = if mapped_under_fullscreen {
+        Some(0.)
+    } else {
+        percent
+    };
+    node.focused = focused;
+    node.fullscreen_mode = fullscreen_mode;
+    node.sticky = sticky;
+    node.deco_rect = match deco_rect {
+        Some(rect) if fullscreen_mode == 0 => {
+            rect_from(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
         }
-        IpcNode::Leaf {
-            window,
-            percent,
-            focused,
-            fullscreen_mode,
-            rect,
-            deco_rect,
-            border,
-            border_edges,
-            sticky,
-            mapped_under_fullscreen,
-            moved_under_fullscreen,
-            unarranged,
-            ..
-        } => {
-            let Some(mapped) = find_window(&window) else {
-                warn!("omitting stale tree leaf from IPC output");
-                return None;
-            };
-            let has_titlebar = deco_rect.is_some() && fullscreen_mode == 0;
-            // A view hidden under a fullscreen container has no box or border.
-            let frame = if mapped_under_fullscreen {
-                ViewFrame {
-                    rect: Rect::default(),
-                    border: NodeBorder::None,
-                    border_width: 0,
-                    has_titlebar,
-                    edges: border_edges,
-                }
-            } else {
-                ViewFrame {
-                    rect: offset_rect(rect, workspace_rect),
-                    border: ipc_border(border.0),
-                    border_width: ipc_border_width(border),
-                    has_titlebar,
-                    edges: border_edges,
-                }
-            };
-            let window_rect = if frame.rect.width == 0
-                && frame.rect.height == 0
-                && fullscreen_mode != 0
-                && percent.is_none()
-            {
-                Rect {
-                    width: workspace_rect.width,
-                    height: workspace_rect.height,
-                    ..Rect::default()
-                }
-            } else if fullscreen_mode != 0 && frame.rect.width > 0 && frame.rect.height > 0 {
-                // A fullscreen view's content is the output box, even while
-                // its container reports a tiled slot (`view_autoconfigure`,
-                // sway/sway/tree/view.c:358-363). A normal-border view keeps
-                // the title bar its tiled arrange enabled, so y is 0
-                // (sway/sway/ipc-json.c:596-601).
-                Rect {
-                    x: workspace_rect.x - frame.rect.x,
-                    y: if frame.border == NodeBorder::Normal {
-                        0
-                    } else {
-                        workspace_rect.y - frame.rect.y
-                    },
-                    width: workspace_rect.width,
-                    height: workspace_rect.height,
-                }
-            } else {
-                frame.window_rect()
-            };
-            let mut node = describe_window(WindowNodeContext {
-                mapped,
-                rect: frame.rect,
-                border: frame.border,
-                border_width: frame.border_width,
-                window_rect,
-                node_type: NodeType::Con,
-                floating: "auto_off",
-                parent: None,
-                marks,
-                in_scratchpad: false,
-                visible: true,
-            });
-            node.percent = if mapped_under_fullscreen {
-                Some(0.)
-            } else {
-                percent
-            };
-            node.focused = focused;
-            node.fullscreen_mode = fullscreen_mode;
-            node.sticky = sticky;
-            node.deco_rect = match deco_rect {
-                Some(rect) if fullscreen_mode == 0 => {
-                    rect_from(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
-                }
-                _ => Rect::default(),
-            };
-            if let Some(source) = moved_under_fullscreen {
-                // Sway zeroes a moved container's size and leaves it
-                // unarranged under the destination's fullscreen container
-                // (`container_move_to_workspace`, sway/sway/commands/move.c:220-229;
-                // `arrange_workspace`, sway/sway/tree/arrange.c:310-316), so the
-                // titlebar still claims its height from a zero-sized box and the
-                // view keeps its last content box.
-                let source = offset_rect(source, workspace_rect);
-                let titlebar = deco_rect.map_or(0, |rect| rect.size.h.round() as i32);
-                // A zero-sized box over its parent's: 0, unless the parent's own
-                // box is empty and sway omits the percent (sway/ipc-json.c:744-755).
-                node.percent = node.percent.map(|_| 0.);
-                node.rect = Rect {
-                    x: source.x,
-                    y: source.y,
-                    width: 0,
-                    height: -titlebar,
-                };
-                node.deco_rect = Rect {
-                    x: source.x,
-                    y: 0,
-                    width: 0,
-                    height: titlebar,
-                };
-                // A view mapped under fullscreen was never configured, so its
-                // content box is still calloc's zero box.
-                node.window_rect = if source.width == 0 && source.height == 0 {
-                    Rect::default()
-                } else {
-                    Rect {
-                        x: node.current_border_width,
-                        y: 0,
-                        width: (source.width - 2 * node.current_border_width).max(0),
-                        height: (source.height - node.current_border_width).max(0),
-                    }
-                };
-            }
-            if let Some(unarranged) = unarranged {
-                node.rect = if unarranged.absolute {
-                    let rect = unarranged.rect;
-                    rect_from(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
-                } else {
-                    offset_rect(unarranged.rect, workspace_rect)
-                };
-                let deco = unarranged.deco_rect;
-                node.deco_rect = rect_from(deco.loc.x, deco.loc.y, deco.size.w, deco.size.h);
-                if let Some(content) = unarranged.window_rect {
-                    node.window_rect =
-                        rect_from(content.loc.x, content.loc.y, content.size.w, content.size.h);
-                }
-            }
-            Some(node)
+        _ => Rect::default(),
+    };
+    if let Some(source) = moved_under_fullscreen {
+        apply_moved_under_fullscreen(&mut node, source, deco_rect, workspace_rect);
+    }
+    if let Some(unarranged) = unarranged {
+        apply_unarranged(&mut node, unarranged, workspace_rect);
+    }
+    Some(node)
+}
+
+/// What a leaf's [`ViewFrame`] is built from, as [`IpcNode::Leaf`] carries it.
+struct LeafFrameContext {
+    mapped_under_fullscreen: bool,
+    fullscreen_mode: i32,
+    rect: Rectangle<f64, Logical>,
+    deco_rect: Option<Rectangle<f64, Logical>>,
+    border: (swayward_ipc::command::BorderStyle, u16),
+    border_edges: ResizeEdge,
+    workspace_rect: Rect,
+}
+
+/// A leaf's container box and border. A view hidden under a fullscreen
+/// container has neither.
+fn leaf_frame(context: LeafFrameContext) -> ViewFrame {
+    let LeafFrameContext {
+        mapped_under_fullscreen,
+        fullscreen_mode,
+        rect,
+        deco_rect,
+        border,
+        border_edges,
+        workspace_rect,
+    } = context;
+    let has_titlebar = deco_rect.is_some() && fullscreen_mode == 0;
+    if mapped_under_fullscreen {
+        ViewFrame {
+            rect: Rect::default(),
+            border: NodeBorder::None,
+            border_width: 0,
+            has_titlebar,
+            edges: border_edges,
         }
+    } else {
+        ViewFrame {
+            rect: offset_rect(rect, workspace_rect),
+            border: ipc_border(border.0),
+            border_width: ipc_border_width(border),
+            has_titlebar,
+            edges: border_edges,
+        }
+    }
+}
+
+/// The content box a leaf reports in `window_rect`.
+fn leaf_window_rect(
+    frame: &ViewFrame,
+    fullscreen_mode: i32,
+    percent: Option<f64>,
+    workspace_rect: Rect,
+) -> Rect {
+    if frame.rect.width == 0 && frame.rect.height == 0 && fullscreen_mode != 0 && percent.is_none()
+    {
+        Rect {
+            width: workspace_rect.width,
+            height: workspace_rect.height,
+            ..Rect::default()
+        }
+    } else if fullscreen_mode != 0 && frame.rect.width > 0 && frame.rect.height > 0 {
+        // A fullscreen view's content is the output box, even while
+        // its container reports a tiled slot (`view_autoconfigure`,
+        // sway/sway/tree/view.c:358-363). A normal-border view keeps
+        // the title bar its tiled arrange enabled, so y is 0
+        // (sway/sway/ipc-json.c:596-601).
+        Rect {
+            x: workspace_rect.x - frame.rect.x,
+            y: if frame.border == NodeBorder::Normal {
+                0
+            } else {
+                workspace_rect.y - frame.rect.y
+            },
+            width: workspace_rect.width,
+            height: workspace_rect.height,
+        }
+    } else {
+        frame.window_rect()
+    }
+}
+
+/// Sway zeroes a moved container's size and leaves it unarranged under the
+/// destination's fullscreen container (`container_move_to_workspace`,
+/// sway/sway/commands/move.c:220-229; `arrange_workspace`,
+/// sway/sway/tree/arrange.c:310-316), so the titlebar still claims its height
+/// from a zero-sized box and the view keeps its last content box.
+fn apply_moved_under_fullscreen(
+    node: &mut Node,
+    source: Rectangle<f64, Logical>,
+    deco_rect: Option<Rectangle<f64, Logical>>,
+    workspace_rect: Rect,
+) {
+    let source = offset_rect(source, workspace_rect);
+    let titlebar = deco_rect.map_or(0, |rect| rect.size.h.round() as i32);
+    // A zero-sized box over its parent's: 0, unless the parent's own
+    // box is empty and sway omits the percent (sway/ipc-json.c:744-755).
+    node.percent = node.percent.map(|_| 0.);
+    node.rect = Rect {
+        x: source.x,
+        y: source.y,
+        width: 0,
+        height: -titlebar,
+    };
+    node.deco_rect = Rect {
+        x: source.x,
+        y: 0,
+        width: 0,
+        height: titlebar,
+    };
+    // A view mapped under fullscreen was never configured, so its
+    // content box is still calloc's zero box.
+    node.window_rect = if source.width == 0 && source.height == 0 {
+        Rect::default()
+    } else {
+        Rect {
+            x: node.current_border_width,
+            y: 0,
+            width: (source.width - 2 * node.current_border_width).max(0),
+            height: (source.height - node.current_border_width).max(0),
+        }
+    };
+}
+
+/// The boxes sway reports for a leaf it left unarranged beside a fullscreen
+/// container, overriding the ones derived from the leaf's slot.
+fn apply_unarranged(
+    node: &mut Node,
+    unarranged: crate::layout::tiling_tree::UnarrangedIpc,
+    workspace_rect: Rect,
+) {
+    node.rect = if unarranged.absolute {
+        let rect = unarranged.rect;
+        rect_from(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
+    } else {
+        offset_rect(unarranged.rect, workspace_rect)
+    };
+    let deco = unarranged.deco_rect;
+    node.deco_rect = rect_from(deco.loc.x, deco.loc.y, deco.size.w, deco.size.h);
+    if let Some(content) = unarranged.window_rect {
+        node.window_rect = rect_from(content.loc.x, content.loc.y, content.size.w, content.size.h);
     }
 }
 

@@ -17,25 +17,26 @@ pub(super) struct PendingArrange {
     workspaces: Vec<WorkspaceId>,
     root: bool,
     /// `move <direction>` arranges only when the container moved
-    /// (sway/commands/move.c:715-718).
-    unless_unchanged: Option<Vec<Fingerprint>>,
+    /// (sway/commands/move.c:715-718), which the move reports in
+    /// [`crate::swayward::Swayward::command_moved_container`].
+    unless_unmoved: bool,
     /// `move to mark` arranges the parent of the moved container's new place
     /// (sway/commands/move.c:617-625).
     moved: Option<CommandTarget>,
 }
 
-type Fingerprint = (WorkspaceId, Vec<crate::layout::tiling_tree::NodeId>);
-
 pub(super) fn before(
-    state: &State,
+    state: &mut State,
     command: &Command,
     target: Option<CommandTarget>,
 ) -> Option<PendingArrange> {
+    // Each handler reports its own move; the last one's report is spent.
+    state.swayward.command_moved_container = false;
     let target = target?;
     let pending = |workspaces| PendingArrange {
         workspaces,
         root: false,
-        unless_unchanged: None,
+        unless_unmoved: false,
         moved: None,
     };
     match command {
@@ -51,7 +52,7 @@ pub(super) fn before(
         Command::MoveDirection { .. } => {
             let workspace = tiled_workspace(state, target)?;
             Some(PendingArrange {
-                unless_unchanged: Some(fingerprints(state)),
+                unless_unmoved: true,
                 moved: Some(target),
                 ..pending(vec![workspace])
             })
@@ -70,10 +71,7 @@ pub(super) fn before(
 }
 
 pub(super) fn after(state: &mut State, pending: PendingArrange) {
-    if pending
-        .unless_unchanged
-        .is_some_and(|before| before == fingerprints(state))
-    {
+    if pending.unless_unmoved && !state.swayward.command_moved_container {
         return;
     }
     let mut workspaces = pending.workspaces;
@@ -146,23 +144,5 @@ fn swap_workspaces(state: &State, source: CommandTarget, swap: &SwapTarget) -> V
         .into_iter()
         .flatten()
         .filter_map(|target| workspace_child_workspace(state, target))
-        .collect()
-}
-
-/// Every workspace's tiling tree shape, to tell whether a `move` moved anything.
-fn fingerprints(state: &State) -> Vec<Fingerprint> {
-    state
-        .swayward
-        .layout
-        .workspaces()
-        .map(|(_, _, workspace)| {
-            let nodes = workspace
-                .ipc_tiling_tree()
-                .nodes()
-                .into_iter()
-                .map(|(node, _)| node)
-                .collect();
-            (workspace.id(), nodes)
-        })
         .collect()
 }

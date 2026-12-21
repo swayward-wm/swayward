@@ -77,12 +77,7 @@ fn directional(
             workspace.floating_is_active() && !workspace.focused_floating_tree_child()
         })
     {
-        let direction = match direction {
-            Direction::Left => crate::layout::tiling_tree::Direction::Left,
-            Direction::Right => crate::layout::tiling_tree::Direction::Right,
-            Direction::Up => crate::layout::tiling_tree::Direction::Up,
-            Direction::Down => crate::layout::tiling_tree::Direction::Down,
-        };
+        let direction = super::movement::layout_direction(direction);
         if state
             .swayward
             .layout
@@ -255,12 +250,7 @@ pub(super) fn mode(state: &mut State, floating: bool) -> Result<Option<Action>, 
 pub(super) fn targeted(state: &mut State, target: CommandTarget) -> Result<(), CommandOutcome> {
     match target {
         CommandTarget::Window(target) => {
-            let window = state
-                .swayward
-                .layout
-                .windows()
-                .find_map(|(_, mapped)| (mapped.id() == target).then(|| mapped.window.clone()));
-            let Some(window) = window else {
+            let Some(window) = super::mapped_window(state, target) else {
                 return Err(failure("No matching node."));
             };
             if state.swayward.layout.is_scratchpad_hidden(&window) {
@@ -310,12 +300,7 @@ pub(super) fn targeted_workspace(
     let CommandTarget::Window(target_id) = target else {
         return Err(failure("No container to focus was specified."));
     };
-    let window = state
-        .swayward
-        .layout
-        .windows()
-        .find_map(|(_, mapped)| (mapped.id() == target_id).then(|| mapped.window.clone()));
-    let Some(window) = window else {
+    let Some(window) = super::mapped_window(state, target_id) else {
         return Err(failure("No matching node."));
     };
     let target_workspace = state
@@ -355,12 +340,7 @@ pub(super) fn targeted_direction(
     let CommandTarget::Window(target) = target else {
         return Err(failure("directional focus requires a window target"));
     };
-    let window = state
-        .swayward
-        .layout
-        .windows()
-        .find_map(|(_, mapped)| (mapped.id() == target).then(|| mapped.window.clone()));
-    let Some(window) = window else {
+    let Some(window) = super::mapped_window(state, target) else {
         return Err(failure("No matching node."));
     };
     state.swayward.layout.activate_window(&window);

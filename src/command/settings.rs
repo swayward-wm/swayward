@@ -2,7 +2,7 @@ use swayward_config::{Config, Layout, Titlebar};
 use swayward_ipc::command::LayoutOption;
 use swayward_ipc::CommandOutcome;
 
-use super::{failure, success};
+use super::{failure, success, ClientColorClass};
 use crate::swayward::State;
 
 #[cfg(test)]
@@ -253,6 +253,40 @@ fn apply_input(config: &mut Config, option: &LayoutOption) -> Applied {
         _ => return None,
     }
     Some(Ok(()))
+}
+
+/// `client.focused`, `client.unfocused` and friends: sway stores the
+/// colours on the config and re-renders (`sway/sway/commands/client.c`).
+pub(super) fn set_client_colors(
+    state: &mut State,
+    class: ClientColorClass,
+    colors: swayward_ipc::command::ClientColors,
+) {
+    let colors = swayward_config::TitlebarColors {
+        border_color: swayward_config::Color::from_rgba8_unpremul(
+            colors.border[0],
+            colors.border[1],
+            colors.border[2],
+            colors.border[3],
+        ),
+        background_color: swayward_config::Color::from_rgba8_unpremul(
+            colors.background[0],
+            colors.background[1],
+            colors.background[2],
+            colors.background[3],
+        ),
+        text_color: swayward_config::Color::from_rgba8_unpremul(
+            colors.text[0],
+            colors.text[1],
+            colors.text[2],
+            colors.text[3],
+        ),
+    };
+    let mut config = state.swayward.config.borrow_mut();
+    *config.layout.titlebar.colors_mut(class) = colors;
+    state.swayward.layout.update_config(&config);
+    drop(config);
+    state.swayward.queue_redraw_all();
 }
 
 #[cfg(test)]

@@ -239,7 +239,53 @@ fn tiled_part(context: &WorkspaceNodeContext<'_>, state: &WorkspaceState) -> Nod
     tiled
 }
 
-/// Floating groups first, then single floating windows, topmost first.
+/// The workspace's floating containers in `workspace->floating` order,
+/// bottom to top.
+///
+/// Sway keeps groups and single windows in that one list
+/// (sway/sway/ipc-json.c:532-540). A fullscreen floating view is a tiled
+/// tile here, but sway keeps it at its slot in the list
+/// (sway/sway/tree/container.c:1186-1218), so it sorts by the stamp it left
+/// the floating layer with; one that never had a slot is on top.
+///
+/// GET_TREE serialises `floating_nodes` from this list and
+/// `workspace_for_each_container` walks it in the same order
+/// (sway/sway/tree/workspace.c:836-850), so criteria matching and the tree
+/// reply agree on the stacking order.
+pub(crate) fn stacked_roots(
+    workspace: &crate::layout::workspace::Workspace<Mapped>,
+) -> Vec<StackSlot<Window>> {
+    let mut slots = workspace
+        .ipc_floating_trees()
+        .map(|(root, _, _)| StackSlot::Tree(root))
+        .chain(
+            workspace
+                .tiles_with_ipc_layouts()
+                .map(|(tile, _)| tile.window().window.clone())
+                .filter(|window| workspace.is_floating_for_ipc(window))
+                .map(StackSlot::Window),
+        )
+        .collect::<Vec<_>>();
+    let stacking = workspace.floating().stacking_stamps();
+    // The sort is stable, so roots the floating layer no longer stacks keep
+    // groups ahead of single windows, as the chain above built them.
+    slots.sort_by_key(|slot| {
+        if let Some(index) = stacking.iter().position(|(candidate, _)| candidate == slot) {
+            return (stacking[index].1, Reverse(index));
+        }
+        let stamp = match slot {
+            StackSlot::Window(window) => workspace
+                .tiles()
+                .find(|tile| tile.window().window == *window)
+                .and_then(|tile| tile.floating_stamp()),
+            StackSlot::Tree(_) => None,
+        };
+        (stamp.unwrap_or(u64::MAX), Reverse(0))
+    });
+    slots
+}
+
+/// The workspace's floating nodes, in [`stacked_roots`] order.
 fn floating_part(context: &WorkspaceNodeContext<'_>, state: &WorkspaceState) -> Vec<Node> {
     let workspace = context.workspace;
     let active_window = state
@@ -294,27 +340,8 @@ fn floating_part(context: &WorkspaceNodeContext<'_>, state: &WorkspaceState) -> 
                 }),
         )
         .collect::<Vec<_>>();
-    // Sway lists the workspace's floating containers bottom to top, a group
-    // and a single window in one list (`workspace->floating`,
-    // sway/ipc-json.c:532-540). A fullscreen floating view is a tiled tile
-    // here, but sway keeps it at its slot in that list
-    // (sway/tree/container.c:1186-1218), so it sorts by the stamp it left
-    // the floating layer with; one that never had a slot is on top.
-    let stacking = workspace.floating().stacking_stamps();
-    let key = |slot: &StackSlot<_>| {
-        if let Some(index) = stacking.iter().position(|(candidate, _)| candidate == slot) {
-            return (stacking[index].1, std::cmp::Reverse(index));
-        }
-        let stamp = match slot {
-            StackSlot::Window(window) => workspace
-                .tiles()
-                .find(|tile| tile.window().window == *window)
-                .and_then(|tile| tile.floating_stamp()),
-            StackSlot::Tree(_) => None,
-        };
-        (stamp.unwrap_or(u64::MAX), std::cmp::Reverse(0))
-    };
-    floating_nodes.sort_by_key(|(slot, _)| key(slot));
+    let order = stacked_roots(workspace);
+    floating_nodes.sort_by_key(|(slot, _)| order.iter().position(|candidate| candidate == slot));
     floating_nodes.into_iter().map(|(_, node)| node).collect()
 }
 

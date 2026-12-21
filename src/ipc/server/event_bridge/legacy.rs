@@ -86,14 +86,13 @@ impl State {
     /// IPC server is running.
     pub(crate) fn ipc_container_snapshot(&self, id: i64) -> Option<serde_json::Value> {
         self.swayward.ipc_server.as_ref()?;
-        let tree = serde_json::to_value(crate::ipc::tree::describe_tree(
+        let tree = crate::ipc::tree::describe_tree(
             &self.swayward.layout,
             &self.swayward.global_space,
             &self.swayward.marks_by_window,
             &self.swayward.marks_by_container,
-        ))
-        .unwrap_or_default();
-        find_node_by_id(&tree, id).cloned()
+        );
+        find_node(&tree, id).map(container_value)
     }
 
     /// Send a sway window event carrying `container`.
@@ -133,14 +132,15 @@ impl State {
     }
 
     pub(crate) fn ipc_initialize_event_state(&mut self) {
-        let previous_tree = self.swayward.ipc_server.as_ref().and_then(|server| {
-            serde_json::from_str(&server.query_state.borrow().event_baseline_tree).ok()
-        });
         let Some(server) = &self.swayward.ipc_server else {
             return;
         };
-        // One serialisation serves the workspace diff, the window diff and
-        // the next baseline. Output power appears only on output nodes, which
+        // The diffs run against the tree the last refresh described, and this
+        // one replaces it, so it moves out of the query state rather than
+        // being copied out of it.
+        let previous_tree = server.query_state.borrow_mut().event_baseline_tree.take();
+        // One description serves the workspace diff, the window diff and the
+        // next baseline. Output power appears only on output nodes, which
         // neither diff reads.
         let current_tree = describe_tree_with_power(
             &self.swayward.layout,
@@ -149,10 +149,10 @@ impl State {
             &self.swayward.marks_by_container,
             &self.swayward.output_power,
         );
-        self.ipc_refresh_workspaces(&current_tree);
-        let current_value = serde_json::to_value(&current_tree).unwrap_or_default();
-        server.query_state.borrow_mut().event_baseline_tree = serde_json::to_string(&current_tree)
-            .unwrap_or_else(|_| r#"{"success":false,"error":"serialization failed"}"#.into());
-        self.ipc_refresh_windows(previous_tree.as_ref(), &current_value);
+        let previous = previous_tree.as_ref().map(TreeIndex::new);
+        let current = TreeIndex::new(&current_tree);
+        self.ipc_refresh_workspaces(&current, previous.as_ref());
+        self.ipc_refresh_windows(previous.as_ref(), &current);
+        server.query_state.borrow_mut().event_baseline_tree = Some(current_tree);
     }
 }

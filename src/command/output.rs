@@ -35,20 +35,26 @@ pub(super) fn switch_layout(
     Ok(None)
 }
 
+/// Every output the backend knows, disabled ones included, read under the
+/// backend's lock.
+fn with_ipc_outputs<T>(state: &State, read: impl FnOnce(&crate::backend::IpcOutputMap) -> T) -> T {
+    let outputs = state.backend.ipc_outputs();
+    let outputs = outputs.lock().unwrap();
+    read(&outputs)
+}
+
 /// Whether `target` names an output that `toggle` would switch off.
 ///
 /// Sway looks the name up among every output it knows, disabled ones
 /// included, and disables the output unless its stored configuration already
 /// does (`sway/sway/commands/output/toggle.c:17-30`).
 fn toggle_disables(state: &State, target: &str) -> Option<bool> {
-    let name = state
-        .backend
-        .ipc_outputs()
-        .lock()
-        .unwrap()
-        .values()
-        .map(swayward_config::OutputName::from_ipc_output)
-        .find(|name| name.matches(target))?;
+    let name = with_ipc_outputs(state, |outputs| {
+        outputs
+            .values()
+            .map(swayward_config::OutputName::from_ipc_output)
+            .find(|name| name.matches(target))
+    })?;
     let config = state.swayward.config.borrow();
     Some(!config.outputs.find(&name).is_some_and(|output| output.off))
 }
@@ -88,14 +94,12 @@ pub(super) fn configure(
         // included (`apply_output_config_to_outputs`,
         // sway/sway/config/output.c:729-743), so `output * enable` brings a
         // disabled output back.
-        let mut names = state
-            .backend
-            .ipc_outputs()
-            .lock()
-            .unwrap()
-            .values()
-            .map(|output| output.name.clone())
-            .collect::<Vec<_>>();
+        let mut names = with_ipc_outputs(state, |outputs| {
+            outputs
+                .values()
+                .map(|output| output.name.clone())
+                .collect::<Vec<_>>()
+        });
         names.sort();
         names
     } else {

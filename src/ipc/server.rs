@@ -36,17 +36,19 @@ mod event_bridge;
 mod query_state;
 mod requests;
 mod transport;
+mod tree_index;
 
 pub(crate) use event_bridge::ScratchpadEventOrder;
 use event_bridge::WorkspaceEventTransaction;
+pub(crate) use query_state::keyboard_layouts;
 #[cfg(test)]
-pub(crate) use query_state::ipc_outputs_snapshot;
-pub(crate) use query_state::{find_node_by_id, keyboard_layouts};
+pub(crate) use query_state::{find_node_by_id, ipc_outputs_snapshot};
 use query_state::{query_reply, serialize_outcomes, QueryState};
 use transport::{
     bind_listener, default_socket_path, on_new_ipc_client, select_socket_path, socket_dir,
     ClientCtx, CommandRequest, EventStreamSender, RequestKind,
 };
+use tree_index::{find_node, TreeIndex};
 
 const INITIAL_WRITE_BUFFER_SIZE: usize = 128;
 const MAX_WRITE_BUFFER_SIZE: usize = 4_000_000;

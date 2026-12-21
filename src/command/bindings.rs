@@ -80,9 +80,10 @@ fn kdl_switch_binding_exists(
     }
 }
 
-pub(super) struct BindingMutation<'a> {
-    pub(super) mode: &'a str,
-    pub(super) key: &'a str,
+/// The arguments of one `bindsym`, `bindcode`, `unbindsym` or `unbindcode`,
+/// as the parser produced them. `command` is `None` for an unbind.
+pub(super) struct BindingCommand {
+    pub(super) key: String,
     pub(super) command: Option<String>,
     pub(super) keycode: bool,
     pub(super) release: bool,
@@ -99,11 +100,11 @@ pub(super) enum BindingMutationError {
 
 pub(super) fn mutate_key_binding(
     state: &mut State,
-    mutation: BindingMutation<'_>,
+    mode: &str,
+    binding: BindingCommand,
 ) -> Result<(), BindingMutationError> {
-    let BindingMutation {
-        mode,
-        key,
+    let BindingCommand {
+        key: keycombo,
         command,
         keycode,
         release,
@@ -111,9 +112,8 @@ pub(super) fn mutate_key_binding(
         inhibited,
         no_repeat,
         input_device,
-    } = mutation;
-    let keycombo = key.to_owned();
-    let key = normalise_key(key, keycode, command.is_some())?;
+    } = binding;
+    let key = normalise_key(&keycombo, keycode, command.is_some())?;
     if !matches!(
         key.trigger,
         swayward_config::Trigger::Keysym(_) | swayward_config::Trigger::Keycode(_)
@@ -255,43 +255,8 @@ impl BindingMutationError {
     }
 }
 
-pub(super) struct BindingCommand {
-    pub(super) key: String,
-    pub(super) command: Option<String>,
-    pub(super) keycode: bool,
-    pub(super) release: bool,
-    pub(super) locked: bool,
-    pub(super) inhibited: bool,
-    pub(super) no_repeat: bool,
-    pub(super) input_device: String,
-}
-
 fn key_binding(state: &mut State, mode: &str, binding: BindingCommand) -> super::HandlerResult {
-    let BindingCommand {
-        key,
-        command,
-        keycode,
-        release,
-        locked,
-        inhibited,
-        no_repeat,
-        input_device,
-    } = binding;
-    mutate_key_binding(
-        state,
-        BindingMutation {
-            mode,
-            key: &key,
-            command,
-            keycode,
-            release,
-            locked,
-            inhibited,
-            no_repeat,
-            input_device,
-        },
-    )
-    .map_err(BindingMutationError::into_outcome)?;
+    mutate_key_binding(state, mode, binding).map_err(BindingMutationError::into_outcome)?;
     Ok(None)
 }
 
