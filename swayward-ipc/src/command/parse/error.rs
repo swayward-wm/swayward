@@ -2,9 +2,13 @@
 //!
 //! Sway's handlers do not all report bad arguments the same way. Most return
 //! CMD_INVALID, which stops a command list, but some return CMD_FAILURE, and a
-//! few check for a focused container before they look at their arguments.
-//! The parser knows which handler it is standing in for, so it records that
-//! here instead of leaving dispatch to recognise the message text.
+//! few check for a focused container before they look at their arguments. A
+//! further group is refused by swayward although sway accepts it, which is a
+//! gap rather than a mistake in the command.
+//!
+//! Each of those is a property of the handler the parser is standing in for,
+//! so it is recorded where the rejection is built. Nothing downstream reads
+//! the message text to classify a rejection.
 
 use super::FocusedNode;
 use crate::CommandOutcome;
@@ -24,33 +28,62 @@ pub(super) struct ParseError {
     /// What sway's handler answers instead when the focused node is less
     /// than it needs, for handlers that check focus before their arguments.
     without_view: Option<(FocusedNode, &'static str, ErrorKind)>,
+    /// Whether sway accepts what this refuses, making it a swayward gap.
     unimplemented: bool,
+    /// Whether this refuses the command name itself, which sway never
+    /// substitutes a variable into.
+    unknown_command: bool,
 }
 
 impl ParseError {
-    /// Report this as CMD_FAILURE, which does not stop the rest of a
-    /// command list.
-    pub(super) fn into_failure(mut self) -> Self {
-        self.kind = ErrorKind::Failure;
-        self
+    /// A CMD_INVALID rejection, the kind most sway handlers give.
+    pub(super) fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ErrorKind::Invalid,
+            without_view: None,
+            unimplemented: false,
+            unknown_command: false,
+        }
     }
 
-    pub(super) fn into_unimplemented(mut self) -> Self {
-        self.unimplemented = true;
-        self
+    /// A CMD_FAILURE rejection, which does not stop the rest of a command
+    /// list.
+    pub(super) fn failure(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Failure,
+            ..Self::invalid(message)
+        }
     }
 
-    pub(super) fn message(&self) -> &str {
-        &self.message
+    /// A rejection of something sway accepts: a gap in swayward, not a
+    /// mistake in the command.
+    pub(super) fn unimplemented(message: impl Into<String>) -> Self {
+        Self {
+            unimplemented: true,
+            ..Self::invalid(message)
+        }
+    }
+
+    /// A refusal of the command name itself. Sway never substitutes a
+    /// variable into argv[0], so such a command is refused whatever is set.
+    pub(super) fn unknown_command(message: impl Into<String>) -> Self {
+        Self {
+            unknown_command: true,
+            ..Self::invalid(message)
+        }
+    }
+
+    /// Mark this a swayward gap when `unimplemented`, which the caller
+    /// decides from the arguments sway's handler would have accepted.
+    pub(super) fn unimplemented_when(mut self, unimplemented: bool) -> Self {
+        self.unimplemented = unimplemented;
+        self
     }
 
     #[cfg(test)]
     pub(super) fn into_message(self) -> String {
         self.message
-    }
-
-    pub(super) fn message_is(&self, message: &str) -> bool {
-        self.message == message
     }
 
     /// Answer `message` of `kind` instead when no view is focused, because
@@ -75,6 +108,7 @@ impl ParseError {
                 .map(|(needed, message, kind)| (needed, outcome(message.to_owned(), kind))),
             unimplemented: self.unimplemented,
             references_variable: false,
+            unknown_command: self.unknown_command,
         }
     }
 }
@@ -97,6 +131,7 @@ pub struct ParseFailure {
     without: Option<(FocusedNode, CommandOutcome)>,
     unimplemented: bool,
     references_variable: bool,
+    unknown_command: bool,
 }
 
 impl ParseFailure {
@@ -104,9 +139,10 @@ impl ParseFailure {
         self.unimplemented
     }
 
-    pub(super) fn with_unimplemented(mut self, unimplemented: bool) -> Self {
-        self.unimplemented = unimplemented;
-        self
+    /// Whether the command name itself was refused, which no variable can
+    /// change.
+    pub(super) fn is_unknown_command(&self) -> bool {
+        self.unknown_command
     }
 
     /// Whether the rejected command reads a variable, so the same text may
@@ -136,23 +172,19 @@ impl From<CommandOutcome> for ParseFailure {
             without: None,
             unimplemented: false,
             references_variable: false,
+            unknown_command: false,
         }
     }
 }
 
 impl From<String> for ParseError {
     fn from(message: String) -> Self {
-        Self {
-            message,
-            kind: ErrorKind::Invalid,
-            without_view: None,
-            unimplemented: false,
-        }
+        Self::invalid(message)
     }
 }
 
 impl From<&str> for ParseError {
     fn from(message: &str) -> Self {
-        Self::from(message.to_owned())
+        Self::invalid(message)
     }
 }

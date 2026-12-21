@@ -102,7 +102,7 @@ impl Config {
         }
         for rule in &self.window_rules {
             for command in &rule.sway_for_window_commands {
-                check("window-rule", command);
+                check("window-rule", &command.0);
             }
         }
         problems

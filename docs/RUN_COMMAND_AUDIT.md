@@ -28,7 +28,7 @@ comparison of every accepted command family with sway 1.12:
   accepted command that silently ignores unsupported syntax or state.
 
 The parser accepts 73 of sway's 82 unique runtime command names and rejects 9.
-Of the accepted names, 31 implement the full audited command family and 42 are
+Of the accepted names, 32 implement the full audited command family and 41 are
 partial. An accepted probe establishes one implemented form, not complete
 command-family parity.
 

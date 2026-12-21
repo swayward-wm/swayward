@@ -435,8 +435,10 @@ fn invalid_setting_values_parse_like_sway() {
         command("default_floating_border pixel -1"),
         Command::SetLayoutOption(crate::command::LayoutOption::DefaultBorder {
             floating: true,
-            style: "pixel".into(),
-            width: Some(0),
+            border: crate::command::Border {
+                style: crate::command::DefaultBorderStyle::Pixel,
+                width: Some(0),
+            },
         })
     );
     for (input, expected) in [
@@ -871,7 +873,7 @@ fn parses_workspace_resize_and_reload_command_families() {
         command("gaps outer all set -10px"),
         Command::Gaps {
             inner: false,
-            sides: [true; 4],
+            sides: Sides::ALL,
             all: true,
             operation: crate::command::GapOperation::Set,
             amount: -10,
@@ -933,20 +935,19 @@ fn splits_chains_outside_quotes() {
 fn comma_keeps_criteria_and_semicolon_starts_a_new_scope() {
     let parsed = parse(r#"[app_id="foo,bar"] focus left, focus right; [app_id="baz"] focus up"#);
     assert_eq!(parsed.len(), 3);
-    assert_eq!(
-        parsed[0].as_ref().unwrap().criteria.as_deref(),
-        Some(r#"[app_id="foo,bar"]"#)
-    );
+    let criteria = |index: usize| {
+        parsed[index]
+            .as_ref()
+            .unwrap()
+            .criteria
+            .as_ref()
+            .map(crate::criteria::Criteria::raw)
+    };
+    assert_eq!(criteria(0), Some(r#"[app_id="foo,bar"]"#));
     assert!(parsed[0].as_ref().unwrap().criteria_start);
-    assert_eq!(
-        parsed[1].as_ref().unwrap().criteria.as_deref(),
-        Some(r#"[app_id="foo,bar"]"#)
-    );
+    assert_eq!(criteria(1), Some(r#"[app_id="foo,bar"]"#));
     assert!(!parsed[1].as_ref().unwrap().criteria_start);
-    assert_eq!(
-        parsed[2].as_ref().unwrap().criteria.as_deref(),
-        Some(r#"[app_id="baz"]"#)
-    );
+    assert_eq!(criteria(2), Some(r#"[app_id="baz"]"#));
     assert!(parsed[2].as_ref().unwrap().criteria_start);
 }
 
@@ -1226,5 +1227,185 @@ fn malformed_and_unknown_commands_are_parse_errors() {
         assert!(!error.success, "{input}");
         assert_eq!(error.parse_error, Some(true), "{input}");
         assert!(error.error.is_some(), "{input}");
+    }
+}
+
+/// Sway dispatches a `mode` subcommand through `mode_handlers` and reports an
+/// unknown one as CMD_INVALID (`sway/sway/commands/mode.c:80-84`,
+/// `sway/sway/commands.c:175-186`). Only argv[0] of the whole command is
+/// never substituted, so a variable may name the subcommand and the refusal
+/// without one must not be marked as a refusal of the command name.
+#[test]
+fn a_mode_subcommand_can_come_from_a_variable() {
+    let variables = [("$op".to_owned(), "bindsym".to_owned())];
+    let parsed = parse_with_variables("mode resize $op x nop", &variables)
+        .remove(0)
+        .unwrap()
+        .command;
+    let Command::Mode {
+        name,
+        subcommand: Some(subcommand),
+        ..
+    } = parsed
+    else {
+        panic!("{parsed:?} is not a mode with a subcommand");
+    };
+    assert_eq!(name, "resize");
+    assert_eq!(
+        *subcommand,
+        Command::Bind {
+            key: "x".into(),
+            command: Some("nop".into()),
+            keycode: false,
+            release: false,
+            locked: false,
+            inhibited: false,
+            no_repeat: false,
+            input_device: "*".into(),
+        }
+    );
+
+    let failure = parse_with_variables("mode resize $op x nop", &[])
+        .remove(0)
+        .unwrap_err();
+    assert!(
+        failure.references_variable(),
+        "a mode subcommand reads a variable like any other argument"
+    );
+    assert_eq!(
+        failure.resolve(FocusedNode::View).error.as_deref(),
+        Some("Unknown/invalid command '$op'")
+    );
+    // The command name itself is still never substituted.
+    let failure = parse_with_variables("$op resize", &[])
+        .remove(0)
+        .unwrap_err();
+    assert!(!failure.references_variable());
+}
+
+/// swayward refuses gesture bindings, but sway's `checkarg` runs before its
+/// handler (`sway/sway/commands/gesture.c:99-109`), so a short one gets
+/// sway's arity error. The names and counts are in the command table only.
+#[test]
+fn gesture_bindings_report_sways_arity_before_their_refusal() {
+    for (input, expected) in [
+        (
+            "bindgesture",
+            "Invalid bindgesture command (expected at least 2 arguments, got 0)",
+        ),
+        (
+            "bindgesture swipe:3:left",
+            "Invalid bindgesture command (expected at least 2 arguments, got 1)",
+        ),
+        (
+            "mode resize bindgesture swipe:3:left",
+            "Invalid bindgesture command (expected at least 2 arguments, got 1)",
+        ),
+        (
+            "unbindgesture",
+            "Invalid unbindgesture command (expected at least 1 argument, got 0)",
+        ),
+        ("bindgesture swipe:3:left nop", GESTURE_BINDINGS),
+        ("unbindgesture swipe:3:left", GESTURE_BINDINGS),
+        ("mode resize unbindgesture swipe:3:left", GESTURE_BINDINGS),
+    ] {
+        assert_eq!(
+            parse(input)[0].as_ref().unwrap_err().error.as_deref(),
+            Some(expected),
+            "{input}"
+        );
+    }
+}
+
+/// A `mode` subcommand sway's `mode_handlers` lacks is refused even when the
+/// top level has it (`sway/sway/commands/mode.c:11-21`).
+#[test]
+fn only_sways_mode_handlers_are_mode_subcommands() {
+    assert_eq!(
+        parse("mode resize kill")[0]
+            .as_ref()
+            .unwrap_err()
+            .error
+            .as_deref(),
+        Some("Unknown/invalid command 'kill'")
+    );
+    assert!(parse("mode resize SET $a b")[0].is_ok());
+}
+
+/// `sway/sway/commands/smart_borders.c:16` compares with `strcmp`, so only
+/// sway's own lowercase spelling selects no_gaps; every other value goes
+/// through parse_boolean, which means off. The KDL `no-gaps` alias is not a
+/// sway command word.
+#[test]
+fn smart_borders_takes_sways_exact_no_gaps_spelling() {
+    assert_eq!(
+        command("smart_borders no_gaps"),
+        Command::SetLayoutOption(LayoutOption::SmartBorders(SmartBorders::NoGaps))
+    );
+    for value in ["NO_GAPS", "No_Gaps", "no-gaps", "off", "toggle", "sideways"] {
+        assert_eq!(
+            command(&format!("smart_borders {value}")),
+            Command::SetLayoutOption(LayoutOption::SmartBorders(SmartBorders::Off)),
+            "{value}"
+        );
+    }
+    for value in ["on", "yes", "ENABLE"] {
+        assert_eq!(
+            command(&format!("smart_borders {value}")),
+            Command::SetLayoutOption(LayoutOption::SmartBorders(SmartBorders::On)),
+            "{value}"
+        );
+    }
+}
+
+/// `get_modifier_mask_by_name` is sway's whole modifier table
+/// (`sway/sway/input/keyboard.c:24-50`). swayward's extra KDL aliases are not
+/// in it, so a sway command must not take them.
+#[test]
+fn floating_modifier_takes_sways_modifier_names_only() {
+    for (value, modifier) in [
+        ("Mod4", Modifier::Super),
+        ("super", Modifier::Super),
+        ("SUPER", Modifier::Super),
+        ("mod1", Modifier::Alt),
+        ("Alt", Modifier::Alt),
+        ("control", Modifier::Ctrl),
+        ("ctrl", Modifier::Ctrl),
+        ("shift", Modifier::Shift),
+        ("mod3", Modifier::IsoLevel5Shift),
+        ("mod5", Modifier::IsoLevel3Shift),
+    ] {
+        assert_eq!(
+            command(&format!("floating_modifier {value}")),
+            Command::SetLayoutOption(LayoutOption::FloatingModifier {
+                modifier: Some(modifier),
+                inverse: false,
+            }),
+            "{value}"
+        );
+    }
+    // KDL-only aliases, which sway answers as it answers any other word.
+    for value in ["logo", "win", "num", "iso_level3_shift", "iso_level5_shift"] {
+        assert_eq!(
+            parse(&format!("floating_modifier {value}"))[0]
+                .as_ref()
+                .unwrap_err()
+                .error
+                .as_deref(),
+            Some("Invalid modifier"),
+            "{value}"
+        );
+    }
+    // Sway's own names for the two modifiers swayward has no mod key for.
+    for value in ["lock", "mod2"] {
+        assert!(
+            parse(&format!("floating_modifier {value}"))[0]
+                .as_ref()
+                .unwrap_err()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("lock-modifier mod key")),
+            "{value}"
+        );
     }
 }

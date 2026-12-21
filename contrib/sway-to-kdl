@@ -888,21 +888,20 @@ class Frontend:
         is reported on d, and translation goes on after it.
         """
         # cmd_include joins its arguments (sway/commands/include.c:9).
-        source, line, text = d.pos.path, d.pos.line, d.text
         pattern = join_args(d.args)
         if "`" in pattern or "$(" in pattern:
-            doc.warn(source, line, text, "include command substitution is refused")
+            doc.report(d, "include command substitution is refused")
             return
         try:
             pattern_path = Path(pattern).expanduser()
         except RuntimeError:  # `~user` for no user Python can look up
-            doc.warn(source, line, text, f"cannot find the home directory in {pattern}")
+            doc.report(d, f"cannot find the home directory in {pattern}")
             return
         if not pattern_path.is_absolute():
-            pattern_path = source.parent / pattern_path
+            pattern_path = d.pos.path.parent / pattern_path
         matches = sorted(glob.glob(str(pattern_path)))
         if not matches:
-            doc.warn(source, line, text, "include matched no files")
+            doc.report(d, "include matched no files")
         for included in matches:
             yield from self.run(Path(included), doc, d)
 
@@ -913,8 +912,10 @@ class Frontend:
 # Report, the handlers' own helpers, and Translator: dispatch, the handlers
 # and the translate_* helpers they call. They build nodes on a Document (see
 # KDL IR); render() turns it into text. The handler tables follow the class.
-# Most handlers parse Directive.text with regexes and str.split rather than
-# Directive.args, so their arguments are not unescaped.
+# A directive of a single argument is a SETTINGS entry rather than a handler
+# of its own, and reads Directive.args. The handlers that are left parse
+# Directive.text with regexes and str.split, so their arguments keep their
+# quotes and escapes.
 # ---------------------------------------------------------------------------
 
 
@@ -1158,14 +1159,60 @@ SEAT_SUBCOMMANDS = frozenset(
 
 SWAY_TRUE = frozenset({"1", "yes", "on", "true", "enable", "enabled", "active"})
 
+# The false spellings a config writes on purpose. Sway has no such list:
+# parse_boolean reads every word outside SWAY_TRUE as false. The settings
+# that refuse an unknown word (Setting.refuse_unknown) use this to tell a
+# deliberate `off` from a typo they would otherwise translate as off.
+SWAY_FALSE = frozenset(
+    {"0", "no", "off", "false", "disable", "disabled", "inactive"}
+)
+SWAY_BOOLEAN_WORDS = SWAY_TRUE | SWAY_FALSE | {"toggle"}
+
 
 def parse_boolean(value: str, current: bool) -> bool:
     """Sway's parse_boolean (common/util.c:40-54): its true words ignoring
-    ASCII case, `toggle` as not current, and every other word false."""
+    ASCII case, `toggle` as not current, and every other word false.
+
+    Every boolean directive reads its argument through this, so `toggle`
+    and the whole true vocabulary work the same everywhere.
+    """
     lowered = ascii_lower(value)
     if lowered == "toggle":
         return not current
     return lowered in SWAY_TRUE
+
+
+# A decimal integer, as KDL writes one.
+KDL_INTEGER = re.compile(r"[+-]?[0-9]+")
+
+
+def kdl_int(text: str) -> int | None:
+    """text as a KDL integer, or None when it is not one.
+
+    Typed validation in place of Raw: `blur_passes 2}`, a line whose brace
+    lost its space, is refused rather than written into the output as it
+    stands, where it would break the KDL around it.
+    """
+    return int(text) if KDL_INTEGER.fullmatch(text) else None
+
+
+# The largest value swayward's whole-number settings take, by the Rust type
+# that decodes each: u8, u16 and u32 refuse a larger literal, as does
+# FloatOrInt<MIN, MAX> (swayward-config/src/utils.rs:112-132). Sway's own
+# parsers are wider (atoi, strtol), so a config may hold a number swayward
+# would refuse; a value outside the range is reported rather than written
+# into KDL that fails `swayward validate`.
+U8_MAX = 255
+U16_MAX = 65535
+U32_MAX = 4294967295
+
+
+def integer_range(name: str, most: int) -> str:
+    """The report for a whole number swayward would refuse."""
+    return (
+        f"{name} takes a whole number from 0 to {most}; "
+        "swayward refuses one outside that range"
+    )
 
 
 def checkarg(args: list[str], name: str, least: int, most: int) -> str | None:
@@ -1196,19 +1243,121 @@ def preset_size(name: str, kind: str, value: Value) -> Node:
     return Node(name, children=[Node(kind, [value])], inline=True)
 
 
-def background_effect(name: str, value: str) -> Node:
-    """`background-effect { blur true }` from a SwayFX enable/disable word."""
-    return Node("background-effect", children=[Node(name, [value in {"enable", "on"}])])
+def swayfx_boolean(value: str, current: bool | None) -> bool | None:
+    """A SwayFX effect's argument, read as sway's parse_boolean against
+    current, or None when it is no sway boolean word.
+
+    SwayFX reads these with parse_boolean like every other sway boolean
+    (swayfx/sway/commands/blur.c:22, shadows.c:21), so `blur no` disables
+    and `blur 1` enables. current is the state `toggle` toggles: blur and
+    shadows pass the constant true wherever they are written, so `toggle`
+    always disables them, and blur_xray passes the global xray state it
+    keeps (blur_xray.c:14). It is None where there is none to read, and the
+    `toggle` is then refused rather than guessed.
+    A word outside sway's boolean vocabulary is refused too, so a typo is
+    reported rather than translated as off (SWAY_FALSE).
+    """
+    lowered = ascii_lower(value)
+    if lowered == "toggle":
+        return None if current is None else not current
+    if lowered not in SWAY_BOOLEAN_WORDS:
+        return None
+    return lowered in SWAY_TRUE
 
 
-def set_background_effect(rule: Node, name: str, value: str) -> None:
+def background_effect(name: str, enabled: bool) -> Node:
+    """`background-effect { blur true }` from a SwayFX boolean."""
+    return Node("background-effect", children=[Node(name, [enabled])])
+
+
+def set_background_effect(rule: Node, name: str, enabled: bool) -> None:
     """Set one effect in rule's background-effect, keeping the others."""
-    set_merged(rule, background_effect(name, value))
+    set_merged(rule, background_effect(name, enabled))
 
 
-def shadow(value: str) -> Node:
-    """`shadow { on }` from a SwayFX enable/disable word."""
-    return Node("shadow", children=[Node("on" if value in {"enable", "on"} else "off")])
+def shadow(enabled: bool) -> Node:
+    """`shadow { on }` from a SwayFX boolean."""
+    return Node("shadow", children=[Node("on" if enabled else "off")])
+
+
+def corner_radius(value: str) -> Node | None:
+    """`geometry-corner-radius <px>` from a SwayFX corner_radius argument,
+    or None when it is not a radius.
+
+    SwayFX takes a non-negative number of pixels
+    (swayfx/sway/commands/corner_radius.c); swayward's radius is a number
+    too (swayward-config/src/window_rule.rs), so the argument is validated
+    here rather than copied into the output.
+    """
+    radius = kdl_int(value)
+    if radius is None or radius < 0:
+        return None
+    return Node("geometry-corner-radius", [radius])
+
+
+# The SwayFX effects that are the same wherever they are written: at the top
+# level, in a for_window command and in a layer_effects command.
+SWAYFX_EFFECTS = frozenset({"blur", "blur_xray", "shadows", "corner_radius"})
+
+CORNER_RADIUS_REFUSED = "corner_radius takes a whole number of pixels, 0 or more"
+
+
+def swayfx_boolean_refused(name: str, value: str) -> str:
+    """The report for a SwayFX boolean argument swayfx_boolean refuses."""
+    reason = f"{name} takes one of sway's boolean words"
+    if ascii_lower(value) == "toggle":
+        reason += "; `toggle` reads the state SwayFX keeps for it, which a rule has not got"
+    return reason
+
+
+def swayfx_effect(
+    rule: Node, name: str, value: str, window: bool, xray: bool | None = None
+) -> str | None:
+    """Set one SwayFX effect on a window-rule or layer-rule, or return the
+    reason it is refused.
+
+    The one translation of these effects, shared by the top level, for_window
+    and layer_effects. window says the rule is a window-rule, which also
+    clips the window to its rounded geometry; a layer-rule has no
+    clip-to-geometry.
+
+    xray is SwayFX's global blur_xray state, the one `blur_xray toggle`
+    flips (swayfx/sway/commands/blur_xray.c:14); it is None in a for_window
+    or layer_effects rule, whose commands run once the whole config has
+    settled that state, so a `toggle` there is refused.
+    """
+    if name in {"blur", "blur_xray", "shadows"}:
+        # blur and shadows read their argument against the constant true
+        # (swayfx/sway/commands/blur.c:22, shadows.c:21), so `blur toggle`
+        # disables them wherever it is written.
+        enabled = swayfx_boolean(value, xray if name == "blur_xray" else True)
+        if enabled is None:
+            return swayfx_boolean_refused(name, value)
+        if name == "shadows":
+            rule.set(shadow(enabled))
+        else:
+            set_background_effect(rule, "blur" if name == "blur" else "xray", enabled)
+    elif name == "corner_radius":
+        radius = corner_radius(value)
+        if radius is None:
+            return CORNER_RADIUS_REFUSED
+        rule.set(radius)
+        if window:
+            rule.set(Node("clip-to-geometry", [True]))
+    else:
+        return f"unsupported SwayFX effect {name}"
+    return None
+
+
+def dim_inactive(rule: Node, name: str, value: str) -> str | None:
+    """Set SwayFX's dim as the unfocused opacity, 1 - amount, which is a
+    fraction (swayward-config/src/window_rule.rs:76), or return the reason
+    it is refused."""
+    amount = unit_fraction(value)
+    if amount is None:
+        return f"{name} takes a number from 0 to 1"
+    rule.set(Node("opacity", [1.0 - amount]))
+    return None
 
 
 # Sway's modifier names, matched ignoring case (sway/input/keyboard.c:24-50),
@@ -1320,6 +1469,31 @@ class KeyCombo:
     mode_switch: bool
 
 
+@dataclass
+class BindOptions:
+    """A bind's leading `--` options (Translator.bind_options)."""
+
+    properties: list[tuple[str, Value]] = field(default_factory=list)
+    regions: set[str] = field(default_factory=set)  # the KDL mouse-regions
+    exclude_titlebar: bool = False
+    locked: bool = False
+    warn: bool = True  # --no-warn clears it
+    input_device: str = "*"
+    consumed: int = 0  # the arguments the options took, so the key is next
+
+
+@dataclass
+class BindKey:
+    """A bind's key, in sway's spelling and swayward's (bind_key)."""
+
+    combo: KeyCombo
+    text: str  # the key argument as written
+    key: str  # the KDL key, its modifiers and group included
+    trigger: str  # the KDL key's last part
+    sway_key: tuple  # binding_key_compare's key
+    mouse: bool  # sway reads the key as a mouse button
+
+
 def split_key_combo(combo: str) -> KeyCombo:
     """Sway's loop over a bind's `+` parts (sway/commands/bind.c:398-453).
 
@@ -1378,6 +1552,17 @@ class Translator:
     def warn(self, source: Path, line: int, text: str, reason: str) -> None:
         self.doc.report(Report(Pos(source, line), reason, text.strip()))
 
+    def report(self, d: Directive, reason: str, text: str | None = None) -> None:
+        """Report d at its own position, echoing its text unless another
+        echo is given (a bind's arguments after the options, say)."""
+        self.warn(d.pos.path, d.pos.line, d.text if text is None else text, reason)
+
+    def current_args(self, group: str, name: str) -> list[Value] | None:
+        """The arguments of group's node named name, or None when the
+        setting is unset; what a `toggle` toggles (Setting.current)."""
+        node: Node | None = getattr(self.doc, group).get(name)
+        return None if node is None else node.args
+
     def satisfied(self, text: str) -> None:
         self.doc.note(f"sway-to-kdl: satisfied by swayward defaults: {text.strip()}")
 
@@ -1408,9 +1593,8 @@ class Translator:
                 if opened_by is None:
                     self.warn(path, 0, repr(error), READER_FAILED)
                 else:
-                    d = opened_by
                     reason = f"{TRANSLATOR_FAILED} ({error!r})"
-                    self.warn(d.pos.path, d.pos.line, d.text, reason)
+                    self.report(opened_by, reason)
                 continue
             if directive is None:
                 stack.pop()
@@ -1477,7 +1661,7 @@ class Translator:
         try:
             return self.dispatch_unguarded(d)
         except Exception as error:
-            self.warn(d.pos.path, d.pos.line, d.text, f"{TRANSLATOR_FAILED} ({error!r})")
+            self.report(d, f"{TRANSLATOR_FAILED} ({error!r})")
             return None
 
     def dispatch_unguarded(self, d: Directive) -> Iterator[Directive] | None:
@@ -1491,18 +1675,17 @@ class Translator:
             return self.frontend.include_files(self, d)
         handler = HANDLERS.get(lowered.name)
         if handler is None or not handler(self, lowered):
-            self.warn(d.pos.path, d.pos.line, d.text, "unhandled")
+            self.report(d, "unhandled")
         return None
 
     def h_bar_block(self, d: Directive) -> bool:
         # One report for the whole block, echoing its source lines.
         echo = " | ".join(line.strip(SWAY_WHITESPACE) for line in d.block.raw)
-        self.warn(
-            d.pos.path,
-            d.pos.line,
-            echo,
+        self.report(
+            d,
             "bar blocks are unsupported; use waybar "
             "(docs/SWAY_CONFIG_MIGRATION.md#replace-swaybar)",
+            echo,
         )
         return True
 
@@ -1520,12 +1703,13 @@ class Translator:
         return True
 
     def h_for_window_block(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
         if match := re.fullmatch(
-            rf'for_window\s*(\[(?:[^"\]]|"{QUOTED_VALUE}")+\])\s*\{{', text
+            rf'for_window\s*(\[(?:[^"\]]|"{QUOTED_VALUE}")+\])\s*\{{', d.text
         ):
             body = [line.text for line in body_lines(d.block.body)]
-            self.translate_for_window_commands(path, line_no, match.group(1), body)
+            self.translate_for_window_commands(
+                d.pos.path, d.pos.line, match.group(1), body
+            )
         else:
             return False
         return True
@@ -1558,58 +1742,49 @@ class Translator:
         return True
 
     def h_nop(self, d: Directive) -> bool:
-        text = d.text
-        if re.fullmatch(r"nop(?:\s+.*)?", text):
-            self.doc.note(f"sway {text}")
+        if re.fullmatch(r"nop(?:\s+.*)?", d.text):
+            self.doc.note(f"sway {d.text}")
         else:
             return False
         return True
 
     def h_unsupported_binding(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if re.match(r"(?:un)?bind(?:gesture|switch)(?:\s|$)", text):
-            self.refuse_unsupported_binding(path, line_no, text)
+        if re.match(r"(?:un)?bind(?:gesture|switch)(?:\s|$)", d.text):
+            self.refuse_unsupported_binding(d.pos.path, d.pos.line, d.text)
         else:
             return False
         return True
 
     def h_for_window(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
         if match := re.match(
-            rf'for_window\s*(\[(?:[^"\]]|"{QUOTED_VALUE}")+\])\s+(.+)', text
+            rf'for_window\s*(\[(?:[^"\]]|"{QUOTED_VALUE}")+\])\s+(.+)', d.text
         ):
-            self.translate_for_window(path, line_no, match.group(1), match.group(2))
-        elif text.startswith("for_window"):
-            self.warn(
-                path,
-                line_no,
-                text,
-                "criteria need manual conversion to a window-rule match",
+            self.translate_for_window(
+                d.pos.path, d.pos.line, match.group(1), match.group(2)
             )
+        elif d.text.startswith("for_window"):
+            self.report(d, "criteria need manual conversion to a window-rule match")
         else:
             return False
         return True
 
     def h_no_focus(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"no_focus\s+(\[[^]]+\])", text):
-            self.translate_no_focus(path, line_no, match.group(1))
+        if match := re.fullmatch(r"no_focus\s+(\[[^]]+\])", d.text):
+            self.translate_no_focus(d.pos.path, d.pos.line, match.group(1))
         else:
             return False
         return True
 
     def h_assign(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        match = re.match(r"assign\s+(\[[^]]+\])\s+(.+)", text)
+        match = re.match(r"assign\s+(\[[^]]+\])\s+(.+)", d.text)
         if match is None:
             return False
         # The target is config_command's arguments after the criteria.
-        target = unquote_args(split_args(text[match.end(1) :]))
-        self.translate_assign(path, line_no, match.group(1), target)
+        target = unquote_args(split_args(d.text[match.end(1) :]))
+        self.translate_assign(d.pos.path, d.pos.line, match.group(1), target)
         return True
 
     def h_workspace(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
         # The name is the arguments before `output` or `gaps`, joined
         # (sway/commands/workspace.c:130-166).
         args = d.args
@@ -1628,20 +1803,14 @@ class Translator:
             )
         ):
             self.translate_gaps(
-                path,
-                line_no,
-                text,
-                match.group(1),
-                match.group(2),
-                join_args(args[:gaps]),
+                d, match.group(1), match.group(2), join_args(args[:gaps])
             )
         else:
             return False
         return True
 
     def h_font(self, d: Directive) -> bool:
-        text = d.text
-        if match := re.fullmatch(r"font\s+(pango:)?(.+)", text):
+        if match := re.fullmatch(r"font\s+(pango:)?(.+)", d.text):
             self.doc.titlebar.pango_markup = match.group(1) is not None
             self.doc.titlebar.font = match.group(2)
         else:
@@ -1649,23 +1818,19 @@ class Translator:
         return True
 
     def h_client_colors(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
         if match := re.fullmatch(
             r"client\.(focused|focused_inactive|focused_tab_title|unfocused|urgent)\s+(.+)",
-            text,
+            d.text,
         ):
-            self.translate_client_colors(path, line_no, text, match.group(1), match.group(2))
+            self.translate_client_colors(d, match.group(1), match.group(2))
         else:
             return False
         return True
 
     def h_client_ignored(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"(client\.(?:background|placeholder))(?:\s+.*)?", text):
-            self.warn(
-                path,
-                line_no,
-                text,
+        if match := re.fullmatch(r"(client\.(?:background|placeholder))(?:\s+.*)?", d.text):
+            self.report(
+                d,
                 f"{match.group(1)} is accepted but ignored by sway itself "
                 "(sway/sway/commands.c:51,55; sway/sway/commands/client.c:79-81)",
             )
@@ -1674,45 +1839,40 @@ class Translator:
         return True
 
     def h_gaps(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
         if match := re.fullmatch(
             r"gaps\s+(inner|outer|horizontal|vertical|top|right|bottom|left)\s+(.+)",
-            text,
+            d.text,
             re.IGNORECASE,
         ):
-            self.translate_gaps(path, line_no, text, match.group(1), match.group(2))
-        elif text.lower().startswith("gaps "):
-            self.warn(path, line_no, text, "unsupported runtime or malformed gaps directive")
+            self.translate_gaps(d, match.group(1), match.group(2))
+        elif d.text.lower().startswith("gaps "):
+            self.report(d, "unsupported runtime or malformed gaps directive")
         else:
             return False
         return True
 
     def h_default_border(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
         if match := re.fullmatch(
             r"(default_border|default_floating_border|new_window|new_float)\s+(.+)",
-            text,
+            d.text,
         ):
-            self.translate_default_border(
-                path, line_no, text, match.group(1), match.group(2)
-            )
+            self.translate_default_border(d, match.group(1), match.group(2))
         else:
             return False
         return True
 
     def h_floating_size(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
         if match := re.fullmatch(
             r"(floating_minimum_size|floating_maximum_size)\s+(-?[0-9]+)\s+(x)\s+(-?[0-9]+)",
-            text,
+            d.text,
         ):
             try:
                 width, height = c_int(match.group(2)), c_int(match.group(4))
             except NumberError as error:
-                self.warn(path, line_no, text, str(error))
+                self.report(d, str(error))
                 return True
             if width < -1 or height < -1:
-                self.warn(path, line_no, text, "floating size below -1 is unsupported")
+                self.report(d, "floating size below -1 is unsupported")
             else:
                 name = match.group(1).replace("_", "-")
                 self.doc.layout.set(Node(name, [width, height]))
@@ -1720,327 +1880,182 @@ class Translator:
             return False
         return True
 
-    def h_default_orientation(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"default_orientation\s+(\S+)", text, re.IGNORECASE):
-            value = match.group(1).lower()
-            if value in {"horizontal", "vertical", "auto"}:
-                self.doc.layout.set(Node("default-orientation", [value]))
-                self.doc.note(f"sway-to-kdl: sway {text}")
-            else:
-                self.warn(
-                    path,
-                    line_no,
-                    text,
-                    "expected default_orientation horizontal|vertical|auto",
-                )
+    def h_setting(self, d: Directive) -> bool:
+        """One SETTINGS directive: its single argument, read by value kind.
+
+        The argument comes from d.args, so a quoted one such as
+        `title_align "center"` reads as the word it spells
+        (sway/commands.c:409-423).
+        """
+        setting = SETTINGS[d.name]
+        args = d.args
+        if setting.semicolon and args[-1:] and args[-1].endswith(";"):
+            # i3 configs write `popup_during_fullscreen smart;`.
+            args = [*args[:-1], args[-1][:-1]]
+        if len(args) != 1 or not args[0]:
+            self.report(d, setting.expected)
+            return True
+        argument = args[0]
+        word = argument if setting.cased else ascii_lower(argument)
+        if word in setting.words:
+            value = setting.words[word]
+        elif setting.kind == "boolean":
+            lowered = ascii_lower(argument)
+            if setting.refuse_unknown and lowered not in SWAY_BOOLEAN_WORDS:
+                self.report(d, setting.expected)
+                return True
+            current = setting.current(self) if setting.current is not None else False
+            value = setting.values[parse_boolean(argument, current)]
+        elif setting.kind == "int":
+            number = kdl_int(argument)
+            if number is None or number < 0:
+                self.report(d, setting.expected)
+                return True
+            if number > setting.most:
+                self.report(d, integer_range(d.name, setting.most))
+                return True
+            value = number
         else:
-            return False
+            self.report(d, setting.expected)
+            return True
+        if setting.apply is not None:
+            setting.apply(self, d, value)
+        else:
+            getattr(self.doc, setting.group).set(Node(setting.node, [value]))
         return True
 
-    def h_workspace_layout(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"workspace_layout\s+(\S+)", text, re.IGNORECASE):
-            value = match.group(1).lower()
-            if value in {"default", "stacking", "tabbed"}:
-                self.doc.layout.set(Node("workspace-layout", [value]))
-            else:
-                self.warn(path, line_no, text, "unsupported workspace layout")
+    def apply_default_orientation(self, d: Directive, value: Value) -> None:
+        self.doc.layout.set(Node("default-orientation", [value]))
+        self.doc.note(f"sway-to-kdl: sway {d.text}")
+
+    def apply_show_marks(self, d: Directive, value: Value) -> None:
+        self.doc.titlebar.show_marks = bool(value)
+
+    def apply_title_align(self, d: Directive, value: Value) -> None:
+        self.doc.titlebar.alignment = str(value)
+
+    def apply_workspace_auto_back_and_forth(self, d: Directive, value: Value) -> None:
+        # The KDL flag carries no argument when it is on.
+        self.doc.input.set(
+            Node("workspace-auto-back-and-forth", [] if value else [False])
+        )
+
+    def apply_xwayland(self, d: Directive, value: Value) -> None:
+        # sway's force means start Xwayland immediately rather than lazily;
+        # swayward runs xwayland-satellite, which is on unless switched off,
+        # so only the disabled case emits anything. The last xwayland wins
+        # (sway/commands/xwayland.c:14-29).
+        if value:
+            self.doc.body.remove("xwayland-satellite")
+            self.satisfied(d.text)
         else:
-            return False
-        return True
+            self.doc.body.set(Node("xwayland-satellite", children=[Node("off")]))
+
+    def apply_primary_selection(self, d: Directive, value: Value) -> None:
+        # The last primary_selection wins
+        # (sway/commands/primary_selection.c:13-22).
+        if value:
+            self.doc.body.remove("clipboard")
+        else:
+            self.doc.body.set(
+                Node("clipboard", children=[Node("disable-primary")], inline=True)
+            )
 
     def h_hide_edge_borders(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"hide_edge_borders\s+(.+)", text):
-            arguments = match.group(1).split()
-            values = {"none", "vertical", "horizontal", "both", "smart", "smart_no_gaps"}
-            if arguments[:1] == ["--i3"] and len(arguments) == 2 and arguments[1] in values:
-                self.warn(path, line_no, text, "hide_lone_tab has no exact swayward equivalent")
-            elif len(arguments) != 1 or arguments[0] not in values:
-                self.warn(
-                    path,
-                    line_no,
-                    text,
-                    "expected hide_edge_borders [--i3] none|vertical|horizontal|both|smart|smart_no_gaps",
-                )
-            else:
-                value = arguments[0]
-                edge = "none" if value.startswith("smart") else value
-                self.doc.layout.set(Node("hide-edge-borders", [edge]))
-                if value.startswith("smart"):
-                    smart = "on" if value == "smart" else "no-gaps"
-                    self.doc.layout.set(Node("smart-borders", [smart]))
-        else:
+        """cmd_hide_edge_borders (sway/commands/hide_edge_borders.c:9-45):
+        an optional --i3 and one of its modes, compared exactly."""
+        args = d.args
+        if not args:
             return False
-        return True
-
-    def h_smart_borders(self, d: Directive) -> bool:
-        text = d.text
-        if match := re.fullmatch(r"smart_borders\s+(\S+)", text):
-            value = match.group(1)
-            enabled = {"1", "yes", "on", "true", "enable", "enabled", "active"}
-            setting = self.doc.layout.get("smart-borders")
-            current = setting.args[0] if setting is not None else "off"
-            if value == "no_gaps":
-                smart = "no-gaps"
-            elif value.lower() in enabled:
-                smart = "on"
-            elif value.lower() == "toggle":
-                smart = "off" if current == "on" else "on"
-            else:
-                # sway's parse_boolean treats every other value as false.
-                smart = "off"
-            self.doc.layout.set(Node("smart-borders", [smart]))
-        else:
-            return False
-        return True
-
-    def h_smart_gaps(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"smart_gaps\s+(\S+)", text, re.IGNORECASE):
-            value = match.group(1).lower()
-            if value == "inverse_outer":
-                value = "inverse-outer"
-            elif value not in {"on", "off"}:
-                self.warn(path, line_no, text, "expected smart_gaps on|off|inverse_outer")
-                return True
-            self.doc.layout.set(Node("smart-gaps", [value]))
-        else:
-            return False
-        return True
-
-    def h_show_marks(self, d: Directive) -> bool:
-        text = d.text
-        if match := re.fullmatch(r"show_marks\s+(\S+)", text, re.IGNORECASE):
-            self.doc.titlebar.show_marks = match.group(1).lower() in {
-                "1", "yes", "on", "true", "enable", "enabled", "active"
-            }
-        else:
-            return False
-        return True
-
-    def h_title_align(self, d: Directive) -> bool:
-        text = d.text
-        if match := re.fullmatch(r"title_align\s+(left|center|right)", text):
-            self.doc.titlebar.alignment = match.group(1)
-        else:
-            return False
-        return True
-
-    def h_tiling_drag(self, d: Directive) -> bool:
-        text = d.text
-        if match := re.fullmatch(r"tiling_drag\s+(\S+)", text, re.IGNORECASE):
-            enabled = match.group(1).lower() in {
-                "1", "yes", "on", "true", "enable", "enabled", "active"
-            }
-            self.doc.input.set(Node("tiling-drag", [enabled]))
-        else:
-            return False
-        return True
-
-    def h_tiling_drag_threshold(self, d: Directive) -> bool:
-        text = d.text
-        if match := re.fullmatch(r"tiling_drag_threshold\s+(\d+)", text):
-            self.doc.input.set(Node("tiling-drag-threshold", [Raw(match.group(1))]))
-        else:
-            return False
-        return True
-
-    def h_force_focus_wrapping(self, d: Directive) -> bool:
-        text = d.text
-        if match := re.fullmatch(r"force_focus_wrapping\s+(\S+)", text):
-            enabled = match.group(1).lower() in {
-                "1", "yes", "on", "true", "enable", "enabled", "active"
-            }
-            self.doc.layout.set(
-                Node("focus-wrapping", ["force" if enabled else "yes"])
+        values = {"none", "vertical", "horizontal", "both", "smart", "smart_no_gaps"}
+        if args[:1] == ["--i3"] and len(args) == 2 and args[1] in values:
+            self.report(d, "hide_lone_tab has no exact swayward equivalent")
+        elif len(args) != 1 or args[0] not in values:
+            self.report(
+                d,
+                "expected hide_edge_borders [--i3] "
+                "none|vertical|horizontal|both|smart|smart_no_gaps",
             )
         else:
-            return False
-        return True
-
-    def h_popup_during_fullscreen(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"popup_during_fullscreen\s+(\S+?);?", text):
-            value = match.group(1).lower()
-            if value in {"smart", "ignore", "leave_fullscreen"}:
-                self.doc.body.set(Node("popup-during-fullscreen", [value]))
-            else:
-                self.warn(
-                    path,
-                    line_no,
-                    text,
-                    "expected popup_during_fullscreen smart|ignore|leave_fullscreen",
-                )
-        elif text.startswith("popup_during_fullscreen"):
-            self.warn(
-                path,
-                line_no,
-                text,
-                "expected popup_during_fullscreen smart|ignore|leave_fullscreen",
-            )
-        else:
-            return False
-        return True
-
-    def h_workspace_auto_back_and_forth(self, d: Directive) -> bool:
-        text = d.text
-        if match := re.fullmatch(r"workspace_auto_back_and_forth\s+(\S+)", text):
-            enabled = match.group(1).lower() in {
-                "1", "yes", "on", "true", "enable", "enabled", "active"
-            }
-            self.doc.input.set(
-                Node("workspace-auto-back-and-forth", [] if enabled else [False])
-            )
-        else:
-            return False
+            value = args[0]
+            edge = "none" if value.startswith("smart") else value
+            self.doc.layout.set(Node("hide-edge-borders", [edge]))
+            if value.startswith("smart"):
+                smart = "on" if value == "smart" else "no-gaps"
+                self.doc.layout.set(Node("smart-borders", [smart]))
         return True
 
     def h_focus_follows_mouse(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"focus_follows_mouse\s+(\S+)", text):
-            value = match.group(1)
-            self.doc.input.remove("focus-follows-mouse")
-            if value == "yes":
-                self.doc.input.set(Node("focus-follows-mouse"))
-            elif value == "no":
-                pass
-            elif value == "always":
-                self.warn(
-                    path,
-                    line_no,
-                    text,
-                    "focus_follows_mouse always has no exact swayward equivalent",
-                )
-            else:
-                self.warn(
-                    path,
-                    line_no,
-                    text,
-                    "expected focus_follows_mouse no|yes|always",
-                )
-        else:
+        """cmd_focus_follows_mouse (sway/commands/focus_follows_mouse.c:
+        10-26): its three modes, compared exactly."""
+        if len(d.args) != 1:
             return False
-        return True
-
-    def h_focus_wrapping(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"focus_wrapping\s+(\S+)", text, re.IGNORECASE):
-            value = match.group(1).lower()
-            if value in {"1", "yes", "on", "true", "enable", "enabled", "active"}:
-                self.doc.layout.set(Node("focus-wrapping", ["yes"]))
-            elif value in {"no", "force", "workspace"}:
-                self.doc.layout.set(Node("focus-wrapping", [value]))
-            else:
-                self.warn(
-                    path,
-                    line_no,
-                    text,
-                    "unknown focus wrapping mode is refused instead of treated as no",
-                )
-        else:
-            return False
+        value = d.args[0]
+        # The last focus_follows_mouse wins, so swayward's seeded default
+        # goes before this one is read.
+        self.doc.input.remove("focus-follows-mouse")
+        if value == "yes":
+            self.doc.input.set(Node("focus-follows-mouse"))
+        elif value == "always":
+            self.report(
+                d, "focus_follows_mouse always has no exact swayward equivalent"
+            )
+        elif value != "no":
+            self.report(d, "expected focus_follows_mouse no|yes|always")
         return True
 
     def h_floating_modifier(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"floating_modifier\s+(.+)", text, re.IGNORECASE):
-            self.translate_floating_modifier(path, line_no, text, match.group(1))
-        else:
-            return False
-        return True
-
-    def h_focus_on_window_activation(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"focus_on_window_activation\s+(\S+)", text):
-            value = match.group(1)
-            if value in {"smart", "urgent", "focus", "none"}:
-                self.doc.body.set(Node("focus-on-window-activation", [value]))
-            else:
-                self.warn(path, line_no, text, "expected focus_on_window_activation smart|urgent|focus|none")
+        if match := re.fullmatch(r"floating_modifier\s+(.+)", d.text, re.IGNORECASE):
+            self.translate_floating_modifier(d, match.group(1))
         else:
             return False
         return True
 
     def h_force_display_urgency_hint(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
         if match := re.fullmatch(
             r"force_display_urgency_hint\s+(-?[0-9]+)(?:\s*ms)?",
-            text,
+            d.text,
             re.IGNORECASE,
         ):
             try:
                 timeout = c_int(match.group(1))
             except NumberError as error:
-                self.warn(path, line_no, text, str(error))
+                self.report(d, str(error))
                 return True
             self.doc.urgent_timeout = Node("urgent-timeout-ms", [max(0, timeout)])
         else:
             return False
         return True
 
-    def h_primary_selection(self, d: Directive) -> bool:
-        text = d.text
-        if match := re.fullmatch(r"primary_selection\s+(\S+)", text, re.IGNORECASE):
-            enabled = match.group(1).lower() in {
-                "1", "yes", "on", "true", "enable", "enabled", "active"
-            }
-            # The last primary_selection wins
-            # (sway/commands/primary_selection.c:13-22).
-            if enabled:
-                self.doc.body.remove("clipboard")
-            else:
-                self.doc.body.set(
-                    Node("clipboard", children=[Node("disable-primary")], inline=True)
-                )
-        else:
-            return False
-        return True
-
-    def h_xwayland(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"xwayland\s+(\S+)", text, re.IGNORECASE):
-            # sway's force means start Xwayland immediately rather than
-            # lazily; swayward runs xwayland-satellite, which is on unless
-            # switched off, so only the disabled case emits anything.
-            value = match.group(1).lower()
-            if value in {"disable", "disabled", "no", "false", "0"}:
-                self.doc.body.set(
-                    Node("xwayland-satellite", children=[Node("off")])
-                )
-            elif value in {"enable", "enabled", "yes", "true", "1", "force"}:
-                # The last xwayland wins (sway/commands/xwayland.c:14-29).
-                self.doc.body.remove("xwayland-satellite")
-                self.satisfied(text)
-            else:
-                self.warn(
-                    path, line_no, text, "expected xwayland enable|disable|force"
-                )
-        else:
-            return False
-        return True
-
     def h_mouse_warping(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"mouse_warping\s+(\S+)", text, re.IGNORECASE):
-            self.translate_mouse_warping(path, line_no, text, match.group(1))
-        else:
+        if len(d.args) != 1:
             return False
+        value = ascii_lower(d.args[0])
+        # The last mouse_warping wins (sway/commands/mouse_warping.c:9-14).
+        if value == "none":
+            self.doc.input.remove("warp-mouse-to-focus")
+        elif value in {"container", "output"}:
+            # KDL has no mouse-warping spelling, so approximate both enabled
+            # modes with the inherited centering option. The note records the
+            # narrower output-mode semantics so the conversion is not silent.
+            self.doc.input.set(
+                Node("warp-mouse-to-focus", props=[("mode", "center-xy")])
+            )
+            if value == "output":
+                self.doc.note(
+                    "sway-to-kdl: mouse_warping output warps to the focused "
+                    "output in sway; swayward warps to the focused window"
+                )
+        else:
+            self.report(d, "expected mouse_warping output|container|none")
         return True
 
     def h_swaybg_command(self, d: Directive) -> bool:
-        path, line_no, text = d.pos.path, d.pos.line, d.text
-        if match := re.fullmatch(r"swaybg_command\s+(.+)", text):
+        if match := re.fullmatch(r"swaybg_command\s+(.+)", d.text):
             if match.group(1).strip() == "-":
-                self.satisfied(text)
+                self.satisfied(d.text)
             else:
-                self.warn(
-                    path,
-                    line_no,
-                    text,
-                    "custom swaybg launch command is unsupported",
-                )
+                self.report(d, "custom swaybg launch command is unsupported")
         else:
             return False
         return True
@@ -2056,7 +2071,7 @@ class Translator:
         """
 
         def report(reason: str) -> None:
-            self.warn(d.pos.path, d.pos.line, d.text, reason)
+            self.report(d, reason)
 
         args = d.args
         error = checkarg(args, "seat", 2, len(args))
@@ -2136,7 +2151,7 @@ class Translator:
         self.doc.cursor.put(Node("xcursor-size", [size]))
 
     def h_swayfx(self, d: Directive) -> bool:
-        return self.translate_swayfx(d.pos.path, d.pos.line, d.text)
+        return self.translate_swayfx(d)
 
     def translate_for_window_commands(
         self, source: Path, line: int, criteria: str, body: list[str]
@@ -2149,7 +2164,7 @@ class Translator:
         self.translate_for_window(source, line, criteria, ", ".join(commands))
 
     def translate_default_border(
-        self, source: Path, line: int, text: str, directive: str, arguments: str
+        self, d: Directive, directive: str, arguments: str
     ) -> None:
         words = arguments.split()
         style = words[0] if words else ""
@@ -2157,19 +2172,19 @@ class Translator:
         if match := re.fullmatch(r"([0-9]+)pixel", style):
             width = border_width(match.group(1))
             if len(words) != 1 or width is None:
-                self.warn(source, line, text, "unsupported default border")
+                self.report(d, "unsupported default border")
                 return
             style = "pixel"
         elif len(words) == 2 and style in {"normal", "pixel"}:
             width = border_width(words[1])
             if width is None:
-                self.warn(source, line, text, "unsupported default border")
+                self.report(d, "unsupported default border")
                 return
         elif len(words) != 1 or style not in {"none", "normal", "pixel"}:
-            self.warn(source, line, text, "unsupported default border")
+            self.report(d, "unsupported default border")
             return
         if style == "none" and len(words) != 1:
-            self.warn(source, line, text, "unsupported default border")
+            self.report(d, "unsupported default border")
             return
 
         # These are layout defaults, not per-window rules: an unmatched
@@ -2184,17 +2199,10 @@ class Translator:
         # node, and sway's own behaviour is last-wins.
         self.doc.layout.set(Node(name, [style], props))
 
-    def translate_floating_modifier(
-        self, source: Path, line: int, text: str, arguments: str
-    ) -> None:
+    def translate_floating_modifier(self, d: Directive, arguments: str) -> None:
         words = arguments.split()
         if not words:
-            self.warn(
-                source,
-                line,
-                text,
-                "expected floating_modifier <mod> [inverse|normal]",
-            )
+            self.report(d, "expected floating_modifier <mod> [inverse|normal]")
             return
         modifier = words[0]
         # cmd_floating_modifier takes a modifier name or none
@@ -2205,52 +2213,22 @@ class Translator:
             else SWAY_MODIFIERS.get(ascii_lower(modifier), (None, 0))[0]
         )
         if translated not in {"None", "Ctrl", "Shift", "Alt", "Super"}:
-            self.warn(source, line, text, f"unsupported modifier {modifier}")
+            self.report(d, f"unsupported modifier {modifier}")
             return
         mode = words[1].lower() if len(words) >= 2 else "normal"
         if mode not in {"inverse", "normal"}:
-            self.warn(
-                source,
-                line,
-                text,
-                "expected floating_modifier <mod> [inverse|normal]",
-            )
+            self.report(d, "expected floating_modifier <mod> [inverse|normal]")
             return
         props = [("inverse", True)] if mode == "inverse" else []
         self.doc.input.set(Node("floating-modifier", [translated], props))
 
-    def translate_mouse_warping(
-        self, source: Path, line: int, text: str, value: str
-    ) -> None:
-        value = value.lower()
-        # The last mouse_warping wins (sway/commands/mouse_warping.c:9-14).
-        if value == "none":
-            self.doc.input.remove("warp-mouse-to-focus")
-            return
-        if value in {"container", "output"}:
-            # KDL has no mouse-warping spelling, so approximate both enabled
-            # modes with the inherited centering option. The note records the
-            # narrower output-mode semantics so the conversion is not silent.
-            self.doc.input.set(
-                Node("warp-mouse-to-focus", props=[("mode", "center-xy")])
-            )
-            if value == "output":
-                self.doc.note(
-                    "sway-to-kdl: mouse_warping output warps to the focused "
-                    "output in sway; swayward warps to the focused window"
-                )
-            return
-        self.warn(source, line, text, "expected mouse_warping output|container|none")
-
-    def translate_client_colors(
-        self, source: Path, line: int, text: str, state: str, arguments: str
-    ) -> None:
+    def translate_client_colors(self, d: Directive, state: str, arguments: str) -> None:
         colors = arguments.split()
         if len(colors) < 3 or len(colors) > 5:
-            self.warn(source, line, text, "client color requires 3 to 5 colors")
+            self.report(d, "client color requires 3 to 5 colors")
             return
         if any(color.startswith("$") for color in colors[:3]):
-            self.warn(source, line, text, "unresolved color variable")
+            self.report(d, "unresolved color variable")
             return
         state = state.replace("_", "-")
         self.doc.titlebar.colors.put(
@@ -2265,10 +2243,8 @@ class Translator:
         )
         ignored = [] if state == "focused-tab-title" else ["indicator", "child_border"]
         if ignored:
-            self.warn(
-                source,
-                line,
-                text,
+            self.report(
+                d,
                 f"client.{state} {'/'.join(ignored)} colors have no titlebar equivalent",
             )
 
@@ -2291,22 +2267,20 @@ class Translator:
         (sway/commands/exec_always.c:28-45): a leading --no-startup-id is
         dropped, a single argument that starts with a quote loses its quotes,
         and anything else is joined with single spaces."""
-        source, line, text, directive = d.pos.path, d.pos.line, d.text, d.name
+        directive = d.name
         args = d.args
         if args[:1] == ["--no-startup-id"]:
             args = args[1:]
         if not args:
-            self.warn(source, line, text, f"Expected '{directive} <command>'")
+            self.report(d, f"Expected '{directive} <command>'")
             return
         if len(args) == 1 and args[0][:1] in {"'", '"'}:
             command = strip_quotes(args[0])
         else:
             command = join_args(args)
         if directive == "exec_always":
-            self.warn(
-                source,
-                line,
-                text,
+            self.report(
+                d,
                 "exec_always reload behavior is not preserved; "
                 "spawn-sh-at-startup runs only when swayward starts "
                 "(sway/sway/commands/exec.c:12-17; exec_always.c:83; "
@@ -2350,157 +2324,201 @@ class Translator:
     ) -> None:
         """Add one binding to binds, the default mode's unless given.
 
-        Follows cmd_bindsym_or_bindcode (sway/commands/bind.c:323-491): the
-        options come before the key, the key is the next argument, and the
-        command is every argument after it, joined with single spaces. The
-        arguments are config_command's, unescaped with their quotes kept
-        (sway/commands.c:409-423), so the command reaches swayward's command
-        parser as sway's reaches execute_command.
+        Follows cmd_bindsym_or_bindcode (sway/commands/bind.c:323-491) in
+        four stages: the options come before the key (bind_options), the key
+        is the next argument (bind_key), the mouse regions follow from both
+        (bind_regions), and the binding is added under sway's identity
+        (bind_upsert). The command is every argument after the key, joined
+        with single spaces. The arguments are config_command's, unescaped
+        with their quotes kept (sway/commands.c:409-423), so the command
+        reaches swayward's command parser as sway's reaches execute_command.
         """
         if binds is None:
             binds = self.doc.binds
-        source, line, kind, args = d.pos.path, d.pos.line, d.name, d.args
+        args = d.args
+        options = self.bind_options(d, args)
+        if options is None:
+            return
+        rest = text_after(d.text, d.argv, 1 + options.consumed)
+        if len(args) - options.consumed < 2:
+            self.report(d, f"malformed {d.name}", rest)
+            return
+        combo_text = args[options.consumed]
+        command = join_args(args[options.consumed + 1 :])
+        key = self.bind_key(d, rest, combo_text, options)
+        if key is None:
+            return
+        regions = self.bind_regions(d, rest, options, key)
+        if regions is None:
+            return
+        self.bind_upsert(d, rest, binds, options, key, regions, command)
 
-        def echo(consumed: int) -> str:
-            # The directive's text after its name and the consumed arguments.
-            return text_after(d.text, d.argv, 1 + consumed)
-
-        properties: list[tuple[str, Value]] = []
-        mouse_regions: set[str] = set()
-        exclude_titlebar = False
-        locked = False
-        warn = True
-        input_device = "*"
+    def bind_options(self, d: Directive, args: list[str]) -> BindOptions | None:
+        """The binding's leading `--` options (sway/commands/bind.c:330-376),
+        or None once one of them is reported."""
+        options = BindOptions()
         region_options = {
             "--whole-window": {"titlebar", "border", "contents"},
             "--border": {"border"},
             "--exclude-titlebar": set(),
         }
-        index = 0
-        while index < len(args) and args[index].startswith("--"):
-            option = args[index]
-            index += 1
+        while options.consumed < len(args) and args[options.consumed].startswith("--"):
+            option = args[options.consumed]
+            options.consumed += 1
+            echo = text_after(d.text, d.argv, 1 + options.consumed)
             if option.startswith("--input-device="):
                 # The last --input-device is the binding's (bind.c:370-373).
-                input_device = strip_quotes(option[len("--input-device=") :])
-                properties = [p for p in properties if p[0] != "input-device"]
-                properties.append(("input-device", input_device))
-            elif index == len(args):
-                self.warn(source, line, echo(index), f"malformed {kind}")
-                return
+                options.input_device = strip_quotes(option[len("--input-device=") :])
+                options.properties = [
+                    p for p in options.properties if p[0] != "input-device"
+                ]
+                options.properties.append(("input-device", options.input_device))
+            elif options.consumed == len(args):
+                self.report(d, f"malformed {d.name}", echo)
+                return None
             elif option == "--locked":
-                properties.append(("allow-when-locked", True))
-                locked = True
+                options.properties.append(("allow-when-locked", True))
+                options.locked = True
             elif option == "--no-repeat":
-                properties.append(("repeat", False))
+                options.properties.append(("repeat", False))
             elif option == "--release":
-                properties.extend((("release", True), ("repeat", False)))
+                options.properties.extend((("release", True), ("repeat", False)))
             elif option == "--no-warn":
-                warn = False
+                options.warn = False
             elif option in region_options:
-                mouse_regions.update(region_options[option])
-                exclude_titlebar |= option == "--exclude-titlebar"
+                options.regions.update(region_options[option])
+                options.exclude_titlebar |= option == "--exclude-titlebar"
             else:
-                self.warn(
-                    source, line, echo(index), f"unsupported {kind} option {option}"
-                )
-                return
+                self.report(d, f"unsupported {d.name} option {option}", echo)
+                return None
+        return options
 
-        rest = echo(index)
-        if len(args) - index < 2:
-            self.warn(source, line, rest, f"malformed {kind}")
-            return
-        combo_text = args[index]
-        command = join_args(args[index + 1 :])
+    def bind_key(
+        self, d: Directive, rest: str, combo_text: str, options: BindOptions
+    ) -> BindKey | None:
+        """The binding's key, in sway's spelling and swayward's KDL, or None
+        once the reason swayward cannot bind it is reported."""
         try:
             combo = split_key_combo(combo_text)
         except BindError as error:
-            self.warn(source, line, rest, str(error))
-            return
+            self.report(d, str(error), rest)
+            return None
         keycode = None
-        if kind == "bindcode" and combo.keys:  # no key: translate_key reports it
+        if d.name == "bindcode" and combo.keys:  # no key: translate_key reports it
             code = combo.keys[-1]
             if not re.fullmatch(r"[0-9]+", code):
-                self.warn(source, line, rest, "bindcode key must be numeric")
-                return
+                self.report(d, "bindcode key must be numeric", rest)
+                return None
             # Sway compares the number strtol reads (bind.c:166), so 024 and
             # 24 are one key; the digits are compared as text, so no length
             # reaches int().
             digits = code.lstrip("0") or "0"
             keycode = int(digits) if len(digits) <= 3 else 256
             if not 8 <= keycode <= 255:
-                self.warn(
-                    source,
-                    line,
-                    rest,
-                    f"bindcode keycode must be between 8 and 255: {code}",
+                self.report(
+                    d, f"bindcode keycode must be between 8 and 255: {code}", rest
                 )
-                return
+                return None
             combo.keys[-1] = f"code:{keycode}"
         try:
             key = self.translate_key(combo_text, combo)
         except BindError as error:
-            self.warn(source, line, rest, str(error))
-            return
+            self.report(d, str(error), rest)
+            return None
         trigger = key.rsplit("+", 1)[-1]
         # Only the bindsym key's sway spelling makes a mouse binding
         # (sway/commands/bind.c:177-192).
-        button = sway_mouse_button(combo.keys[0]) if kind == "bindsym" else None
-        mouse = button is not None
+        button = sway_mouse_button(combo.keys[0]) if d.name == "bindsym" else None
+        # binding_key_compare's key (sway/commands/bind.c:64-104): a keycode
+        # and a mouse button are numbers; keysyms are looked up ignoring
+        # case (bind.c:194-195).
+        if keycode is not None:
+            sway_key: tuple = ("keycode", keycode)
+        elif button is not None:
+            sway_key = ("mouse", MOUSE_BUTTONS[button][0])
+        else:
+            sway_key = ("keysym", ascii_lower(trigger))
+        return BindKey(combo, combo_text, key, trigger, sway_key, button is not None)
 
-        # Sway's region flags (bind.c:359-369,384-388,459-464): a region
-        # option or --exclude-titlebar makes a mouse binding, which then
-        # covers the titlebar unless --exclude-titlebar removes it. A plain
-        # mouse binding emits no mouse-regions and --border emits border
-        # alone, without the titlebar sway adds; --exclude-titlebar emits
-        # sway's flags exactly.
-        sway_regions = set(mouse_regions)
-        if exclude_titlebar:
+    def bind_regions(
+        self, d: Directive, rest: str, options: BindOptions, key: BindKey
+    ) -> tuple[set[str], set[str]] | None:
+        """Sway's mouse regions and the ones the KDL emits, or None once the
+        binding that has none is reported.
+
+        Sway's region flags (bind.c:359-369,384-388,459-464): a region
+        option or --exclude-titlebar makes a mouse binding, which then
+        covers the titlebar unless --exclude-titlebar removes it. A plain
+        mouse binding emits no mouse-regions and --border emits border
+        alone, without the titlebar sway adds; --exclude-titlebar emits
+        sway's flags exactly.
+        """
+        sway_regions = set(options.regions)
+        kdl_regions = set(options.regions)
+        if options.exclude_titlebar:
             sway_regions.discard("titlebar")
-            mouse_regions = set(sway_regions)
+            kdl_regions = set(sway_regions)
             if not sway_regions:
                 # get_active_mouse_binding skips a binding that shares no
                 # region with the click (sway/input/seatop_default.c:128-139),
                 # and swayward's KDL reads no mouse-regions as every region.
-                self.warn(
-                    source,
-                    line,
-                    rest,
+                self.report(
+                    d,
                     "--exclude-titlebar without --whole-window or --border "
                     "leaves the binding no region, so sway never runs it "
                     "(sway/commands/bind.c:459-464, "
                     "sway/input/seatop_default.c:128-139); swayward's KDL "
                     "has no binding that never runs",
+                    rest,
                 )
-                return
-        elif mouse or mouse_regions:
+                return None
+        elif key.mouse or kdl_regions:
             sway_regions.add("titlebar")
-        regions = ""
-        if mouse_regions:
+        return sway_regions, kdl_regions
+
+    def bind_upsert(
+        self,
+        d: Directive,
+        rest: str,
+        binds: dict[tuple, Binding],
+        options: BindOptions,
+        key: BindKey,
+        regions: tuple[set[str], set[str]],
+        command: str,
+    ) -> None:
+        """Add the binding under sway's identity, as binding_upsert does."""
+        sway_regions, kdl_regions = regions
+        properties = list(options.properties)
+        spelling = ""
+        if kdl_regions:
             ordered_regions = ("titlebar", "border", "contents")
-            regions = "+".join(region for region in ordered_regions if region in mouse_regions)
-            properties.append(("mouse-regions", regions))
+            spelling = "+".join(
+                region for region in ordered_regions if region in kdl_regions
+            )
+            properties.append(("mouse-regions", spelling))
 
         # binding_key_compare's identity (sway/commands/bind.c:64-104): the
         # device, the binding type, the conflict flags, the group, the
-        # modifier bits and the key. A keycode and a mouse button are
-        # numbers; keysyms are looked up ignoring case (bind.c:194-195).
-        if keycode is not None:
-            sway_key: tuple = ("keycode", keycode)
-        elif mouse:
-            sway_key = ("mouse", MOUSE_BUTTONS[button][0])
-        else:
-            sway_key = ("keysym", ascii_lower(trigger))
+        # modifier bits and the key.
         release = ("release", True) in properties
-        flags = (input_device, release, locked, combo.group, combo.mask)
-        sway_identity = (*flags, frozenset(sway_regions), sway_key)
+        flags = (
+            options.input_device,
+            release,
+            options.locked,
+            key.combo.group,
+            key.combo.mask,
+        )
+        sway_identity = (*flags, frozenset(sway_regions), key.sway_key)
         # swayward's BindIdentity (swayward-config/src/binds/mod.rs:79-102):
         # the KDL trigger and the emitted regions. Sway-distinct bindings
         # can share it, and KDL rejects a duplicate identity.
-        kdl_key = trigger if mouse else sway_key
-        kdl_identity = (*flags, frozenset(mouse_regions), kdl_key)
+        kdl_key = key.trigger if key.mouse else key.sway_key
+        kdl_identity = (*flags, frozenset(kdl_regions), kdl_key)
         node = Node(
-            key, props=properties, children=[Node("command", [command])], inline=True
+            key.key,
+            props=properties,
+            children=[Node("command", [command])],
+            inline=True,
         )
         previous = binds.get(sway_identity)
         if previous is None:
@@ -2509,16 +2527,16 @@ class Translator:
                 None,
             )
             if clash is not None:
-                self.warn(
-                    source,
-                    line,
-                    rest,
+                self.report(
+                    d,
                     f"sway keeps this apart from the binding at {clash.pos.path}:"
                     f"{clash.pos.line} (`{clash.command}`), but both translate "
-                    f"to {key}{f' mouse-regions={regions}' if regions else ''}, "
+                    f"to {key.key}"
+                    f"{f' mouse-regions={spelling}' if spelling else ''}, "
                     "which swayward's KDL binds only once "
                     "(sway/commands/bind.c:64-104, "
                     "swayward-config/src/binds/decode.rs:24-40)",
+                    rest,
                 )
                 return
         # binding_upsert replaces an equal binding in place, and binding_add
@@ -2526,13 +2544,13 @@ class Translator:
         # binding wins here too, so the comment that carries sway's warning
         # asks for nothing, and an overwrite that changes nothing has none.
         binds[sway_identity] = Binding(
-            kdl_identity, node, d.pos, command, f"{kind} {rest}"
+            kdl_identity, node, d.pos, command, f"{d.name} {rest}"
         )
-        if previous is not None and previous.node != node and warn:
+        if previous is not None and previous.node != node and options.warn:
             self.doc.note(
-                f"sway-to-kdl: {source}:{line}: overwriting binding "
-                f"{combo_text} for device '{input_device}' to `{command}` "
-                f"from `{previous.command}`, as sway does "
+                f"sway-to-kdl: {d.pos.path}:{d.pos.line}: overwriting binding "
+                f"{key.text} for device '{options.input_device}' to "
+                f"`{command}` from `{previous.command}`, as sway does "
                 "(sway/commands/bind.c:280-292)"
             )
 
@@ -2783,6 +2801,11 @@ class Translator:
     def translate_for_window(
         self, source: Path, line: int, criteria: str, command: str
     ) -> None:
+        """One for_window, as a window-rule holding each of its commands.
+
+        Every command goes to its FOR_WINDOW_COMMANDS handler, which returns
+        the reason it is refused or None once it has set its rule children.
+        """
         match = self.translate_window_criteria(source, line, "for_window", criteria)
         if match is None:
             return
@@ -2807,187 +2830,185 @@ class Translator:
                 # Criteria after a `;` select other windows (sway/commands.c:232-251).
                 words = [listed.criteria, *words]
                 directive = f"{listed.criteria} {directive}"
-            amounts = None
-            if words[:2] in (["resize", "set"], ["move", "position"]):
-                parse = (
-                    self.resize_set_amounts
-                    if words[1] == "set"
-                    else self.split_amounts
+            handler = FOR_WINDOW_COMMANDS.get(words[0])
+            try:
+                reason = (
+                    FOR_WINDOW_REFUSED
+                    if handler is None
+                    else handler(self, rule, words, directive)
                 )
-                try:
-                    amounts = parse(words[2:])
-                except NumberError as error:
-                    self.warn(
-                        source, line, f"for_window {criteria} {directive}", str(error)
-                    )
-                    continue
-            if words[:1] == ["border"]:
-                if words == ["border", "none"]:
-                    rule.set(Node("sway-border", ["none"]))
-                elif words == ["border", "pixel"]:
-                    rule.set(Node("sway-border", ["pixel"]))
-                elif (
-                    len(words) == 3
-                    and words[:2] == ["border", "pixel"]
-                    and (width := border_width(words[2])) is not None
-                ):
-                    rule.set(Node("sway-border", ["pixel"]))
-                    rule.set(Node("sway-border-width", [width]))
-                else:
-                    self.warn(
-                        source,
-                        line,
-                        f"for_window {criteria} {directive}",
-                        "Expected 'border <none|normal|pixel|csd|toggle>' "
-                        "or 'border pixel <px>'",
-                    )
-            elif words in (["floating", "enable"], ["floating", "enabled"]):
-                rule.set(Node("open-floating", [True]))
-            elif words == ["floating", "disable"]:
-                rule.set(Node("open-floating", [False]))
-            elif words == ["layout", "tabbed"]:
-                rule.set(Node("default-column-display", ["tabbed"]))
-            elif words == ["focus"]:
-                rule.set(Node("open-focused", [True]))
-            elif words == ["nofocus"]:
-                rule.set(Node("open-focused", [False]))
-            elif (
-                len(words) == 2 and words[0] in {"opacity", "opacity_set"}
-            ) or (len(words) == 3 and words[:2] == ["opacity", "set"]):
-                try:
-                    opacity = float(words[-1])
-                except ValueError:
-                    opacity = -1.0
-                if 0.0 <= opacity <= 1.0:
-                    rule.set(Node("opacity", [opacity]))
-                else:
-                    self.warn(
-                        source,
-                        line,
-                        f"for_window {criteria} {directive}",
-                        "opacity must be between 0 and 1",
-                    )
-            elif words == ["shortcuts_inhibitor", "disable"]:
-                rule.add(Node("sway-for-window-command", [directive]))
-            elif words[:1] == ["title_format"] and len(words) >= 2:
-                rule.add(Node("sway-for-window-command", [directive]))
-            elif words[:1] == ["nop"]:
-                rule.add(Node("sway-for-window-command", [directive]))
-            elif words in (["kill"], ["reload"], ["move", "scratchpad"]):
-                rule.add(Node("sway-for-window-command", [directive]))
-            elif words[:1] == ["mark"]:
-                options = words[1:-1]
-                if (
-                    len(words) < 2
-                    or words[-1].startswith("--")
-                    or any(
-                        option not in {"--add", "--replace", "--toggle"}
-                        for option in options
-                    )
-                ):
-                    self.warn(
-                        source,
-                        line,
-                        f"for_window {criteria} {directive}",
-                        "invalid mark command",
-                    )
-                    continue
-                rule.add(Node("sway-for-window-command", [directive]))
-            elif words[:2] == ["move", "workspace"] and len(words) == 3:
-                rule.set(Node("open-on-workspace", [words[2]]))
-            elif words[:2] == ["resize", "set"] and amounts is not None:
-                (width, width_unit), (height, height_unit) = amounts
-                # PresetSize holds a fixed size as an i32 and a proportion as
-                # an f64 (swayward-config/src/layout.rs:198-201); a C int
-                # (c_int) fits the first, and a C int over 100 is finite.
-                kind = {("px", "px"): "fixed", ("ppt", "ppt"): "proportion"}.get(
-                    (width_unit, height_unit)
-                )
-                if kind is None or width <= 0 or height <= 0:
-                    self.warn(
-                        source,
-                        line,
-                        f"for_window {criteria} {directive}",
-                        "resize size needs manual conversion",
-                    )
-                    continue
-                if kind == "proportion":
-                    width, height = width / 100, height / 100
-                rule.set(preset_size("default-column-width", kind, width))
-                rule.set(preset_size("default-window-height", kind, height))
-            elif words == ["move", "position", "center"]:
-                rule.add(Node("sway-for-window-command", ["move position center"]))
-            elif (
-                words[:2] == ["move", "position"]
-                and amounts is not None
-                and len(amounts) == 2
-            ):
-                # swayward parses sway's relative `move position <x> <y>`
-                # with px or ppt units and runs it after the window maps.
-                rule.add(Node("sway-for-window-command", [directive]))
-            elif len(words) == 2 and words[0] == "sticky" and words[1] in {
-                "enable",
-                "disable",
-                "toggle",
-            }:
-                rule.add(Node("sway-for-window-command", [directive]))
-            elif len(words) == 2 and words[0] == "inhibit_idle" and words[1] in {
-                "focus",
-                "fullscreen",
-                "open",
-                "none",
-                "visible",
-            }:
-                # swayward implements sway's five user idle-inhibit policies
-                # (sway/sway/commands/inhibit_idle.c:22-35) and runs the
-                # command against the window after it maps.
-                rule.add(Node("sway-for-window-command", [directive]))
-            elif words[:1] == ["dim_inactive"] and len(words) == 2:
-                # As the top-level dim_inactive (translate_swayfx).
-                amount = unit_fraction(words[1])
-                if amount is None:
-                    self.warn(
-                        source,
-                        line,
-                        f"for_window {criteria} {directive}",
-                        "dim_inactive takes a number from 0 to 1",
-                    )
-                else:
-                    rule.set(Node("opacity", [1.0 - amount]))
-            elif words[:1] == ["corner_radius"] and len(words) == 2:
-                rule.set(Node("geometry-corner-radius", [Raw(words[1])]))
-                rule.set(Node("clip-to-geometry", [True]))
-            elif words[:1] == ["blur"] and len(words) == 2:
-                set_background_effect(rule, "blur", words[1])
-            elif words[:1] == ["shadows"] and len(words) == 2:
-                rule.set(shadow(words[1]))
-            else:
-                self.warn(
-                    source,
-                    line,
-                    f"for_window {criteria} {directive}",
-                    "command needs manual conversion to window-rule properties",
-                )
+            except NumberError as error:
+                reason = str(error)
+            if reason is not None:
+                self.warn(source, line, f"for_window {criteria} {directive}", reason)
         if len(rule.children) > 1:  # an effect besides the match
             self.doc.body.add(rule)
 
+    def fw_border(self, rule: Node, words: list[str], directive: str) -> str | None:
+        if words == ["border", "none"] or words == ["border", "pixel"]:
+            rule.set(Node("sway-border", [words[1]]))
+            return None
+        if (
+            len(words) == 3
+            and words[:2] == ["border", "pixel"]
+            and (width := border_width(words[2])) is not None
+        ):
+            rule.set(Node("sway-border", ["pixel"]))
+            rule.set(Node("sway-border-width", [width]))
+            return None
+        return (
+            "Expected 'border <none|normal|pixel|csd|toggle>' or 'border pixel <px>'"
+        )
+
+    def fw_floating(self, rule: Node, words: list[str], directive: str) -> str | None:
+        if words in (["floating", "enable"], ["floating", "enabled"]):
+            rule.set(Node("open-floating", [True]))
+        elif words == ["floating", "disable"]:
+            rule.set(Node("open-floating", [False]))
+        else:
+            return FOR_WINDOW_REFUSED
+        return None
+
+    def fw_layout(self, rule: Node, words: list[str], directive: str) -> str | None:
+        if words != ["layout", "tabbed"]:
+            return FOR_WINDOW_REFUSED
+        rule.set(Node("default-column-display", ["tabbed"]))
+        return None
+
+    def fw_focus(self, rule: Node, words: list[str], directive: str) -> str | None:
+        if words not in (["focus"], ["nofocus"]):
+            return FOR_WINDOW_REFUSED
+        rule.set(Node("open-focused", [words == ["focus"]]))
+        return None
+
+    def fw_opacity(self, rule: Node, words: list[str], directive: str) -> str | None:
+        """`opacity <x>`, `opacity_set <x>` and `opacity set <x>`."""
+        if not (
+            (len(words) == 2 and words[0] in {"opacity", "opacity_set"})
+            or (len(words) == 3 and words[:2] == ["opacity", "set"])
+        ):
+            return FOR_WINDOW_REFUSED
+        try:
+            opacity = float(words[-1])
+        except ValueError:
+            opacity = -1.0
+        if not 0.0 <= opacity <= 1.0:
+            return "opacity must be between 0 and 1"
+        rule.set(Node("opacity", [opacity]))
+        return None
+
+    def fw_verbatim(self, rule: Node, words: list[str], directive: str) -> str | None:
+        """A command swayward runs against the window once it maps, kept as
+        the sway command it is."""
+        if not VERBATIM_FOR_WINDOW[words[0]](words):
+            return FOR_WINDOW_REFUSED
+        rule.add(Node("sway-for-window-command", [directive]))
+        return None
+
+    def fw_mark(self, rule: Node, words: list[str], directive: str) -> str | None:
+        options = words[1:-1]
+        if (
+            len(words) < 2
+            or words[-1].startswith("--")
+            or any(
+                option not in {"--add", "--replace", "--toggle"} for option in options
+            )
+        ):
+            return "invalid mark command"
+        rule.add(Node("sway-for-window-command", [directive]))
+        return None
+
+    def fw_move(self, rule: Node, words: list[str], directive: str) -> str | None:
+        if words[:2] == ["move", "workspace"] and len(words) == 3:
+            rule.set(Node("open-on-workspace", [words[2]]))
+            return None
+        if words == ["move", "scratchpad"]:
+            rule.add(Node("sway-for-window-command", [directive]))
+            return None
+        if words == ["move", "position", "center"]:
+            rule.add(Node("sway-for-window-command", ["move position center"]))
+            return None
+        # swayward parses sway's relative `move position <x> <y>` with px or
+        # ppt units and runs it after the window maps.
+        amounts = (
+            self.split_amounts(words[2:])
+            if words[:2] == ["move", "position"]
+            else None
+        )
+        if amounts is None or len(amounts) != 2:
+            return FOR_WINDOW_REFUSED
+        rule.add(Node("sway-for-window-command", [directive]))
+        return None
+
+    def fw_resize(self, rule: Node, words: list[str], directive: str) -> str | None:
+        if words[:2] != ["resize", "set"]:
+            return FOR_WINDOW_REFUSED
+        amounts = self.resize_set_amounts(words[2:])
+        if amounts is None:
+            return FOR_WINDOW_REFUSED
+        (width, width_unit), (height, height_unit) = amounts
+        # PresetSize holds a fixed size as an i32 and a proportion as an f64
+        # (swayward-config/src/layout.rs:198-201); a C int (c_int) fits the
+        # first, and a C int over 100 is finite.
+        kind = {("px", "px"): "fixed", ("ppt", "ppt"): "proportion"}.get(
+            (width_unit, height_unit)
+        )
+        if kind is None or width <= 0 or height <= 0:
+            return "resize size needs manual conversion"
+        if kind == "proportion":
+            width, height = width / 100, height / 100
+        rule.set(preset_size("default-column-width", kind, width))
+        rule.set(preset_size("default-window-height", kind, height))
+        return None
+
+    def fw_sticky(self, rule: Node, words: list[str], directive: str) -> str | None:
+        if len(words) != 2 or words[1] not in {"enable", "disable", "toggle"}:
+            return FOR_WINDOW_REFUSED
+        rule.add(Node("sway-for-window-command", [directive]))
+        return None
+
+    def fw_inhibit_idle(
+        self, rule: Node, words: list[str], directive: str
+    ) -> str | None:
+        # swayward implements sway's five user idle-inhibit policies
+        # (sway/sway/commands/inhibit_idle.c:22-35) and runs the command
+        # against the window after it maps.
+        if len(words) != 2 or words[1] not in {
+            "focus", "fullscreen", "open", "none", "visible",
+        }:
+            return FOR_WINDOW_REFUSED
+        rule.add(Node("sway-for-window-command", [directive]))
+        return None
+
+    def fw_dim_inactive(
+        self, rule: Node, words: list[str], directive: str
+    ) -> str | None:
+        # As the top-level dim_inactive (translate_swayfx).
+        if len(words) != 2:
+            return FOR_WINDOW_REFUSED
+        return dim_inactive(rule, words[0], words[1])
+
+    def fw_effect(self, rule: Node, words: list[str], directive: str) -> str | None:
+        """The SwayFX effects a for_window shares with layer_effects."""
+        if len(words) != 2:
+            return FOR_WINDOW_REFUSED
+        return swayfx_effect(rule, words[0], words[1], window=True)
+
     def translate_gaps(
         self,
-        source: Path,
-        line: int,
-        text: str,
+        d: Directive,
         kind: str,
         raw_amount: str,
         workspace: str | None = None,
     ) -> None:
         match = re.fullmatch(r"([+-]?[0-9]+)(?:px)?", raw_amount, re.IGNORECASE)
         if match is None:
-            self.warn(source, line, text, "gap amount must be an integer with optional px suffix")
+            self.report(d, "gap amount must be an integer with optional px suffix")
             return
         try:
             amount = c_int(match.group(1))
         except NumberError as error:
-            self.warn(source, line, text, str(error))
+            self.report(d, str(error))
             return
         kind = kind.lower()
         settings = (
@@ -3075,6 +3096,19 @@ class Translator:
             "xkb_rules": "rules",
             "xkb_variant": "variant",
         }
+        # The libinput toggles, each read by sway's parse_boolean
+        # (sway/commands/input/tap.c:19-23 and its kin), and the whole
+        # numbers, each with the range the Rust type that decodes it takes
+        # (swayward-config/src/input/keyboard.rs:32-34, libinput.rs:53).
+        booleans = frozenset({
+            "drag", "drag-lock", "dwt", "dwtp", "left-handed",
+            "middle-emulation", "natural-scroll", "tap",
+        })
+        integers = {
+            "repeat-delay": U16_MAX,
+            "repeat-rate": U8_MAX,
+            "scroll-button": U32_MAX,
+        }
         pos = Pos(source, line)
         # Later settings replace earlier ones, as sway merges input configs
         # field by field (sway/config/input.c:52-189). The xkb settings of
@@ -3091,9 +3125,11 @@ class Translator:
                     device.report(unhandled, self.doc)
                     continue
                 value = unquote_args(split_args(words[1]))[0]
-                enabled = value.lower() in {
-                    "1", "yes", "on", "true", "enable", "enabled", "active", "toggle"
-                }
+                # input_cmd_xkb_numlock reads sway's booleans against the
+                # constant false (sway/commands/input/xkb_numlock.c:20-26),
+                # not the numlock set so far, so `toggle` always enables.
+                # The KDL flag carries no argument when it is on.
+                enabled = parse_boolean(value, False)
                 device.add(Comment(f"sway-to-kdl: sway {item}"))
                 device.set(Node("numlock", [] if enabled else [False]))
                 continue
@@ -3102,6 +3138,13 @@ class Translator:
                 device.report(unhandled, self.doc)
                 continue
             value = words[1] if len(words) > 1 else "enabled"
+            # config_command strips the quotes from each argument
+            # (sway/commands.c:409-423), so `tap "yes"` reaches the handler
+            # as `tap yes`; the xkb settings take the whole rest of the line,
+            # rejoined as sway's join_args rejoins it.
+            args = unquote_args(split_args(value))
+            if len(args) == 1:
+                value = args[0]
             enum_values = {
                 "accel-profile": {"adaptive": "adaptive", "flat": "flat"},
                 "click-method": {
@@ -3120,12 +3163,39 @@ class Translator:
                 },
             }
             parent = xkb if words[0].startswith("xkb_") else device
-            if name == "drag":
-                parent.set(Node(name, [value == "enabled"]))
-            elif value in {"enabled", "disabled"}:
-                # libinput booleans are bare KDL flags that take no argument:
-                # presence enables them and absence leaves them off.
-                if value == "enabled":
+            # swayward takes each setting only in the device blocks whose
+            # part has that field (SINGULAR): e.g. `dwt` is touchpad-only and
+            # `accel-speed` is not in `touch`, so emitting them into another
+            # device block would fail `swayward validate`. Report instead.
+            if (parent is xkb and "xkb" not in SINGULAR.get(device.name, ())) or (
+                name not in SINGULAR.get(parent.name, ())
+            ):
+                device.report(
+                    Report(
+                        pos,
+                        f"swayward has no {name} in its {device.name} settings",
+                        item,
+                    ),
+                    self.doc,
+                )
+                continue
+            if name in booleans:
+                # sway reads each of these with parse_boolean against the
+                # constant true, so `tap 1` and `drag yes` enable it and
+                # `toggle` disables it. A word outside sway's boolean
+                # vocabulary (`drag_lock enabled_sticky`, a typo) is
+                # reported rather than translated as off.
+                if ascii_lower(value) not in SWAY_BOOLEAN_WORDS:
+                    parent.report(unhandled, self.doc)
+                    continue
+                enabled = parse_boolean(value, True)
+                if name == "drag":
+                    # drag takes its boolean as an argument
+                    # (swayward-config/src/input/libinput.rs:36-37).
+                    parent.set(Node(name, [enabled]))
+                elif enabled:
+                    # The rest are bare KDL flags that take no argument:
+                    # presence enables them and absence leaves them off.
                     parent.set(Node(name))
                 else:
                     parent.remove(name)
@@ -3133,8 +3203,7 @@ class Translator:
             elif name in enum_values:
                 parent.set(Node(name, [enum_values[name].get(value, value)]))
             elif name in {"layout", "model", "options", "rules", "variant"}:
-                value = join_args(unquote_args(split_args(value)))
-                parent.set(Node(name, [value]))
+                parent.set(Node(name, [join_args(args) if args else value]))
             elif name in {"accel-speed", "scroll-factor"}:
                 # Both are FloatOrInt (swayward-config/src/input/libinput.rs:
                 # 11,46). Sway refuses NaN (sway/commands/input/pointer_accel.c:
@@ -3161,8 +3230,20 @@ class Translator:
                     parent.report(unhandled, self.doc)
                 else:
                     parent.set(Node(name, [button_codes[value]]))
+            elif name in integers and (number := kdl_int(value)) is not None:
+                # repeat_delay, repeat_rate and a numeric scroll_button are
+                # whole numbers; a value that is no integer, or outside the
+                # range swayward takes, would be written into the output
+                # unchecked and fail `swayward validate`.
+                if 0 <= number <= integers[name]:
+                    parent.set(Node(name, [number]))
+                else:
+                    parent.report(
+                        Report(pos, integer_range(words[0], integers[name]), item),
+                        self.doc,
+                    )
             else:
-                parent.set(Node(name, [Raw(value)]))
+                parent.report(unhandled, self.doc)
         if xkb.children:
             set_merged(device, xkb)
 
@@ -3416,118 +3497,152 @@ class Translator:
             )
             translated.report(Report(d.pos, reason, text), self.doc)
 
-    def translate_swayfx(self, source: Path, line: int, text: str) -> bool:
-        words = text.split()
-        if not words:
+    def translate_swayfx(self, d: Directive) -> bool:
+        """A top-level SwayFX directive.
+
+        The effects a window-rule and a layer-rule share go through
+        swayfx_effect; what is left is SwayFX's global state.
+
+        The arguments are d.args, which config_command has unquoted
+        (sway/commands.c:409-423), so `blur "yes"` reads as `blur yes`.
+        """
+        text = d.text
+        name = d.name
+        args = d.args
+        if not name:
             return False
-        name = words[0]
         if name == "blur":
-            state = "off" if len(words) > 1 and words[1] in {"disable", "off"} else "on"
+            # SwayFX reads the argument with parse_boolean against the
+            # constant true (swayfx/sway/commands/blur.c:22), so `blur
+            # toggle` disables; swayward's blur is off by default, as
+            # SwayFX's is. A bare `blur` keeps its long-standing reading as
+            # on.
+            enabled = True if not args else swayfx_boolean(args[0], True)
+            if enabled is None:
+                self.report(d, swayfx_boolean_refused(name, args[0]))
+                return True
+            state = "on" if enabled else "off"
             self.doc.blur.put(Node(state), "on", "off")
-            self.doc.note("SwayFX blur -> swayward blur and window background-effect")
-            self.doc.body.add(
-                Node(
-                    "window-rule",
-                    children=[
-                        Node("background-effect", children=[Node("blur", [state == "on"])])
-                    ],
-                )
+            self.swayfx_window_rule(
+                d, "blur", state,
+                "SwayFX blur -> swayward blur and window background-effect",
             )
-        elif name == "blur_xray" and len(words) == 2:
-            self.doc.note("SwayFX blur_xray -> window-rule background-effect xray")
-            self.doc.body.add(
-                Node("window-rule", children=[background_effect("xray", words[1])])
+        elif name == "blur_xray" and len(args) == 1:
+            # blur_xray toggles against the global xray state SwayFX keeps,
+            # the only state it has (swayfx/sway/commands/blur_xray.c:14):
+            # it never reads a window's own.
+            enabled = swayfx_boolean(args[0], self.doc.blur_xray)
+            if enabled is None:
+                self.report(d, swayfx_boolean_refused(name, args[0]))
+                return True
+            self.doc.blur_xray = enabled
+            self.swayfx_window_rule(
+                d, name, "on" if enabled else "off",
+                "SwayFX blur_xray -> window-rule background-effect xray",
             )
-        elif name == "blur_passes" and len(words) == 2:
-            self.doc.blur.put(Node("passes", [Raw(words[1])]))
-        elif name == "blur_radius" and len(words) == 2:
-            self.doc.blur.put(Node("offset", [Raw(words[1])]))
-        elif name == "titlebar_padding" and len(words) >= 2:
+        elif name in {"blur_passes", "blur_radius"} and len(args) == 1:
+            # swayward's blur holds whole passes and a whole offset
+            # (swayward-config/src/appearance/effects.rs:32-33); SwayFX
+            # reads both with atoi, so a config may hold a larger number.
+            amount = kdl_int(args[0])
+            if amount is None or amount < 0:
+                self.report(d, f"{name} takes a whole number, 0 or more")
+                return True
+            child, most = (
+                ("passes", U8_MAX) if name == "blur_passes" else ("offset", 100)
+            )
+            if amount > most:
+                self.report(d, integer_range(name, most))
+                return True
+            self.doc.blur.put(Node(child, [amount]))
+        elif name == "titlebar_padding" and len(args) >= 1:
             try:
-                horizontal = int(words[1])
-                vertical = horizontal if len(words) == 2 else int(words[2])
+                horizontal = int(args[0])
+                vertical = horizontal if len(args) == 1 else int(args[1])
             except ValueError:
                 horizontal = vertical = -1
             if horizontal < 0 or vertical < 0 or horizontal > 65535 or vertical > 65535:
-                self.warn(source, line, text, "Invalid size specified")
+                self.report(d, "Invalid size specified")
             else:
                 titlebar = self.doc.titlebar
                 thickness = (
                     1 if titlebar.border_thickness is None else titlebar.border_thickness
                 )
                 if horizontal < thickness or vertical < thickness:
-                    self.warn(source, line, text, "Invalid size specified")
+                    self.report(d, "Invalid size specified")
                 else:
                     titlebar.padding = (horizontal, vertical)
                     self.doc.note(f"sway-to-kdl: SwayFX {text}")
-        elif name == "titlebar_border_thickness" and len(words) == 2:
+        elif name == "titlebar_border_thickness" and len(args) == 1:
             try:
-                thickness = int(words[1])
+                thickness = int(args[0])
             except ValueError:
                 thickness = -1
             titlebar = self.doc.titlebar
             vertical = titlebar.padding[1] if titlebar.padding else 4
             if thickness < 0 or thickness > vertical or thickness > 65535:
-                self.warn(source, line, text, "Invalid size specified")
+                self.report(d, "Invalid size specified")
             else:
                 titlebar.border_thickness = thickness
                 self.doc.note(f"sway-to-kdl: SwayFX {text}")
-        elif name == "corner_radius" and len(words) == 2:
-            self.doc.note("SwayFX corner_radius -> window-rule geometry-corner-radius")
-            self.doc.body.add(
-                Node(
-                    "window-rule",
-                    children=[
-                        Node("geometry-corner-radius", [Raw(words[1])]),
-                        Node("clip-to-geometry", [True]),
-                    ],
-                )
+        elif name == "corner_radius" and len(args) == 1:
+            self.swayfx_window_rule(
+                d, name, args[0],
+                "SwayFX corner_radius -> window-rule geometry-corner-radius",
             )
         elif name == "shadows":
-            state = "off" if len(words) > 1 and words[1] in {"disable", "off"} else "on"
+            # As blur, read against the constant true
+            # (swayfx/sway/commands/shadows.c:21).
+            enabled = True if not args else swayfx_boolean(args[0], True)
+            if enabled is None:
+                self.report(d, swayfx_boolean_refused(name, args[0]))
+                return True
             self.doc.layout.add(
                 Comment("SwayFX shadows; tune remaining shadow controls as needed")
             )
-            self.doc.layout.set(Node("shadow", children=[Node(state)]))
-        elif name == "shadows_on_csd" and len(words) == 2:
-            self.warn(
-                source,
-                line,
-                text,
+            self.doc.layout.set(shadow(enabled))
+        elif name == "shadows_on_csd" and len(args) == 1:
+            self.report(
+                d,
                 "SwayFX shadows_on_csd has no exact swayward equivalent; tune layout shadow draw-behind-window",
             )
-        elif name in {"dim_inactive", "default_dim_inactive"} and len(words) == 2:
-            # The unfocused opacity, 1 - amount, is a fraction
-            # (swayward-config/src/window_rule.rs:76).
-            amount = unit_fraction(words[1])
-            if amount is None:
-                self.warn(source, line, text, f"{name} takes a number from 0 to 1")
+        elif name in {"dim_inactive", "default_dim_inactive"} and len(args) == 1:
+            rule = Node("window-rule")
+            reason = dim_inactive(rule, name, args[0])
+            if reason is not None:
+                self.report(d, reason)
                 return True
-            opacity = 1.0 - amount
             self.doc.note("SwayFX dim_inactive -> unfocused window opacity")
-            self.doc.body.add(
-                Node(
-                    "window-rule",
-                    children=[
-                        Node("match", props=[("is-focused", False)]),
-                        Node("opacity", [opacity]),
-                    ],
-                )
-            )
+            # The top-level dim is the opacity of every unfocused window.
+            rule.children.insert(0, Node("match", props=[("is-focused", False)]))
+            self.doc.body.add(rule)
         elif name == "layer_effects":
-            self.translate_layer_effects(source, line, text)
+            self.translate_layer_effects(d)
         else:
             return False
         return True
 
-    def translate_layer_effects(self, source: Path, line: int, text: str) -> None:
-        args = Directive.from_line(text, Pos(source, line)).args
+    def swayfx_window_rule(
+        self, d: Directive, name: str, value: str, note: str
+    ) -> None:
+        """Note and add a window-rule holding one SwayFX effect, or report
+        the reason the effect refuses value."""
+        rule = Node("window-rule")
+        reason = swayfx_effect(rule, name, value, window=True)
+        if reason is not None:
+            self.report(d, reason)
+            return
+        self.doc.note(note)
+        self.doc.body.add(rule)
+
+    def translate_layer_effects(self, d: Directive) -> None:
+        args = d.args
         try:
             effects = split_command_list(join_args(args[1:])) if len(args) > 1 else []
         except CriteriaError:
             effects = []
         if not effects:
-            self.warn(source, line, text, "cannot parse SwayFX layer_effects")
+            self.report(d, "cannot parse SwayFX layer_effects")
             return
         namespace = args[0]
         rule = Node(
@@ -3538,23 +3653,18 @@ class Translator:
         )
         for effect in effects:
             words = command_words(effect)
-            if words[:1] == ["blur"] and len(words) == 2:
-                set_background_effect(rule, "blur", words[1])
-            elif words[:1] == ["blur_xray"] and len(words) == 2:
-                set_background_effect(rule, "xray", words[1])
-            elif words[:1] == ["shadows"] and len(words) == 2:
-                rule.set(shadow(words[1]))
-            elif words[:1] == ["corner_radius"] and len(words) == 2:
-                rule.set(Node("geometry-corner-radius", [Raw(words[1])]))
-            else:
-                rule.report(
-                    Report(
-                        Pos(source, line),
-                        "unhandled layer_effects directive",
-                        join_args(effect.argv),
-                    ),
-                    self.doc,
-                )
+            # A layer-rule takes the same effects as a window-rule, without
+            # the clip-to-geometry swayward's layer rules have no spelling for.
+            if len(words) == 2 and swayfx_effect(rule, *words, window=False) is None:
+                continue
+            rule.report(
+                Report(
+                    d.pos,
+                    "unhandled layer_effects directive",
+                    join_args(effect.argv),
+                ),
+                self.doc,
+            )
         self.doc.note(f"SwayFX layer_effects -> layer-rule for {namespace}")
         self.doc.body.add(rule)
 
@@ -3568,6 +3678,220 @@ class Translator:
 
 Handler = Callable[[Translator, Directive], bool]
 BlockHandler = Callable[[Translator, Directive], bool]  # Directive.block is set
+# A for_window command: it sets its children on the rule and returns None,
+# or returns the reason it is refused. Node is defined under KDL IR, below,
+# and the alias is evaluated at import, so it is spelled as a forward
+# reference.
+ForWindowCommand = Callable[[Translator, "Node", list[str], str], Union[str, None]]
+
+FOR_WINDOW_REFUSED = "command needs manual conversion to window-rule properties"
+
+# The for_window commands swayward runs against the window after it maps,
+# each with the argument counts sway accepts for it.
+VERBATIM_FOR_WINDOW: dict[str, Callable[[list[str]], bool]] = {
+    "shortcuts_inhibitor": lambda words: words[1:] == ["disable"],
+    "title_format": lambda words: len(words) >= 2,
+    "nop": lambda words: True,  # nop takes any arguments
+    "kill": lambda words: len(words) == 1,
+    "reload": lambda words: len(words) == 1,
+}
+
+FOR_WINDOW_COMMANDS: dict[str, ForWindowCommand] = {
+    "border": Translator.fw_border,
+    "floating": Translator.fw_floating,
+    "layout": Translator.fw_layout,
+    "focus": Translator.fw_focus,
+    "nofocus": Translator.fw_focus,
+    "opacity": Translator.fw_opacity,
+    "opacity_set": Translator.fw_opacity,
+    "mark": Translator.fw_mark,
+    "move": Translator.fw_move,
+    "resize": Translator.fw_resize,
+    "sticky": Translator.fw_sticky,
+    "inhibit_idle": Translator.fw_inhibit_idle,
+    "dim_inactive": Translator.fw_dim_inactive,
+    **{name: Translator.fw_verbatim for name in VERBATIM_FOR_WINDOW},
+    **{name: Translator.fw_effect for name in SWAYFX_EFFECTS},
+}
+
+
+@dataclass(frozen=True)
+class Setting:
+    """A directive of one argument, translated by the kind of its value.
+
+    kind says how the argument is read:
+
+      "enum"     one of words, matched after ascii_lower unless cased
+      "boolean"  parse_boolean against the setting's current value, with
+                 words tried first for the spellings that are no boolean
+                 (`inverse_outer`, `force`)
+      "int"      a whole number, 0 or more
+
+    words maps a sway word to the value emitted for it, and values holds a
+    boolean's false and true values. group names the Document field the
+    node joins and node the KDL node; apply, when given, applies the value
+    instead of setting `Node(node, [value])` there.
+
+    current reads the value sway passes parse_boolean for `toggle`, as
+    sway's own default when the config has not set it. Several settings
+    pass a constant rather than their own state (`parse_boolean(argv[0],
+    true)`), so their current ignores the translation so far.
+    refuse_unknown reports a word that is no sway boolean rather than
+    translating a likely typo as false, and expected is the report for
+    every argument the setting refuses. most bounds an "int" setting by
+    the Rust type that decodes it.
+    """
+
+    kind: str
+    expected: str
+    group: str = "layout"
+    node: str = ""
+    words: dict[str, Value] = field(default_factory=dict)
+    values: tuple[Value, Value] = (False, True)
+    cased: bool = False
+    refuse_unknown: bool = False
+    semicolon: bool = False  # an i3 config's trailing `;` is dropped
+    most: int = U32_MAX
+    current: Callable[[Translator], bool] | None = None
+    apply: Callable[[Translator, Directive, Value], None] | None = None
+
+
+# Every directive of a single argument, by name. Translator.h_setting reads
+# the argument from Directive.args, so a quoted one works everywhere.
+SETTINGS: dict[str, Setting] = {
+    "default_orientation": Setting(
+        kind="enum",
+        node="default-orientation",
+        words={word: word for word in ("horizontal", "vertical", "auto")},
+        apply=Translator.apply_default_orientation,
+        expected="expected default_orientation horizontal|vertical|auto",
+    ),
+    "workspace_layout": Setting(
+        kind="enum",
+        node="workspace-layout",
+        words={word: word for word in ("default", "stacking", "tabbed")},
+        expected="unsupported workspace layout",
+    ),
+    "smart_borders": Setting(
+        kind="boolean",
+        node="smart-borders",
+        words={"no_gaps": "no-gaps"},
+        values=("off", "on"),
+        # cmd_smart_borders passes parse_boolean the constant true rather
+        # than its own smart_borders, so `toggle` always turns them off.
+        current=lambda t: True,
+        expected="expected smart_borders on|off|toggle|no_gaps",
+    ),
+    "smart_gaps": Setting(
+        kind="boolean",
+        node="smart-gaps",
+        words={"inverse_outer": "inverse-outer"},
+        values=("off", "on"),
+        # cmd_smart_gaps passes parse_boolean its smart_gaps enum, so the
+        # nonzero SMART_GAPS_INVERSE_OUTER reads as true and toggles off.
+        current=lambda t: t.current_args("layout", "smart-gaps")
+        not in (None, ["off"]),
+        refuse_unknown=True,
+        expected="expected smart_gaps on|off|toggle|inverse_outer",
+    ),
+    "show_marks": Setting(
+        kind="boolean",
+        # Sway shows marks unless the config says otherwise.
+        current=lambda t: t.doc.titlebar.show_marks is not False,
+        apply=Translator.apply_show_marks,
+        expected="expected show_marks on|off|toggle",
+    ),
+    "title_align": Setting(
+        kind="enum",
+        words={word: word for word in ("left", "center", "right")},
+        cased=True,  # cmd_title_align compares its words exactly
+        apply=Translator.apply_title_align,
+        expected="expected title_align left|center|right",
+    ),
+    "tiling_drag": Setting(
+        kind="boolean",
+        group="input",
+        node="tiling-drag",
+        current=lambda t: t.current_args("input", "tiling-drag") != [False],
+        expected="expected tiling_drag on|off|toggle",
+    ),
+    "tiling_drag_threshold": Setting(
+        kind="int",
+        group="input",
+        node="tiling-drag-threshold",
+        most=U32_MAX,  # a u32 (swayward-config/src/input/mod.rs:99)
+        expected="expected tiling_drag_threshold <px>",
+    ),
+    "force_focus_wrapping": Setting(
+        # i3's force_focus_wrapping no is sway's ordinary wrapping
+        # (sway/commands/force_focus_wrapping.c:14-21).
+        kind="boolean",
+        node="focus-wrapping",
+        values=("yes", "force"),
+        current=lambda t: t.current_args("layout", "focus-wrapping") == ["force"],
+        expected="expected force_focus_wrapping on|off|toggle",
+    ),
+    "focus_wrapping": Setting(
+        kind="boolean",
+        node="focus-wrapping",
+        words={"force": "force", "workspace": "workspace"},
+        values=("no", "yes"),
+        # cmd_focus_wrapping compares its mode with WRAP_YES, so `force`
+        # and `workspace` toggle to yes. Sway wraps unless the config
+        # says otherwise.
+        current=lambda t: t.current_args("layout", "focus-wrapping")
+        in (None, ["yes"]),
+        refuse_unknown=True,
+        expected="unknown focus wrapping mode is refused instead of treated as no",
+    ),
+    "popup_during_fullscreen": Setting(
+        kind="enum",
+        group="body",
+        node="popup-during-fullscreen",
+        words={word: word for word in ("smart", "ignore", "leave_fullscreen")},
+        semicolon=True,
+        expected="expected popup_during_fullscreen smart|ignore|leave_fullscreen",
+    ),
+    "focus_on_window_activation": Setting(
+        kind="enum",
+        group="body",
+        node="focus-on-window-activation",
+        words={word: word for word in ("smart", "urgent", "focus", "none")},
+        cased=True,
+        expected="expected focus_on_window_activation smart|urgent|focus|none",
+    ),
+    "workspace_auto_back_and_forth": Setting(
+        kind="boolean",
+        group="input",
+        node="workspace-auto-back-and-forth",
+        current=lambda t: t.current_args("input", "workspace-auto-back-and-forth")
+        == [],
+        apply=Translator.apply_workspace_auto_back_and_forth,
+        expected="expected workspace_auto_back_and_forth on|off|toggle",
+    ),
+    "xwayland": Setting(
+        kind="boolean",
+        group="body",
+        node="xwayland-satellite",
+        words={"force": True},  # start Xwayland at once rather than lazily
+        # cmd_xwayland passes parse_boolean the constant true rather than
+        # its own mode, so `toggle` always disables Xwayland.
+        current=lambda t: True,
+        refuse_unknown=True,
+        apply=Translator.apply_xwayland,
+        expected="expected xwayland enable|disable|force",
+    ),
+    "primary_selection": Setting(
+        kind="boolean",
+        group="body",
+        node="clipboard",
+        # cmd_primary_selection passes parse_boolean the constant true
+        # rather than its own setting, so `toggle` always disables it.
+        current=lambda t: True,
+        apply=Translator.apply_primary_selection,
+        expected="expected primary_selection on|off|toggle",
+    ),
+}
 
 BLOCK_HANDLERS: dict[str, BlockHandler] = {
     "bar": Translator.h_bar_block,
@@ -3608,25 +3932,10 @@ HANDLERS: dict[str, Handler] = {
     "new_float": Translator.h_default_border,
     "floating_minimum_size": Translator.h_floating_size,
     "floating_maximum_size": Translator.h_floating_size,
-    "default_orientation": Translator.h_default_orientation,
-    "workspace_layout": Translator.h_workspace_layout,
     "hide_edge_borders": Translator.h_hide_edge_borders,
-    "smart_borders": Translator.h_smart_borders,
-    "smart_gaps": Translator.h_smart_gaps,
-    "show_marks": Translator.h_show_marks,
-    "title_align": Translator.h_title_align,
-    "tiling_drag": Translator.h_tiling_drag,
-    "tiling_drag_threshold": Translator.h_tiling_drag_threshold,
-    "force_focus_wrapping": Translator.h_force_focus_wrapping,
-    "popup_during_fullscreen": Translator.h_popup_during_fullscreen,
-    "workspace_auto_back_and_forth": Translator.h_workspace_auto_back_and_forth,
     "focus_follows_mouse": Translator.h_focus_follows_mouse,
-    "focus_wrapping": Translator.h_focus_wrapping,
     "floating_modifier": Translator.h_floating_modifier,
-    "focus_on_window_activation": Translator.h_focus_on_window_activation,
     "force_display_urgency_hint": Translator.h_force_display_urgency_hint,
-    "primary_selection": Translator.h_primary_selection,
-    "xwayland": Translator.h_xwayland,
     "mouse_warping": Translator.h_mouse_warping,
     "swaybg_command": Translator.h_swaybg_command,
     "seat": Translator.h_seat,
@@ -3643,6 +3952,8 @@ HANDLERS: dict[str, Handler] = {
     "dim_inactive": Translator.h_swayfx,
     "default_dim_inactive": Translator.h_swayfx,
     "layer_effects": Translator.h_swayfx,
+    # Every directive of a single argument (SETTINGS).
+    **{name: Translator.h_setting for name in SETTINGS},
 }
 
 
@@ -3656,12 +3967,13 @@ HANDLERS: dict[str, Handler] = {
 
 @dataclass(frozen=True)
 class Raw:
-    """Source text emitted verbatim and unchecked: a gap in typed validation.
+    """Source text emitted verbatim, as written rather than as a number.
 
-    Used for `geometry-corner-radius`, blur `passes` and `offset`, generic
-    input values, and digit strings that are emitted as written
-    (`width=007`). An output `scale` is Raw too, but checked first
-    (strtof_value, KDL_NUMBER).
+    The one value that needs it is an output `scale`, which keeps its
+    spelling (`1.0`, `2`) and is checked before it is wrapped
+    (strtof_value, KDL_NUMBER). Everything else is validated into a typed
+    value (kdl_int, corner_radius), so no unchecked source text can reach
+    the output and break the KDL around it.
     """
 
     text: str
@@ -3908,6 +4220,9 @@ class Document:
         self.devices: dict[str, Node] = {}
         self.cursor = Node("cursor")  # the seat's cursor settings
         self.blur = Node("blur")
+        # SwayFX's global blur_xray, off as its config default is
+        # (swayfx/sway/config.c:364); `blur_xray toggle` flips it.
+        self.blur_xray = False
         self.layout = Node("layout")
         self.titlebar = Titlebar()  # rendered last in layout
         self.body = Node("")  # the top level, in source order

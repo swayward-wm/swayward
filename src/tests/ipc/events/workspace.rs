@@ -14,10 +14,9 @@ fn niri_only_window_events_do_not_leak_onto_sway_subscriptions() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window","tick"]"#,
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window","tick"]"#).unwrap(),
+        )
         .unwrap();
     read_ipc_reply(&mut fixture, &mut subscriber);
     fixture
@@ -48,10 +47,7 @@ fn workspace_focus_events_mark_only_the_new_workspace_focused() {
 
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -100,10 +96,7 @@ fn workspace_urgency_event_matches_sway_shape() {
 
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -147,10 +140,7 @@ fn workspace_move_event_matches_sway_shape() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -189,10 +179,7 @@ fn workspace_rename_event_matches_sway_shape() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);

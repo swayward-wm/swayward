@@ -212,6 +212,42 @@ fn titlebar_wheel_binding_takes_precedence_over_tab_focus() {
 }
 
 #[test]
+fn binding_wheel_uses_the_active_mode_and_returns_to_default_on_reload() {
+    let config = || {
+        swayward_config::Config::parse_mem(
+            r#"binds { WheelScrollUp { command "rename workspace to default-wheel"; }; }
+            mode "scroll" {
+                Shift+WheelScrollDown { command "rename workspace to mode-wheel"; }
+            }"#,
+        )
+        .unwrap()
+    };
+    let mut fixture = Fixture::with_config(config());
+    fixture.add_output(1, (1280, 720));
+
+    assert!(crate::command::execute(fixture.niri_state(), "mode scroll")[0].success);
+    pointer_axis(&mut fixture, 0., -120.);
+    assert_ne!(
+        active_workspace_name(&mut fixture).as_deref(),
+        Some("default-wheel")
+    );
+    key_event(&mut fixture, 50, true); // Left Shift
+    pointer_axis(&mut fixture, 0., 120.);
+    key_event(&mut fixture, 50, false);
+    assert_eq!(
+        active_workspace_name(&mut fixture).as_deref(),
+        Some("mode-wheel")
+    );
+
+    fixture.niri_state().reload_config(Ok(config()));
+    pointer_axis(&mut fixture, 0., -120.);
+    assert_eq!(
+        active_workspace_name(&mut fixture).as_deref(),
+        Some("default-wheel")
+    );
+}
+
+#[test]
 fn pointer_button_binding_requires_the_configured_rendered_region() {
     let config = swayward_config::Config::parse_mem(
         r#"binds {
@@ -231,6 +267,39 @@ fn pointer_button_binding_requires_the_configured_rendered_region() {
         .layout
         .find_workspace_by_name("clicked")
         .is_none());
+}
+
+#[test]
+fn binding_titlebar_button_beats_ineligible_contents_in_either_order() {
+    let contents = r#"MouseRight mouse-regions="contents" { command "mark contents"; }"#;
+    let titlebar = r#"MouseRight mouse-regions="titlebar" { command "mark titlebar"; }"#;
+    for (first, second) in [(contents, titlebar), (titlebar, contents)] {
+        let config = swayward_config::Config::parse_mem(&format!(
+            "layout {{ gaps 0; }}\nbinds {{\n{first}\n{second}\n}}"
+        ))
+        .unwrap();
+        let mut fixture = Fixture::with_config(config);
+        fixture.add_output(1, (1280, 720));
+        let client = fixture.add_client();
+        add_tiled_windows(&mut fixture, client, 3);
+        assert!(crate::command::execute(fixture.niri_state(), "layout tabbed")[0].success);
+        fixture.niri_state().move_cursor((100., 10.).into());
+        pointer_button(&mut fixture, 0x111, true);
+        pointer_button(&mut fixture, 0x111, false);
+
+        let swayward = fixture.swayward();
+        let mut marks = swayward
+            .marks_by_window
+            .values()
+            .chain(swayward.marks_by_container.values())
+            .flatten();
+        assert_eq!(
+            marks.next().map(String::as_str),
+            Some("titlebar"),
+            "{first}"
+        );
+        assert_eq!(marks.next(), None);
+    }
 }
 
 /// Startup continues without a seat keyboard when no keymap compiles, so every
@@ -286,10 +355,7 @@ fn mouse_binding_events_name_buttons_and_wheel_like_sway() {
     fixture.add_output(1, (1280, 720));
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["binding"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["binding"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 

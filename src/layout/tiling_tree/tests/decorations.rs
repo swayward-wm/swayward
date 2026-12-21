@@ -22,15 +22,22 @@ fn shipped_config_uses_only_sway_titlebars_for_tabs() {
     let shipped = &config.layout.titlebar;
     let border = &config.layout.border;
     assert_eq!(f64::from(shipped.border_thickness), border.width);
-    assert_eq!(shipped.focused.border_color, border.active_color);
+    use swayward_ipc::command::ClientColorClass;
+    assert_eq!(
+        shipped.colors(ClientColorClass::Focused).border_color,
+        border.active_color
+    );
     for inactive in [
-        shipped.focused_inactive,
-        shipped.unfocused,
-        shipped.focused_tab_title,
+        ClientColorClass::FocusedInactive,
+        ClientColorClass::Unfocused,
+        ClientColorClass::FocusedTabTitle,
     ] {
-        assert_eq!(inactive.border_color, border.inactive_color);
+        assert_eq!(shipped.colors(inactive).border_color, border.inactive_color);
     }
-    assert_eq!(shipped.urgent.border_color, border.urgent_color);
+    assert_eq!(
+        shipped.colors(ClientColorClass::Urgent).border_color,
+        border.urgent_color
+    );
     let mut t = tree_with_options((1000., 800.), 0., |options| {
         options.layout = config.layout.clone();
     });

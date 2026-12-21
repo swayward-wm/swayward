@@ -72,7 +72,7 @@ fn every_message_type_replies_and_leaves_the_connection_usable() {
         // rather than a test of the type dispatch.
         let payload = if raw_type == 2 { "[]" } else { "" };
         stream
-            .write_all(&swayward_ipc::wire::encode_raw(raw_type, payload))
+            .write_all(&swayward_ipc::wire::encode_raw(raw_type, payload).unwrap())
             .unwrap();
         let (reply_type, reply) = read_ipc_reply(&mut fixture, &mut stream);
 

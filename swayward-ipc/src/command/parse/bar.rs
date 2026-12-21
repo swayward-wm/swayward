@@ -51,22 +51,23 @@ fn is_subcommand(name: &str) -> bool {
 /// `bar/hidden_state.c:36-74`). `bar <id> <subcommand>` would create a bar
 /// and launch swaybar, which swayward cannot do, so it is refused
 /// (docs/KNOWN_DEVIATIONS.md#bars).
-pub(super) fn parse_bar(rest: &[&str]) -> Result<Command, String> {
+pub(super) fn parse_bar(rest: &[&str]) -> Result<Command, ParseError> {
     checkarg(rest.len(), "bar", Expected::AtLeast(2))?;
     let [first, second, ..] = rest else {
-        return Err(arity_error(rest.len(), "bar", Expected::AtLeast(2)));
+        return Err(arity_error(rest.len(), "bar", Expected::AtLeast(2)).into());
     };
     if *first != "id" && is_subcommand(second) {
-        return Err(BAR_CONFIGURATION.into());
+        return Err(ParseError::unimplemented(BAR_CONFIGURATION));
     }
     // These two comparisons are case-sensitive strcmp in sway.
     if *first != "mode" && *first != "hidden_state" {
         return Err(if is_subcommand(first) {
-            "No bar defined.".into()
+            "No bar defined.".to_owned()
         } else {
             // Sway names argv[1] here, not the unknown argv[0].
             format!("Unknown/invalid command '{second}'")
-        });
+        }
+        .into());
     }
     let args = rest.len() - 1;
     checkarg(args, first, Expected::AtMost(2))?;
@@ -112,7 +113,12 @@ mod tests {
             ),
         ] {
             let words = input.split(' ').collect::<Vec<_>>();
-            assert_eq!(parse_bar(&words[1..]), Err(error.into()), "{input}");
+            let expected = if error == BAR_CONFIGURATION {
+                ParseError::unimplemented(error)
+            } else {
+                ParseError::invalid(error)
+            };
+            assert_eq!(parse_bar(&words[1..]), Err(expected), "{input}");
         }
     }
 }

@@ -75,7 +75,7 @@ fn subscribing_to_all_sway_event_families_succeeds() {
         .write_all(&swayward_ipc::wire::encode(
             MessageType::Subscribe,
             r#"["workspace","output","mode","window","barconfig_update","bar_state_update","binding","shutdown","tick","input"]"#,
-        ))
+        ).unwrap())
         .unwrap();
 
     let ((msg_type, payload), remainder) =
@@ -102,10 +102,9 @@ fn a_rejected_subscribe_keeps_the_families_before_the_bad_entry() {
     let client = fixture.add_client();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window","bogus"]"#,
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window","bogus"]"#).unwrap(),
+        )
         .unwrap();
     let ((msg_type, payload), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -127,10 +126,7 @@ fn input_subscription_emits_added_and_removed_with_get_inputs_payload() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["input"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["input"]"#).unwrap())
         .unwrap();
     let ((msg_type, payload), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -169,10 +165,7 @@ fn input_events_do_not_leak_to_a_tick_only_subscriber() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let ((_, _), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -209,10 +202,7 @@ fn input_subscription_emits_xkb_keymap_and_layout_from_current_payload() {
 
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["input"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["input"]"#).unwrap())
         .unwrap();
     let ((_, payload), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -256,10 +246,7 @@ fn input_xkb_switch_layout_changes_get_inputs_and_emits_layout_events() {
 
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["input"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["input"]"#).unwrap())
         .unwrap();
     let ((_, payload), mut remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -308,10 +295,7 @@ fn input_event_queue_overflow_disconnects_a_non_reading_subscriber() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["input"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["input"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -355,10 +339,13 @@ fn swaybar_subscription_list_is_accepted() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["barconfig_update","bar_state_update","mode","workspace"]"#,
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(
+                MessageType::Subscribe,
+                r#"["barconfig_update","bar_state_update","mode","workspace"]"#,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let (kind, payload) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(kind, MessageType::Subscribe as u32);

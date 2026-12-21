@@ -1,7 +1,7 @@
 use super::*;
 
 impl State {
-    pub(super) fn do_cast_action(&mut self, action: Action) -> Option<Action> {
+    pub(super) fn do_cast_action(&mut self, action: Action) {
         match action {
             Action::SetDynamicCastWindow => {
                 let id = self
@@ -26,8 +26,7 @@ impl State {
             Action::ClearDynamicCastTarget => {
                 self.set_dynamic_cast_target(CastTarget::Nothing);
             }
-            action => return Some(action),
+            _ => error!(?action, "misrouted action"),
         }
-        None
     }
 }

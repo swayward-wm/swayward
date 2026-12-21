@@ -97,10 +97,7 @@ fn closing_last_window_removes_inactive_named_workspace_from_ipc() {
     assert!(crate::command::execute(f.niri_state(), "workspace active")[0].success);
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut f, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);

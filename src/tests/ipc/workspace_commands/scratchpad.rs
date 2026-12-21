@@ -424,10 +424,7 @@ fn directional_move_emits_one_settled_sway_move_event() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut f, &mut subscriber);
 
@@ -477,10 +474,7 @@ fn scratchpad_show_moves_visible_window_to_current_workspace_and_focuses_it() {
 
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut f, &mut subscriber);
 

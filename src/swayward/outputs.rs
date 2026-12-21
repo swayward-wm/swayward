@@ -1,3 +1,5 @@
+use swayward_ipc::command::Direction;
+
 use super::*;
 
 impl Swayward {
@@ -786,7 +788,7 @@ impl Swayward {
         current: &Output,
         reference: Point<i32, Logical>,
     ) -> Option<Output> {
-        self.output_in_direction(current, reference, true, false, true)
+        self.output_in_direction(current, reference, Direction::Left, true)
     }
 
     pub fn output_right_of(&self, current: &Output) -> Option<Output> {
@@ -798,7 +800,7 @@ impl Swayward {
         current: &Output,
         reference: Point<i32, Logical>,
     ) -> Option<Output> {
-        self.output_in_direction(current, reference, true, true, true)
+        self.output_in_direction(current, reference, Direction::Right, true)
     }
 
     pub fn output_up_of(&self, current: &Output) -> Option<Output> {
@@ -810,7 +812,7 @@ impl Swayward {
         current: &Output,
         reference: Point<i32, Logical>,
     ) -> Option<Output> {
-        self.output_in_direction(current, reference, false, false, true)
+        self.output_in_direction(current, reference, Direction::Up, true)
     }
 
     pub fn output_down_of(&self, current: &Output) -> Option<Output> {
@@ -822,35 +824,32 @@ impl Swayward {
         current: &Output,
         reference: Point<i32, Logical>,
     ) -> Option<Output> {
-        self.output_in_direction(current, reference, false, true, true)
+        self.output_in_direction(current, reference, Direction::Down, true)
     }
 
     pub(crate) fn adjacent_output(
         &self,
         current: &Output,
         reference: Point<i32, Logical>,
-        horizontal: bool,
-        positive: bool,
+        direction: Direction,
     ) -> Option<Output> {
-        self.output_in_direction(current, reference, horizontal, positive, false)
+        self.output_in_direction(current, reference, direction, false)
     }
 
     pub(crate) fn output_in_direction_wrapping(
         &self,
         current: &Output,
         reference: Point<i32, Logical>,
-        horizontal: bool,
-        positive: bool,
+        direction: Direction,
     ) -> Option<Output> {
-        self.output_in_direction(current, reference, horizontal, positive, true)
+        self.output_in_direction(current, reference, direction, true)
     }
 
-    pub(super) fn output_in_direction(
+    fn output_in_direction(
         &self,
         current: &Output,
         reference: Point<i32, Logical>,
-        horizontal: bool,
-        positive: bool,
+        direction: Direction,
         wrap: bool,
     ) -> Option<Output> {
         let current_geo = self.global_space.output_geometry(current)?;
@@ -864,18 +863,11 @@ impl Swayward {
                         .map(|geometry| (output, geometry))
                 })
         };
-        let in_direction = |geometry: Rectangle<i32, Logical>| {
-            if horizontal {
-                if positive {
-                    geometry.loc.x >= current_geo.loc.x + current_geo.size.w
-                } else {
-                    geometry.loc.x + geometry.size.w <= current_geo.loc.x
-                }
-            } else if positive {
-                geometry.loc.y >= current_geo.loc.y + current_geo.size.h
-            } else {
-                geometry.loc.y + geometry.size.h <= current_geo.loc.y
-            }
+        let in_direction = |geometry: Rectangle<i32, Logical>, direction| match direction {
+            Direction::Left => geometry.loc.x + geometry.size.w <= current_geo.loc.x,
+            Direction::Right => geometry.loc.x >= current_geo.loc.x + current_geo.size.w,
+            Direction::Up => geometry.loc.y + geometry.size.h <= current_geo.loc.y,
+            Direction::Down => geometry.loc.y >= current_geo.loc.y + current_geo.size.h,
         };
         let distance = |geometry: Rectangle<i32, Logical>| {
             let closest = Point::from((
@@ -891,28 +883,21 @@ impl Swayward {
         };
 
         candidates()
-            .filter(|(_, geometry)| in_direction(*geometry))
+            .filter(|(_, geometry)| in_direction(*geometry, direction))
             .min_by_key(|(_, geometry)| distance(*geometry))
             .or_else(|| {
-                wrap.then(|| {
-                    candidates()
-                        .filter(|(_, geometry)| {
-                            let positive = !positive;
-                            if horizontal {
-                                if positive {
-                                    geometry.loc.x >= current_geo.loc.x + current_geo.size.w
-                                } else {
-                                    geometry.loc.x + geometry.size.w <= current_geo.loc.x
-                                }
-                            } else if positive {
-                                geometry.loc.y >= current_geo.loc.y + current_geo.size.h
-                            } else {
-                                geometry.loc.y + geometry.size.h <= current_geo.loc.y
-                            }
-                        })
-                        .max_by_key(|(_, geometry)| distance(*geometry))
-                })
-                .flatten()
+                if !wrap {
+                    return None;
+                }
+                let reverse = match direction {
+                    Direction::Left => Direction::Right,
+                    Direction::Right => Direction::Left,
+                    Direction::Up => Direction::Down,
+                    Direction::Down => Direction::Up,
+                };
+                candidates()
+                    .filter(|(_, geometry)| in_direction(*geometry, reverse))
+                    .max_by_key(|(_, geometry)| distance(*geometry))
             })
             .map(|(output, _)| output.clone())
     }
@@ -948,8 +933,7 @@ impl Swayward {
         self.adjacent_output(
             active,
             center(self.global_space.output_geometry(active)?),
-            true,
-            false,
+            Direction::Left,
         )
     }
 
@@ -963,8 +947,7 @@ impl Swayward {
         self.adjacent_output(
             active,
             center(self.global_space.output_geometry(active)?),
-            true,
-            true,
+            Direction::Right,
         )
     }
 
@@ -978,8 +961,7 @@ impl Swayward {
         self.adjacent_output(
             active,
             center(self.global_space.output_geometry(active)?),
-            false,
-            false,
+            Direction::Up,
         )
     }
 
@@ -993,8 +975,7 @@ impl Swayward {
         self.adjacent_output(
             active,
             center(self.global_space.output_geometry(active)?),
-            false,
-            true,
+            Direction::Down,
         )
     }
 

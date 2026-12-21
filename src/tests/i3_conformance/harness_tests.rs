@@ -437,7 +437,7 @@ pub(super) fn adapts_i3_only_config_syntax_before_translation() {
     assert!(config.window_rules.iter().any(|rule| {
         rule.sway_for_window_commands
             .iter()
-            .any(|command| command == "mark A")
+            .any(|command| command == &"mark A")
     }));
     assert!(config
         .binds

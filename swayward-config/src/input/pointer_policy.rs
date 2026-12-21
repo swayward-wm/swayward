@@ -1,6 +1,10 @@
 use std::str::FromStr;
 
 use miette::miette;
+use swayward_ipc::command::Modifier;
+// Sway's `mouse_warping` is set by command as well as by config, so its three
+// states are defined once in `swayward-ipc`.
+pub use swayward_ipc::command::MouseWarping;
 
 use crate::binds::Modifiers;
 use crate::utils::Percent;
@@ -34,21 +38,6 @@ pub enum FocusFollowsMouseMode {
     /// Also focus it when focus moved away for another reason while the
     /// pointer stayed put (`sway/sway/input/seatop_default.c:590-598`).
     Always,
-}
-
-/// Sway's `mouse_warping` policy (`sway/include/sway/config.h:471-475`).
-///
-/// swayward defaults to `No` rather than sway's `Output`; see
-/// `docs/KNOWN_DEVIATIONS.md`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum MouseWarping {
-    #[default]
-    No,
-    /// Warp only when the newly focused target is on an output that does not
-    /// contain the pointer.
-    Output,
-    /// Warp to the focused container on every qualifying focus change.
-    Container,
 }
 
 /// Sway's `floating_modifier` state.
@@ -89,6 +78,10 @@ impl FromStr for WarpMouseToFocusMode {
     }
 }
 
+/// A modifier swayward can use as a mod key.
+///
+/// This is [`Modifier`] without the two lock modifiers, which smithay's
+/// keyboard state exposes as latched state rather than as a mod key.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum ModKey {
     None,
@@ -98,6 +91,22 @@ pub enum ModKey {
     Super,
     IsoLevel3Shift,
     IsoLevel5Shift,
+}
+
+impl TryFrom<Modifier> for ModKey {
+    type Error = Modifier;
+
+    fn try_from(modifier: Modifier) -> Result<Self, Self::Error> {
+        match modifier {
+            Modifier::Ctrl => Ok(Self::Ctrl),
+            Modifier::Shift => Ok(Self::Shift),
+            Modifier::Alt => Ok(Self::Alt),
+            Modifier::Super => Ok(Self::Super),
+            Modifier::IsoLevel3Shift => Ok(Self::IsoLevel3Shift),
+            Modifier::IsoLevel5Shift => Ok(Self::IsoLevel5Shift),
+            lock @ (Modifier::Lock | Modifier::Num) => Err(lock),
+        }
+    }
 }
 
 impl ModKey {
@@ -141,16 +150,16 @@ impl ModKey {
 impl FromStr for ModKey {
     type Err = miette::Error;
 
+    /// `none` is sway's `floating_modifier none`; every other name comes from
+    /// the one modifier table, so a bind, a `mod-key` and the
+    /// `floating_modifier` command accept the same spellings.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match &*s.to_ascii_lowercase() {
-            "none" => Ok(Self::None),
-            "ctrl" | "control" => Ok(Self::Ctrl),
-            "shift" => Ok(Self::Shift),
-            "alt" => Ok(Self::Alt),
-            "super" | "win" => Ok(Self::Super),
-            "iso_level3_shift" | "mod5" => Ok(Self::IsoLevel3Shift),
-            "iso_level5_shift" | "mod3" => Ok(Self::IsoLevel5Shift),
-            _ => Err(miette!("invalid Mod key: {s}")),
+        if s.eq_ignore_ascii_case("none") {
+            return Ok(Self::None);
         }
+        s.parse::<Modifier>()
+            .ok()
+            .and_then(|modifier| Self::try_from(modifier).ok())
+            .ok_or_else(|| miette!("invalid Mod key: {s}"))
     }
 }

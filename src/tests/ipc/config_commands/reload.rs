@@ -13,10 +13,7 @@ fn reload_rereads_config_and_emits_the_sway_workspace_event() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -188,10 +185,7 @@ fn title_format_updates_get_tree_and_titlebar_after_client_title_change() {
     assert!(crate::command::execute(fixture.niri_state(), "border normal")[0].success);
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -366,10 +360,10 @@ fn reload_from_a_non_default_mode_resets_it_without_a_mode_event() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["mode","workspace","output"]"#,
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::Subscribe, r#"["mode","workspace","output"]"#)
+                .unwrap(),
+        )
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 

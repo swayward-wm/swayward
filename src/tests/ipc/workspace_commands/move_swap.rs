@@ -877,10 +877,7 @@ fn unfloating_a_scratchpad_window_emits_move_then_floating() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut f, &mut subscriber);
 

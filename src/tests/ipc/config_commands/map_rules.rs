@@ -495,10 +495,13 @@ fn for_window_opacity_applies_when_window_maps() {
     fixture.add_output(1, (1920, 1080));
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::RunCommand,
-            r#"for_window [app_id="^transparent$"] opacity 0.6"#,
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(
+                MessageType::RunCommand,
+                r#"for_window [app_id="^transparent$"] opacity 0.6"#,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut stream);
     assert_eq!(
@@ -529,10 +532,13 @@ fn for_window_applies_matching_command_when_window_maps() {
     fixture.add_output(1, (1920, 1080));
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::RunCommand,
-            r#"for_window [app_id="^dialog$"] floating enable"#,
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(
+                MessageType::RunCommand,
+                r#"for_window [app_id="^dialog$"] floating enable"#,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut stream);
     assert_eq!(

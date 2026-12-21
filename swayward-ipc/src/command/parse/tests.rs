@@ -6,7 +6,7 @@ fn toggle_maps_to_off_like_sway() {
     assert_eq!(
         parse_one("smart_borders toggle"),
         Ok(Command::SetLayoutOption(LayoutOption::SmartBorders(
-            "off".into()
+            SmartBorders::Off
         )))
     );
 }
@@ -161,12 +161,10 @@ fn assign_parses_sway_targets() {
 
 #[test]
 fn no_focus_parses_native_wayland_criteria() {
-    assert_eq!(
+    assert!(matches!(
         parse_one(r#"no_focus [app_id="^term$" title="dialog"]"#),
-        Ok(Command::NoFocus {
-            criteria: r#"[app_id="^term$" title="dialog"]"#.into(),
-        })
-    );
+        Ok(Command::NoFocus { criteria }) if criteria == r#"[app_id="^term$" title="dialog"]"#
+    ));
 }
 
 #[test]
@@ -319,7 +317,9 @@ fn split_accepts_sways_aliases_and_rejects_with_sways_message() {
 
     assert_eq!(
         parse_split(&["sideways"]),
-        Err("Invalid split command (expected either horizontal or vertical).".into()),
+        Err(ParseError::failure(
+            "Invalid split command (expected either horizontal or vertical)."
+        )),
         "sway reports this exact text for an unknown split argument"
     );
 }
@@ -340,7 +340,7 @@ fn gaps_argument_count_selects_the_form() {
         parse_ok("gaps inner 10"),
         Command::GapsDefaults {
             inner: true,
-            sides: [false; 4],
+            sides: Sides::NONE,
             amount: 10,
         }
     );
@@ -348,7 +348,7 @@ fn gaps_argument_count_selects_the_form() {
         parse_ok("gaps inner all set 10"),
         Command::Gaps {
             inner: true,
-            sides: [false; 4],
+            sides: Sides::NONE,
             all: true,
             operation: GapOperation::Set,
             amount: 10,
@@ -361,7 +361,7 @@ fn gaps_argument_count_selects_the_form() {
 #[test]
 fn gaps_accepts_every_sway_kind_in_both_forms() {
     // [left, right, top, bottom]
-    for (kind, inner, sides) in [
+    for (kind, expected_inner, expected_sides) in [
         ("inner", true, [false; 4]),
         ("outer", false, [true; 4]),
         ("horizontal", false, [true, true, false, false]),
@@ -371,13 +371,19 @@ fn gaps_accepts_every_sway_kind_in_both_forms() {
         ("top", false, [false, false, true, false]),
         ("bottom", false, [false, false, false, true]),
     ] {
+        let Command::GapsDefaults {
+            inner,
+            sides,
+            amount,
+        } = parse_ok(&format!("gaps {kind} 5"))
+        else {
+            panic!("expected defaults form: {kind}");
+        };
+        assert_eq!(inner, expected_inner, "defaults form: {kind}");
+        assert_eq!(amount, 5, "defaults form: {kind}");
         assert_eq!(
-            parse_ok(&format!("gaps {kind} 5")),
-            Command::GapsDefaults {
-                inner,
-                sides,
-                amount: 5
-            },
+            [sides.left(), sides.right(), sides.top(), sides.bottom()],
+            expected_sides,
             "defaults form: {kind}"
         );
         assert_eq!(
@@ -413,7 +419,7 @@ fn gaps_amount_accepts_px_suffix_negatives_and_sway_overflow() {
         parse_ok("gaps outer -3"),
         Command::GapsDefaults {
             inner: false,
-            sides: [true; 4],
+            sides: Sides::ALL,
             amount: -3,
         }
     );
@@ -421,7 +427,7 @@ fn gaps_amount_accepts_px_suffix_negatives_and_sway_overflow() {
         parse_ok("gaps inner 12px"),
         Command::GapsDefaults {
             inner: true,
-            sides: [false; 4],
+            sides: Sides::NONE,
             amount: 12,
         }
     );
@@ -429,7 +435,7 @@ fn gaps_amount_accepts_px_suffix_negatives_and_sway_overflow() {
         parse_ok("gaps inner current set 2147483648"),
         Command::Gaps {
             inner: true,
-            sides: [false; 4],
+            sides: Sides::NONE,
             all: false,
             operation: GapOperation::Set,
             amount: i32::MIN,
@@ -484,7 +490,7 @@ fn workspace_gaps_parses_with_the_name_before_the_keyword() {
         Command::WorkspaceGaps {
             name: "roomy".into(),
             inner: true,
-            sides: [false; 4],
+            sides: Sides::NONE,
             amount: 45,
         }
     );
@@ -494,7 +500,7 @@ fn workspace_gaps_parses_with_the_name_before_the_keyword() {
         Command::WorkspaceGaps {
             name: "my space".into(),
             inner: false,
-            sides: [true; 4],
+            sides: Sides::ALL,
             amount: 3,
         }
     );
@@ -637,10 +643,10 @@ fn quoted_command_names_are_unknown_commands() {
         );
         assert_eq!(
             parse_with_variables(input, &[("$oracle".into(), "x".into())]),
-            vec![Err(parse_error(format!(
+            vec![Err(ParseError::unknown_command(format!(
                 "Unknown/invalid command '{name}'"
             ))
-            .into())],
+            .into_failure_reply())],
             "{input} with variables"
         );
     }
@@ -668,16 +674,17 @@ fn atoi_reads_a_leading_signed_integer_like_c() {
     }
 }
 
-/// Every listed setting has a parser arm: none falls through to the
+/// Every command in the table has a handler: none falls through to the
 /// unknown-command error, whatever its arguments.
 #[test]
-fn every_listed_setting_has_a_parser() {
-    for name in settings::SETTINGS {
+fn every_listed_command_has_a_handler() {
+    for name in super::spec::names() {
         for args in [&[][..], &["oracle"], &["oracle", "oracle", "oracle"]] {
-            if let Err(error) = settings::parse(name, args) {
+            let input = format!("{name} {}", args.join(" "));
+            if let Err(error) = parse_one(&input) {
                 assert!(
-                    !error.starts_with("Unknown/invalid command"),
-                    "{name} {args:?}: {error}"
+                    !error.starts_with(&format!("Unknown/invalid command '{name}'")),
+                    "{input}: {error}"
                 );
             }
         }

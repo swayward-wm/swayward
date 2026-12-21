@@ -1,8 +1,8 @@
-use swayward_config::{Config, Layout};
+use swayward_config::{Config, Layout, Titlebar};
 use swayward_ipc::command::LayoutOption;
 use swayward_ipc::CommandOutcome;
 
-use super::{failure, parse_boolean, success};
+use super::{failure, success};
 use crate::swayward::State;
 
 #[cfg(test)]
@@ -103,165 +103,105 @@ type Applied = Option<Result<(), String>>;
 /// Borders, gaps, focus wrapping and floating sizes in the config's `layout`
 /// section.
 fn apply_layout(layout: &mut Layout, option: &LayoutOption) -> Applied {
-    let result = match option {
+    match option {
         LayoutOption::FocusWrapping(value) => {
-            use swayward_config::FocusWrapping;
-            use swayward_ipc::command::FocusWrappingArg;
-
-            layout.focus_wrapping = match value {
-                FocusWrappingArg::Force => FocusWrapping::Force,
-                FocusWrappingArg::Workspace => FocusWrapping::Workspace,
-                FocusWrappingArg::Yes => FocusWrapping::Yes,
-                FocusWrappingArg::No => FocusWrapping::No,
-                FocusWrappingArg::Toggle if layout.focus_wrapping == FocusWrapping::Yes => {
-                    FocusWrapping::No
-                }
-                FocusWrappingArg::Toggle => FocusWrapping::Yes,
-            };
-            Ok(())
+            layout.focus_wrapping = value.resolve(layout.focus_wrapping);
         }
         LayoutOption::ForceFocusWrapping(value) => {
-            let enabled = parse_boolean(
-                value,
-                layout.focus_wrapping == swayward_config::FocusWrapping::Force,
-            );
-            layout.focus_wrapping = if enabled {
-                swayward_config::FocusWrapping::Force
+            use swayward_config::FocusWrapping;
+
+            layout.focus_wrapping = if value.resolve(layout.focus_wrapping == FocusWrapping::Force)
+            {
+                FocusWrapping::Force
             } else {
-                swayward_config::FocusWrapping::Yes
+                FocusWrapping::Yes
             };
-            Ok(())
         }
-        LayoutOption::HideEdgeBorders(value) => value
-            .parse()
-            .map(|value| layout.hide_edge_borders = value)
-            .map_err(|error| error.to_string()),
-        LayoutOption::HideEdgeBordersSmart(value) => value
-            .parse()
-            .map(|value| {
-                layout.hide_edge_borders = swayward_config::HideEdgeBorders::None;
-                layout.smart_borders = value;
-            })
-            .map_err(|error| error.to_string()),
+        LayoutOption::HideEdgeBorders(value) => layout.hide_edge_borders = *value,
+        LayoutOption::HideEdgeBordersSmart(value) => {
+            layout.hide_edge_borders = swayward_config::HideEdgeBorders::None;
+            layout.smart_borders = *value;
+        }
         // The parser already resolves `toggle` to off, as sway's
         // parse_boolean(value, true) does (`sway/sway/commands/smart_borders.c:16`).
-        LayoutOption::SmartBorders(value) => value
-            .parse()
-            .map(|value| layout.smart_borders = value)
-            .map_err(|error| error.to_string()),
-        LayoutOption::SmartGaps(value) => {
-            use swayward_config::SmartGaps;
-            use swayward_ipc::command::SmartGapsArg;
-
-            layout.smart_gaps = match value {
-                SmartGapsArg::On => SmartGaps::On,
-                SmartGapsArg::Off => SmartGaps::Off,
-                SmartGapsArg::InverseOuter => SmartGaps::InverseOuter,
-                SmartGapsArg::Toggle if layout.smart_gaps == SmartGaps::Off => SmartGaps::On,
-                SmartGapsArg::Toggle => SmartGaps::Off,
-            };
-            Ok(())
-        }
+        LayoutOption::SmartBorders(value) => layout.smart_borders = *value,
+        LayoutOption::SmartGaps(value) => layout.smart_gaps = value.resolve(layout.smart_gaps),
         LayoutOption::FloatingMinimumSize(width, height) => {
             layout.floating_minimum_size = swayward_config::layout::FloatingSize {
                 width: *width,
                 height: *height,
             };
-            Ok(())
         }
         LayoutOption::FloatingMaximumSize(width, height) => {
             layout.floating_maximum_size = swayward_config::layout::FloatingSize {
                 width: *width,
                 height: *height,
             };
-            Ok(())
         }
-        LayoutOption::DefaultBorder {
-            floating,
-            style,
-            width,
-        } => {
-            use swayward_config::layout::{SwayBorderDefault, SwayBorderStyle};
-            let style = match style.as_str() {
-                "none" => SwayBorderStyle::None,
-                "pixel" => SwayBorderStyle::Pixel,
-                _ => SwayBorderStyle::Normal,
-            };
+        LayoutOption::DefaultBorder { floating, border } => {
             let slot = if *floating {
                 &mut layout.default_floating_border
             } else {
                 &mut layout.default_border
             };
-            *slot = SwayBorderDefault {
-                style,
-                width: width.or(slot.width),
+            // Sway keeps the previous width when the new value omits one
+            // (`sway/sway/commands/default_border.c:22-24`).
+            *slot = swayward_config::layout::SwayBorderDefault {
+                style: border.style,
+                width: border.width.or(slot.width),
             };
-            Ok(())
         }
         _ => return None,
-    };
-    Some(result)
+    }
+    Some(Ok(()))
 }
 
 /// Titlebar font, padding, border thickness, alignment and marks.
 fn apply_titlebar(layout: &mut Layout, option: &LayoutOption) -> Applied {
-    let result = match option {
+    match option {
         LayoutOption::ShowMarks(value) => {
-            layout.titlebar.show_marks = parse_boolean(value, layout.titlebar.show_marks);
-            Ok(())
+            layout.titlebar.show_marks = value.resolve(layout.titlebar.show_marks);
         }
-        LayoutOption::TitleAlignment(value) => value
-            .parse()
-            .map(|value| layout.titlebar.alignment = value)
-            .map_err(|error| error.to_string()),
+        LayoutOption::TitleAlignment(value) => layout.titlebar.alignment = *value,
         LayoutOption::TitlebarFont { font, pango_markup } => {
             layout.titlebar.font = font.clone();
             layout.titlebar.pango_markup = *pango_markup;
-            Ok(())
         }
         LayoutOption::TitlebarPadding {
             horizontal,
             vertical,
         } => {
-            if f64::from((*horizontal).min(*vertical)) < f64::from(layout.titlebar.border_thickness)
+            let (horizontal, vertical) = (f64::from(*horizontal), f64::from(*vertical));
+            if Titlebar::validate_padding(horizontal, vertical, layout.titlebar.border_thickness)
+                .is_err()
             {
                 return Some(Err("Invalid size specified".into()));
             }
-            layout.titlebar.horizontal_padding = f64::from(*horizontal);
-            layout.titlebar.vertical_padding = f64::from(*vertical);
-            Ok(())
+            layout.titlebar.horizontal_padding = horizontal;
+            layout.titlebar.vertical_padding = vertical;
         }
         LayoutOption::TitlebarBorderThickness(thickness) => {
             if f64::from(*thickness) > layout.titlebar.vertical_padding {
                 return Some(Err("Invalid size specified".into()));
             }
             layout.titlebar.border_thickness = *thickness;
-            Ok(())
         }
         _ => return None,
-    };
-    Some(result)
+    }
+    Some(Ok(()))
 }
 
 /// Pointer, focus and window-activation behaviour outside `layout`.
 fn apply_input(config: &mut Config, option: &LayoutOption) -> Applied {
-    let result = match option {
+    match option {
         LayoutOption::TilingDrag(value) => {
-            config.input.tiling_drag = parse_boolean(value, config.input.tiling_drag);
-            Ok(())
+            config.input.tiling_drag = value.resolve(config.input.tiling_drag);
         }
-        LayoutOption::TilingDragThreshold(value) => {
-            config.input.tiling_drag_threshold = *value;
-            Ok(())
-        }
+        LayoutOption::TilingDragThreshold(value) => config.input.tiling_drag_threshold = *value,
         LayoutOption::ForceDisplayUrgencyHint(value) => {
             config.urgent_timeout_ms = swayward_config::UrgentTimeout(*value);
-            Ok(())
         }
-        LayoutOption::FocusOnWindowActivation(value) => value
-            .parse()
-            .map(|value| config.focus_on_window_activation = value)
-            .map_err(|error| error.to_string()),
+        LayoutOption::FocusOnWindowActivation(value) => config.focus_on_window_activation = *value,
         LayoutOption::FocusFollowsMouse(mode) => {
             use swayward_config::input::{FocusFollowsMouse, FocusFollowsMouseMode};
             use swayward_ipc::command::FocusFollowsMouse as Requested;
@@ -282,24 +222,12 @@ fn apply_input(config: &mut Config, option: &LayoutOption) -> Applied {
                     .focus_follows_mouse
                     .and_then(|ffm| ffm.max_scroll_amount),
             });
-            Ok(())
         }
         LayoutOption::WorkspaceAutoBackAndForth(value) => {
             config.input.workspace_auto_back_and_forth =
-                parse_boolean(value, config.input.workspace_auto_back_and_forth);
-            Ok(())
+                value.resolve(config.input.workspace_auto_back_and_forth);
         }
-        LayoutOption::PopupDuringFullscreen(mode) => {
-            use swayward_config::misc::PopupDuringFullscreen;
-            use swayward_ipc::command::PopupDuringFullscreen as Requested;
-
-            config.popup_during_fullscreen = match mode {
-                Requested::Smart => PopupDuringFullscreen::Smart,
-                Requested::Ignore => PopupDuringFullscreen::Ignore,
-                Requested::LeaveFullscreen => PopupDuringFullscreen::LeaveFullscreen,
-            };
-            Ok(())
-        }
+        LayoutOption::PopupDuringFullscreen(mode) => config.popup_during_fullscreen = *mode,
         LayoutOption::FloatingModifier { modifier, inverse } => {
             use swayward_config::input::{FloatingModifier, ModKey};
 
@@ -308,38 +236,31 @@ fn apply_input(config: &mut Config, option: &LayoutOption) -> Applied {
             // name. This is its own setting: mutating `mod_key` would move
             // every compositor binding as collateral.
             let modifier = match modifier {
-                None => Ok(ModKey::None),
-                Some(name) => name.parse(),
+                None => ModKey::None,
+                // The parser has already refused the two lock modifiers,
+                // which have no `ModKey`.
+                Some(name) => match ModKey::try_from(*name) {
+                    Ok(modifier) => modifier,
+                    Err(name) => return Some(Err(format!("invalid Mod key: {name}"))),
+                },
             };
-            modifier
-                .map(|modifier| {
-                    config.input.floating_modifier = Some(FloatingModifier {
-                        modifier,
-                        inverse: *inverse,
-                    });
-                })
-                .map_err(|error| error.to_string())
+            config.input.floating_modifier = Some(FloatingModifier {
+                modifier,
+                inverse: *inverse,
+            });
         }
-        LayoutOption::MouseWarping(mode) => {
-            use swayward_config::input::MouseWarping;
-            use swayward_ipc::command::MouseWarping as Requested;
-
-            config.input.mouse_warping = match mode {
-                Requested::No => MouseWarping::No,
-                Requested::Output => MouseWarping::Output,
-                Requested::Container => MouseWarping::Container,
-            };
-            Ok(())
-        }
+        LayoutOption::MouseWarping(mode) => config.input.mouse_warping = *mode,
         _ => return None,
-    };
-    Some(result)
+    }
+    Some(Ok(()))
 }
 
 #[cfg(test)]
 mod tests {
     use swayward_ipc::command::{
-        FocusFollowsMouse, FocusWrappingArg, MouseWarping, PopupDuringFullscreen, SmartGapsArg,
+        Border, DefaultBorderStyle, FocusFollowsMouse, FocusWrapping, FocusWrappingArg,
+        HideEdgeBorders, MouseWarping, PopupDuringFullscreen, SmartBorders, SmartGaps,
+        SmartGapsArg, TitleAlignment, Toggle,
     };
 
     use super::*;
@@ -349,20 +270,22 @@ mod tests {
     #[test]
     fn every_setting_belongs_to_exactly_one_group() {
         let options = [
-            LayoutOption::FocusWrapping(FocusWrappingArg::Yes),
-            LayoutOption::ForceFocusWrapping("yes".into()),
-            LayoutOption::HideEdgeBorders("none".into()),
-            LayoutOption::SmartBorders("on".into()),
-            LayoutOption::HideEdgeBordersSmart("on".into()),
-            LayoutOption::SmartGaps(SmartGapsArg::On),
-            LayoutOption::ShowMarks("yes".into()),
-            LayoutOption::TitleAlignment("left".into()),
-            LayoutOption::TilingDrag("enable".into()),
+            LayoutOption::FocusWrapping(FocusWrappingArg::Set(FocusWrapping::Yes)),
+            LayoutOption::ForceFocusWrapping(Toggle::Enable),
+            LayoutOption::HideEdgeBorders(HideEdgeBorders::None),
+            LayoutOption::SmartBorders(SmartBorders::On),
+            LayoutOption::HideEdgeBordersSmart(SmartBorders::On),
+            LayoutOption::SmartGaps(SmartGapsArg::Set(SmartGaps::On)),
+            LayoutOption::ShowMarks(Toggle::Enable),
+            LayoutOption::TitleAlignment(TitleAlignment::Left),
+            LayoutOption::TilingDrag(Toggle::Enable),
             LayoutOption::TilingDragThreshold(9),
             LayoutOption::ForceDisplayUrgencyHint(500),
-            LayoutOption::FocusOnWindowActivation("smart".into()),
+            LayoutOption::FocusOnWindowActivation(
+                swayward_ipc::command::FocusOnWindowActivation::Smart,
+            ),
             LayoutOption::FocusFollowsMouse(FocusFollowsMouse::Yes),
-            LayoutOption::WorkspaceAutoBackAndForth("yes".into()),
+            LayoutOption::WorkspaceAutoBackAndForth(Toggle::Enable),
             LayoutOption::FloatingMinimumSize(1, 1),
             LayoutOption::FloatingMaximumSize(1, 1),
             LayoutOption::TitlebarFont {
@@ -382,8 +305,10 @@ mod tests {
             },
             LayoutOption::DefaultBorder {
                 floating: false,
-                style: "pixel".into(),
-                width: None,
+                border: Border {
+                    style: DefaultBorderStyle::Pixel,
+                    width: None,
+                },
             },
         ];
         for option in &options {

@@ -62,7 +62,9 @@ fn titlebar_settings_apply_at_runtime_like_sway() {
         )[0]
         .success
     );
-    let focused_tab = layout(&mut f).titlebar.focused_tab_title;
+    let focused_tab = *layout(&mut f)
+        .titlebar
+        .colors(swayward_ipc::command::ClientColorClass::FocusedTabTitle);
     assert_eq!(
         focused_tab.border_color.to_array_unpremul(),
         [
@@ -110,7 +112,9 @@ fn titlebar_settings_apply_at_runtime_like_sway() {
         assert_eq!(f.swayward().layout.options().layout.titlebar, before);
     }
 
-    let before = layout(&mut f).titlebar.focused;
+    let before = *layout(&mut f)
+        .titlebar
+        .colors(swayward_ipc::command::ClientColorClass::Focused);
     for (command, expected) in [
         (
             "client.focused #000000 #111111",
@@ -132,6 +136,11 @@ fn titlebar_settings_apply_at_runtime_like_sway() {
         let outcome = crate::command::execute(f.niri_state(), command);
         assert!(!outcome[0].success, "{command} should have failed");
         assert_eq!(outcome[0].error.as_deref(), Some(expected));
-        assert_eq!(layout(&mut f).titlebar.focused, before);
+        assert_eq!(
+            *layout(&mut f)
+                .titlebar
+                .colors(swayward_ipc::command::ClientColorClass::Focused),
+            before
+        );
     }
 }

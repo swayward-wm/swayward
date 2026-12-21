@@ -178,12 +178,6 @@ impl State {
             self.swayward
                 .hotkey_overlay
                 .on_hotkey_config_updated(new_mod_key);
-            self.swayward.mods_with_mouse_binds = mods_with_mouse_binds(new_mod_key, &config.binds);
-            self.swayward.mods_with_wheel_binds = mods_with_wheel_binds(new_mod_key, &config.binds);
-            self.swayward.mods_with_tablet_stylus_binds =
-                mods_with_tablet_stylus_binds(new_mod_key, &config.binds);
-            self.swayward.mods_with_finger_scroll_binds =
-                mods_with_finger_scroll_binds(new_mod_key, &config.binds);
         }
 
         if config.window_rules != old_config.window_rules {
@@ -368,8 +362,8 @@ impl State {
         // Runtime-added criteria vanish with the old active config. Failed
         // reloads return before this step and retain their execution history.
         let runtime_for_window = mem::take(&mut self.swayward.runtime_for_window);
-        self.swayward.for_window.retain(|(raw, command, _)| {
-            !runtime_for_window.contains(&(raw.clone(), command.clone()))
+        self.swayward.for_window.retain(|(criteria, command)| {
+            !runtime_for_window.contains(&(criteria.raw().to_owned(), command.clone()))
         });
         self.swayward.runtime_window_rules.clear();
         self.swayward.executed_for_window.clear();
@@ -389,7 +383,7 @@ impl State {
         self.swayward.sway_variables.clear();
         self.swayward.runtime_switch_bindings.clear();
         // A fresh sway config starts in default mode, without a mode event.
-        self.swayward.binding_mode = "default".into();
+        self.set_binding_mode("default".into());
 
         // Revoke any xx-hotkey client binds now shadowed by the reloaded config.
         let config = self.swayward.config.borrow();

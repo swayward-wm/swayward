@@ -1,72 +1,33 @@
-use std::str::FromStr;
+// Both settings exist as sway commands too, so their values are defined once
+// in `swayward-ipc`.
+pub use swayward_ipc::command::{FocusOnWindowActivation, PopupDuringFullscreen};
 
 use crate::appearance::{Color, WorkspaceShadow, WorkspaceShadowPart, DEFAULT_BACKDROP_COLOR};
 use crate::utils::{Flag, MergeWith};
 use crate::PositiveFloatOrInt;
 
-#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum FocusOnWindowActivation {
-    Smart,
-    #[default]
-    Urgent,
-    Focus,
-    None,
-}
-
-impl FromStr for FocusOnWindowActivation {
-    type Err = miette::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "smart" => Ok(Self::Smart),
-            "urgent" => Ok(Self::Urgent),
-            "focus" => Ok(Self::Focus),
-            "none" => Ok(Self::None),
-            _ => Err(miette::miette!(
-                "Expected 'focus_on_window_activation smart|urgent|focus|none'"
-            )),
-        }
+/// Decode sway's `popup_during_fullscreen` from its KDL node.
+///
+/// The value type is defined in `swayward-ipc`, which the orphan rule keeps
+/// this from being a `Decode` impl on.
+pub(crate) fn decode_popup_during_fullscreen<S: knuffel::traits::ErrorSpan>(
+    node: &knuffel::ast::SpannedNode<S>,
+    ctx: &mut knuffel::decode::Context<S>,
+) -> Result<PopupDuringFullscreen, knuffel::errors::DecodeError<S>> {
+    const EXPECTED: &str = "Expected 'popup_during_fullscreen smart|ignore|leave_fullscreen'";
+    let mut arguments = node.arguments.iter();
+    let Some(value) = arguments.next() else {
+        return Err(knuffel::errors::DecodeError::missing(node, EXPECTED));
+    };
+    let value: String = knuffel::traits::DecodeScalar::decode(value, ctx)?;
+    if arguments.next().is_some() || node.children.is_some() || !node.properties.is_empty() {
+        return Err(knuffel::errors::DecodeError::unexpected(
+            node, "node", EXPECTED,
+        ));
     }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum PopupDuringFullscreen {
-    #[default]
-    Smart,
-    Ignore,
-    LeaveFullscreen,
-}
-
-impl<S> knuffel::Decode<S> for PopupDuringFullscreen
-where
-    S: knuffel::traits::ErrorSpan,
-{
-    fn decode_node(
-        node: &knuffel::ast::SpannedNode<S>,
-        ctx: &mut knuffel::decode::Context<S>,
-    ) -> Result<Self, knuffel::errors::DecodeError<S>> {
-        const EXPECTED: &str = "Expected 'popup_during_fullscreen smart|ignore|leave_fullscreen'";
-        let mut arguments = node.arguments.iter();
-        let Some(value) = arguments.next() else {
-            return Err(knuffel::errors::DecodeError::missing(node, EXPECTED));
-        };
-        let value: String = knuffel::traits::DecodeScalar::decode(value, ctx)?;
-        if arguments.next().is_some() || node.children.is_some() || !node.properties.is_empty() {
-            return Err(knuffel::errors::DecodeError::unexpected(
-                node, "node", EXPECTED,
-            ));
-        }
-        match value.to_ascii_lowercase().as_str() {
-            "smart" => Ok(Self::Smart),
-            "ignore" => Ok(Self::Ignore),
-            "leave_fullscreen" => Ok(Self::LeaveFullscreen),
-            _ => Err(knuffel::errors::DecodeError::unexpected(
-                &node.node_name,
-                "value",
-                EXPECTED,
-            )),
-        }
-    }
+    value
+        .parse()
+        .map_err(|_| knuffel::errors::DecodeError::unexpected(&node.node_name, "value", EXPECTED))
 }
 
 #[derive(knuffel::Decode, Debug, Clone, PartialEq, Eq)]

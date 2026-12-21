@@ -7,14 +7,14 @@ use super::*;
 /// `''<U+3000>exec` names no handler there (`sway/sway/commands.c:264-272`). Refuse it here too
 /// rather than slicing the raw text at the lexed length, which can land inside a multibyte
 /// character or cut the tail at the wrong place.
-fn raw_tail<'a>(input: &'a str, name: &str) -> Result<&'a str, String> {
+fn raw_tail<'a>(input: &'a str, name: &str) -> Result<&'a str, ParseError> {
     input
         .trim_start()
         .strip_prefix(name)
         .map(str::trim_start)
         .ok_or_else(|| {
             let raw_name = input.split_ascii_whitespace().next().unwrap_or_default();
-            format!("Unknown/invalid command '{raw_name}'")
+            ParseError::unknown_command(format!("Unknown/invalid command '{raw_name}'"))
         })
 }
 
@@ -25,7 +25,7 @@ fn split_criteria(rest: &str) -> Option<(&str, &str)> {
     Some((criteria, tail.trim_start()))
 }
 
-pub(super) fn parse_exec(input: &str, name: &str) -> Result<Command, String> {
+pub(super) fn parse_exec(input: &str, name: &str) -> Result<Command, ParseError> {
     let mut command = raw_tail(input, name)?;
     const NO_STARTUP_ID: &str = "--no-startup-id";
     let mut no_startup_id = false;
@@ -38,7 +38,7 @@ pub(super) fn parse_exec(input: &str, name: &str) -> Result<Command, String> {
     if command.is_empty() {
         // Sway checks again after the flag, naming the flag as the command
         // (`sway/sway/commands/exec_always.c:31-38`).
-        return Err(arity_error(0, NO_STARTUP_ID, Expected::AtLeast(1)));
+        return Err(arity_error(0, NO_STARTUP_ID, Expected::AtLeast(1)).into());
     }
     let command = if words(command).len() == 1 && command.starts_with(['\'', '"']) {
         strip_sway_quotes(command)
@@ -52,28 +52,14 @@ pub(super) fn parse_exec(input: &str, name: &str) -> Result<Command, String> {
 }
 
 pub(super) fn strip_sway_quotes(value: &str) -> String {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
+    let mut quotes = QuoteState::default();
     value
         .chars()
-        .filter(|&character| {
-            let strip = if character == '\'' && !in_double && !escaped {
-                in_single = !in_single;
-                true
-            } else if character == '"' && !in_single && !escaped {
-                in_double = !in_double;
-                true
-            } else {
-                false
-            };
-            escaped = character == '\\' && !escaped;
-            !strip
-        })
+        .filter(|&ch| quotes.step(ch) != QuoteStep::Quote)
         .collect()
 }
 
-pub(super) fn parse_mark(args: &[&str]) -> Result<Command, String> {
+pub(super) fn parse_mark(args: &[&str]) -> Result<Command, ParseError> {
     let mut add = false;
     let mut toggle = false;
     let mut index = 0;
@@ -82,12 +68,12 @@ pub(super) fn parse_mark(args: &[&str]) -> Result<Command, String> {
             "--add" => add = true,
             "--replace" => add = false,
             "--toggle" => toggle = true,
-            _ => return Err(format!("Unrecognized argument '{option}'")),
+            _ => return Err(format!("Unrecognized argument '{option}'").into()),
         }
         index += 1;
     }
     if args.is_empty() {
-        return Err(arity_error(0, "mark", Expected::AtLeast(1)));
+        return Err(arity_error(0, "mark", Expected::AtLeast(1)).into());
     }
     if index == args.len() {
         return Err("Expected '[--add|--replace] [--toggle] <identifier>'".into());
@@ -103,17 +89,15 @@ pub(super) fn parse_rule_criteria<'a>(
     input: &'a str,
     name: &str,
     usage: &str,
-) -> Result<(String, &'a str), String> {
+) -> Result<(Criteria, &'a str), ParseError> {
     let rest = raw_tail(input, name)?;
     let Some((criteria, tail)) = split_criteria(rest) else {
         return Err(usage.into());
     };
-    let criteria = criteria.to_owned();
-    crate::criteria::Criteria::validate(&criteria)?;
-    Ok((criteria, tail))
+    Ok((parse_criteria(criteria)?, tail))
 }
 
-pub(super) fn parse_assign(input: &str, name: &str) -> Result<Command, String> {
+pub(super) fn parse_assign(input: &str, name: &str) -> Result<Command, ParseError> {
     const USAGE: &str = "Expected 'assign <criteria> [workspace|number|output] <target>'";
     let (criteria, target) = parse_rule_criteria(input, name, USAGE)?;
     let target = if let Some(target) = target.strip_prefix("→") {
@@ -136,7 +120,7 @@ pub(super) fn parse_assign(input: &str, name: &str) -> Result<Command, String> {
         [kind, number @ ..] if kind.eq_ignore_ascii_case("number") && !number.is_empty() => {
             let number = join_words(number);
             if !number.starts_with(|c: char| c.is_ascii_digit()) {
-                return Err(format!("Invalid workspace number '{number}'"));
+                return Err(format!("Invalid workspace number '{number}'").into());
             }
             AssignmentTarget::WorkspaceNumber(number)
         }
@@ -147,7 +131,7 @@ pub(super) fn parse_assign(input: &str, name: &str) -> Result<Command, String> {
         {
             let number = join_words(target);
             if !number.starts_with(|c: char| c.is_ascii_digit()) {
-                return Err(format!("Invalid workspace number '{number}'"));
+                return Err(format!("Invalid workspace number '{number}'").into());
             }
             AssignmentTarget::WorkspaceNumber(number)
         }
@@ -160,7 +144,7 @@ pub(super) fn parse_assign(input: &str, name: &str) -> Result<Command, String> {
     Ok(Command::Assign { criteria, target })
 }
 
-pub(super) fn parse_no_focus(input: &str, name: &str) -> Result<Command, String> {
+pub(super) fn parse_no_focus(input: &str, name: &str) -> Result<Command, ParseError> {
     let rest = raw_tail(input, name)?;
     if !rest.starts_with('[') {
         return Err("No criteria".into());
@@ -170,21 +154,20 @@ pub(super) fn parse_no_focus(input: &str, name: &str) -> Result<Command, String>
     let Some((criteria, _)) = split_criteria(rest) else {
         return Err(unclosed_criteria_error(rest));
     };
-    crate::criteria::Criteria::validate(criteria)?;
     Ok(Command::NoFocus {
-        criteria: criteria.to_owned(),
+        criteria: parse_criteria(criteria)?,
     })
 }
 
-pub(super) fn parse_for_window(input: &str, name: &str) -> Result<Command, String> {
+pub(super) fn parse_for_window(input: &str, name: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "Expected 'for_window [criteria] <command>'";
     let rest = raw_tail(input, name)?;
     let Some((criteria, command)) = split_criteria(rest) else {
-        return Err("Expected 'for_window [criteria] <command>'".into());
+        return Err(USAGE.into());
     };
-    let criteria = criteria.to_owned();
-    crate::criteria::Criteria::validate(&criteria)?;
+    let criteria = parse_criteria(criteria)?;
     if command.is_empty() {
-        return Err("Expected 'for_window [criteria] <command>'".into());
+        return Err(USAGE.into());
     }
     Ok(Command::ForWindow {
         criteria,

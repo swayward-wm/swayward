@@ -62,15 +62,9 @@ pub(super) fn output_target(
                         .map(crate::utils::center)
                         .ok_or("Reference output has no geometry")?,
                 };
-                let (horizontal, positive) = match direction {
-                    Direction::Left => (true, false),
-                    Direction::Right => (true, true),
-                    Direction::Up => (false, false),
-                    Direction::Down => (false, true),
-                };
                 state
                     .swayward
-                    .output_in_direction_wrapping(output, reference, horizontal, positive)
+                    .output_in_direction_wrapping(output, reference, *direction)
             }
             (Direction::Left, None) => state.swayward.output_left(),
             (Direction::Right, None) => state.swayward.output_right(),

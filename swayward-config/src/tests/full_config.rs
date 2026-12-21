@@ -763,106 +763,108 @@ fn parse() {
                 horizontal_padding: 5.0,
                 vertical_padding: 4.0,
                 border_thickness: 1,
-                focused: TitlebarColors {
-                    border_color: Color {
-                        r: 0.29803923,
-                        g: 0.47058824,
-                        b: 0.6,
-                        a: 1.0,
+                colors: [
+                    TitlebarColors {
+                        border_color: Color {
+                            r: 0.29803923,
+                            g: 0.47058824,
+                            b: 0.6,
+                            a: 1.0,
+                        },
+                        background_color: Color {
+                            r: 0.15686275,
+                            g: 0.33333334,
+                            b: 0.46666667,
+                            a: 1.0,
+                        },
+                        text_color: Color {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
                     },
-                    background_color: Color {
-                        r: 0.15686275,
-                        g: 0.33333334,
-                        b: 0.46666667,
-                        a: 1.0,
+                    TitlebarColors {
+                        border_color: Color {
+                            r: 0.2,
+                            g: 0.2,
+                            b: 0.2,
+                            a: 1.0,
+                        },
+                        background_color: Color {
+                            r: 0.37254903,
+                            g: 0.40392157,
+                            b: 0.41568628,
+                            a: 1.0,
+                        },
+                        text_color: Color {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
                     },
-                    text_color: Color {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
+                    TitlebarColors {
+                        border_color: Color {
+                            r: 0.2,
+                            g: 0.2,
+                            b: 0.2,
+                            a: 1.0,
+                        },
+                        background_color: Color {
+                            r: 0.37254903,
+                            g: 0.40392157,
+                            b: 0.41568628,
+                            a: 1.0,
+                        },
+                        text_color: Color {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
                     },
-                },
-                focused_inactive: TitlebarColors {
-                    border_color: Color {
-                        r: 0.2,
-                        g: 0.2,
-                        b: 0.2,
-                        a: 1.0,
+                    TitlebarColors {
+                        border_color: Color {
+                            r: 0.2,
+                            g: 0.2,
+                            b: 0.2,
+                            a: 1.0,
+                        },
+                        background_color: Color {
+                            r: 0.13333334,
+                            g: 0.13333334,
+                            b: 0.13333334,
+                            a: 1.0,
+                        },
+                        text_color: Color {
+                            r: 0.53333336,
+                            g: 0.53333336,
+                            b: 0.53333336,
+                            a: 1.0,
+                        },
                     },
-                    background_color: Color {
-                        r: 0.37254903,
-                        g: 0.40392157,
-                        b: 0.41568628,
-                        a: 1.0,
+                    TitlebarColors {
+                        border_color: Color {
+                            r: 0.18431373,
+                            g: 0.20392157,
+                            b: 0.22745098,
+                            a: 1.0,
+                        },
+                        background_color: Color {
+                            r: 0.5647059,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        },
+                        text_color: Color {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
                     },
-                    text_color: Color {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    },
-                },
-                focused_tab_title: TitlebarColors {
-                    border_color: Color {
-                        r: 0.2,
-                        g: 0.2,
-                        b: 0.2,
-                        a: 1.0,
-                    },
-                    background_color: Color {
-                        r: 0.37254903,
-                        g: 0.40392157,
-                        b: 0.41568628,
-                        a: 1.0,
-                    },
-                    text_color: Color {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    },
-                },
-                unfocused: TitlebarColors {
-                    border_color: Color {
-                        r: 0.2,
-                        g: 0.2,
-                        b: 0.2,
-                        a: 1.0,
-                    },
-                    background_color: Color {
-                        r: 0.13333334,
-                        g: 0.13333334,
-                        b: 0.13333334,
-                        a: 1.0,
-                    },
-                    text_color: Color {
-                        r: 0.53333336,
-                        g: 0.53333336,
-                        b: 0.53333336,
-                        a: 1.0,
-                    },
-                },
-                urgent: TitlebarColors {
-                    border_color: Color {
-                        r: 0.18431373,
-                        g: 0.20392157,
-                        b: 0.22745098,
-                        a: 1.0,
-                    },
-                    background_color: Color {
-                        r: 0.5647059,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 1.0,
-                    },
-                    text_color: Color {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    },
-                },
+                ],
             },
             draw_uncovered_top_border: true,
             insert_hint: InsertHint {
@@ -935,11 +937,11 @@ fn parse() {
             hide_edge_borders: None,
             smart_borders: Off,
             smart_gaps: Off,
-            default_border: SwayBorderDefault {
+            default_border: Border {
                 style: Normal,
                 width: None,
             },
-            default_floating_border: SwayBorderDefault {
+            default_floating_border: Border {
                 style: Normal,
                 width: None,
             },

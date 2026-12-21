@@ -18,16 +18,7 @@ impl State {
         {
             return;
         }
-        let start_data = PointerGrabStartData {
-            focus: None,
-            button: button_code,
-            location,
-        };
-        let grab = ResizeGrab::new(AnyStartData::Pointer(start_data), window);
-        pointer.set_grab(self, grab, serial, Focus::Clear);
-        self.swayward
-            .cursor_manager
-            .set_cursor_image(CursorImageStatus::Named(edges.cursor_icon()));
+        self.install_resize_grab(pointer, window, edges, location, button_code, serial);
     }
 
     fn begin_floating_group_resize(
@@ -47,6 +38,23 @@ impl State {
         {
             return;
         }
+        let cursor_edges = if edges.is_empty() {
+            ResizeEdge::BOTTOM_RIGHT
+        } else {
+            edges
+        };
+        self.install_resize_grab(pointer, window, cursor_edges, location, button_code, serial);
+    }
+
+    fn install_resize_grab(
+        &mut self,
+        pointer: &PointerHandle<State>,
+        window: Window,
+        edges: ResizeEdge,
+        location: Point<f64, Logical>,
+        button_code: u32,
+        serial: Serial,
+    ) {
         let start_data = PointerGrabStartData {
             focus: None,
             button: button_code,
@@ -54,14 +62,9 @@ impl State {
         };
         let grab = ResizeGrab::new(AnyStartData::Pointer(start_data), window);
         pointer.set_grab(self, grab, serial, Focus::Clear);
-        let icon = if edges.is_empty() {
-            ResizeEdge::BOTTOM_RIGHT
-        } else {
-            edges
-        };
         self.swayward
             .cursor_manager
-            .set_cursor_image(CursorImageStatus::Named(icon.cursor_icon()));
+            .set_cursor_image(CursorImageStatus::Named(edges.cursor_icon()));
     }
 
     pub(in crate::input) fn gap_resize_edges_under_pointer(
@@ -259,8 +262,13 @@ impl State {
 
                 // A view in a floating group is floating-or-child in sway: it moves and
                 // modifier-resizes the whole group (sway/input/seatop_default.c:459-487).
-                let in_floating_group = self.swayward.layout.is_floating_group_child(&window);
-                let is_tiling = !mapped.is_floating() && !in_floating_group;
+                let target = if self.swayward.layout.is_floating_group_child(&window) {
+                    PressTarget::FloatingGroupChild
+                } else if mapped.is_floating() {
+                    PressTarget::Floating
+                } else {
+                    PressTarget::Tiled
+                };
                 let on_titlebar =
                     self.swayward
                         .pointer_contents
@@ -294,19 +302,18 @@ impl State {
                     let input = &self.swayward.config.borrow().input;
                     (input.tiling_drag, input.tiling_drag_threshold.into())
                 };
-                let intent = classify_press(
+                let intent = classify_press(PressContext {
                     button,
-                    drag_policy,
-                    is_tiling,
-                    in_floating_group,
-                    mapped.pending_sizing_mode().is_fullscreen(),
+                    policy: drag_policy,
+                    target,
+                    fullscreen: mapped.pending_sizing_mode().is_fullscreen(),
                     on_titlebar,
-                    is_overview_open,
-                    pointer.is_grabbed(),
+                    overview: is_overview_open,
+                    grabbed: pointer.is_grabbed(),
                     tiling_drag,
                     tiling_drag_threshold,
                     border_resize,
-                );
+                });
 
                 match intent {
                     PressIntent::BorderResize(location, edges) => {
@@ -366,7 +373,7 @@ impl State {
                         // resizes from the corner under the pointer. A view in a floating
                         // group resizes the group root from the root's quadrant
                         // (sway/input/seatop_default.c:476-487).
-                        if in_floating_group {
+                        if target == PressTarget::FloatingGroupChild {
                             self.begin_floating_group_resize(
                                 &pointer,
                                 window.clone(),

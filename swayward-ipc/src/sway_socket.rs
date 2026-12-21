@@ -9,9 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::{env, fmt};
 
-use crate::wire::{
-    checked_encode, decode_header, decode_header_raw, WireError, HEADER_SIZE, MAX_PAYLOAD_SIZE,
-};
+use crate::wire::{decode_header_raw, encode, EventType, WireError, HEADER_SIZE, MAX_PAYLOAD_SIZE};
 use crate::MessageType;
 
 /// Name of the environment variable holding the sway IPC socket path.
@@ -104,20 +102,49 @@ impl SwaySocket {
     /// crate does not model.
     pub fn send(&mut self, msg_type: MessageType, payload: &str) -> Result<String, SwayError> {
         self.stream
-            .write_all(&checked_encode(msg_type, payload).map_err(SwayError::Wire)?)?;
+            .write_all(&encode(msg_type, payload).map_err(SwayError::Wire)?)?;
         self.stream.flush()?;
 
-        let mut header = [0u8; HEADER_SIZE];
-        self.stream.read_exact(&mut header)?;
-        let (got, len) = decode_header(&header).map_err(SwayError::Wire)?;
-        validate_payload_length(len)?;
-
+        // The type is in the header, so a mismatched reply is known before
+        // its body is read. A server that answers the wrong type need not
+        // send the body this one announced, and waiting for it would block
+        // until the read timeout instead of failing now.
+        let (got, len) = self.read_header()?;
         let sent = msg_type as u32;
-        let got = got as u32;
+        // A reply carries the request's own type, so an unknown one is a
+        // mismatch as much as a different known one is.
         if got != sent {
             return Err(SwayError::Mismatch { sent, got });
         }
+        self.read_body(len)
+    }
 
+    /// Reads one whole frame: its raw type and its payload.
+    ///
+    /// A reply and an event are framed the same way, so both go through
+    /// here; only the type is read differently.
+    fn read_frame(&mut self) -> Result<(u32, String), SwayError> {
+        let (msg_type, len) = self.read_header()?;
+        Ok((msg_type, self.read_body(len)?))
+    }
+
+    /// Reads a frame header: its raw type and the payload length it
+    /// announces, which must fit [`crate::wire::MAX_PAYLOAD_SIZE`].
+    fn read_header(&mut self) -> Result<(u32, u32), SwayError> {
+        let mut header = [0u8; HEADER_SIZE];
+        self.stream.read_exact(&mut header)?;
+        let (msg_type, len) = decode_header_raw(&header).map_err(SwayError::Wire)?;
+        if len > MAX_PAYLOAD_SIZE {
+            return Err(SwayError::Wire(WireError::FrameTooLarge {
+                length: len,
+                maximum: MAX_PAYLOAD_SIZE,
+            }));
+        }
+        Ok((msg_type, len))
+    }
+
+    /// Reads the `len` payload bytes the header announced.
+    fn read_body(&mut self, len: u32) -> Result<String, SwayError> {
         let mut body = vec![0u8; len as usize];
         self.stream.read_exact(&mut body)?;
         String::from_utf8(body).map_err(SwayError::InvalidUtf8)
@@ -129,50 +156,33 @@ impl SwaySocket {
     /// is the JSON payload. This method also validates the frame and enforces
     /// [`crate::wire::MAX_PAYLOAD_SIZE`].
     pub fn read_event(&mut self) -> Result<(u32, String), SwayError> {
-        let mut header = [0u8; HEADER_SIZE];
-        self.stream.read_exact(&mut header)?;
-        let (msg_type, len) = decode_header_raw(&header).map_err(SwayError::Wire)?;
-        validate_payload_length(len)?;
-        let mut body = vec![0u8; len as usize];
-        self.stream.read_exact(&mut body)?;
-        Ok((
-            msg_type,
-            String::from_utf8(body).map_err(SwayError::InvalidUtf8)?,
-        ))
+        self.read_frame()
     }
 
     /// Reads and classifies one event using its wire type.
     pub fn read_typed_event(&mut self) -> Result<crate::Event, SwayError> {
         let (msg_type, body) = self.read_event()?;
         let payload = serde_json::from_str(&body).map_err(SwayError::Json)?;
-        match msg_type & !(1 << 31) {
-            0 => Ok(crate::Event::Workspace(crate::WorkspaceEvent(payload))),
-            1 => Ok(crate::Event::Output(crate::OutputEvent(payload))),
-            2 => Ok(crate::Event::Mode(crate::ModeEvent(payload))),
-            3 => Ok(crate::Event::Window(crate::WindowEvent(payload))),
-            4 => Ok(crate::Event::BarconfigUpdate(crate::BarconfigUpdateEvent(
-                payload,
-            ))),
-            5 => Ok(crate::Event::Binding(crate::BindingEvent(payload))),
-            6 => Ok(crate::Event::Shutdown(crate::ShutdownEvent(payload))),
-            7 => Ok(crate::Event::Tick(crate::TickEvent(payload))),
-            20 => Ok(crate::Event::BarStateUpdate(crate::BarStateUpdateEvent(
-                payload,
-            ))),
-            21 => Ok(crate::Event::Input(crate::InputEvent(payload))),
-            _ => Err(SwayError::UnknownEventType(msg_type)),
-        }
+        let Some(event) = EventType::from_frame_type(msg_type) else {
+            return Err(SwayError::UnknownEventType(msg_type));
+        };
+        Ok(match event {
+            EventType::Workspace => crate::Event::Workspace(crate::WorkspaceEvent(payload)),
+            EventType::Output => crate::Event::Output(crate::OutputEvent(payload)),
+            EventType::Mode => crate::Event::Mode(crate::ModeEvent(payload)),
+            EventType::Window => crate::Event::Window(crate::WindowEvent(payload)),
+            EventType::BarconfigUpdate => {
+                crate::Event::BarconfigUpdate(crate::BarconfigUpdateEvent(payload))
+            }
+            EventType::Binding => crate::Event::Binding(crate::BindingEvent(payload)),
+            EventType::Shutdown => crate::Event::Shutdown(crate::ShutdownEvent(payload)),
+            EventType::Tick => crate::Event::Tick(crate::TickEvent(payload)),
+            EventType::BarStateUpdate => {
+                crate::Event::BarStateUpdate(crate::BarStateUpdateEvent(payload))
+            }
+            EventType::Input => crate::Event::Input(crate::InputEvent(payload)),
+        })
     }
-}
-
-fn validate_payload_length(length: u32) -> Result<(), SwayError> {
-    if length > MAX_PAYLOAD_SIZE {
-        return Err(SwayError::Wire(WireError::FrameTooLarge {
-            length,
-            maximum: MAX_PAYLOAD_SIZE,
-        }));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -181,8 +191,9 @@ mod tests {
     use crate::wire::{encode_raw, MAX_PAYLOAD_SIZE};
 
     fn oversized_header(msg_type: u32) -> [u8; HEADER_SIZE] {
-        let mut header: [u8; HEADER_SIZE] =
-            encode_raw(msg_type, "")[..HEADER_SIZE].try_into().unwrap();
+        let mut header: [u8; HEADER_SIZE] = encode_raw(msg_type, "").unwrap()[..HEADER_SIZE]
+            .try_into()
+            .unwrap();
         header[6..10].copy_from_slice(&(MAX_PAYLOAD_SIZE + 1).to_ne_bytes());
         header
     }
@@ -201,6 +212,32 @@ mod tests {
                 length,
                 maximum: MAX_PAYLOAD_SIZE,
             })) if length == MAX_PAYLOAD_SIZE + 1
+        ));
+    }
+
+    /// The reply type is in the header, so a mismatch is answered without
+    /// the body. A server that sends the wrong type may send no body, so a
+    /// reader that takes the body first waits for one that never comes; the
+    /// read timeout here turns that regression into a failure, not a hang.
+    #[test]
+    fn send_rejects_a_mismatched_reply_type_before_reading_its_body() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let mut sock = SwaySocket { stream: client };
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        // A header announcing a body that never arrives, under another type.
+        let header: [u8; HEADER_SIZE] = encode_raw(MessageType::GetTree as u32, "{}").unwrap()
+            [..HEADER_SIZE]
+            .try_into()
+            .unwrap();
+        server.write_all(&header).unwrap();
+        server.flush().unwrap();
+
+        assert!(matches!(
+            sock.send(MessageType::GetVersion, ""),
+            Err(SwayError::Mismatch { sent, got })
+                if sent == MessageType::GetVersion as u32
+                    && got == MessageType::GetTree as u32
         ));
     }
 
@@ -231,7 +268,7 @@ mod tests {
         // IPC_EVENT_WINDOW, sway/include/ipc.h:31.
         let window_event = (1u32 << 31) | 3;
         server
-            .write_all(&encode_raw(window_event, r#"{"change":"focus"}"#))
+            .write_all(&encode_raw(window_event, r#"{"change":"focus"}"#).unwrap())
             .unwrap();
         server.flush().unwrap();
 
@@ -251,7 +288,7 @@ mod tests {
             } else {
                 MessageType::GetVersion as u32
             };
-            let mut frame = encode_raw(msg_type, "x");
+            let mut frame = encode_raw(msg_type, "x").unwrap();
             *frame.last_mut().unwrap() = 0xff;
             server.write_all(&frame).unwrap();
             server.flush().unwrap();
@@ -271,7 +308,7 @@ mod tests {
         let mut sock = SwaySocket { stream: client };
         for event_type in [0, 1, 2, 3, 4, 5, 6, 7, 20, 21] {
             server
-                .write_all(&encode_raw((1u32 << 31) | event_type, "{}"))
+                .write_all(&encode_raw((1u32 << 31) | event_type, "{}").unwrap())
                 .unwrap();
         }
         server.flush().unwrap();

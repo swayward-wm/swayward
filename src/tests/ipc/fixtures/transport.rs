@@ -207,7 +207,7 @@ fn query_ipc_with_payload(
     payload: &str,
 ) -> Value {
     stream
-        .write_all(&swayward_ipc::wire::encode(message_type, payload))
+        .write_all(&swayward_ipc::wire::encode(message_type, payload).unwrap())
         .unwrap();
     let (reply_type, payload) = read_ipc_reply(fixture, stream);
     assert_eq!(reply_type, message_type as u32);

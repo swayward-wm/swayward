@@ -620,10 +620,7 @@ fn layout_and_split_commands_preserve_a_focused_floating_window_and_the_tree() {
             .ipc_tiling_tree();
 
         stream
-            .write_all(&swayward_ipc::wire::encode(
-                MessageType::RunCommand,
-                command,
-            ))
+            .write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, command).unwrap())
             .unwrap();
         let (_, reply) = read_ipc_reply(&mut fixture, &mut stream);
         assert_eq!(reply, expected_reply, "reply for {command}");

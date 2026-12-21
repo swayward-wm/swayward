@@ -41,6 +41,30 @@ pub enum MessageType {
     GetSeats = 101,
 }
 
+impl MessageType {
+    /// Look up a swaymsg message type name, ignoring ASCII case.
+    /// Both `command` (swaymsg's spelling) and `run_command` are accepted.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "command" | "run_command" => Self::RunCommand,
+            "get_workspaces" => Self::GetWorkspaces,
+            "subscribe" => Self::Subscribe,
+            "get_outputs" => Self::GetOutputs,
+            "get_tree" => Self::GetTree,
+            "get_marks" => Self::GetMarks,
+            "get_bar_config" => Self::GetBarConfig,
+            "get_version" => Self::GetVersion,
+            "get_binding_modes" => Self::GetBindingModes,
+            "get_config" => Self::GetConfig,
+            "send_tick" => Self::SendTick,
+            "get_binding_state" => Self::GetBindingState,
+            "get_inputs" => Self::GetInputs,
+            "get_seats" => Self::GetSeats,
+            _ => return None,
+        })
+    }
+}
+
 impl TryFrom<u32> for MessageType {
     type Error = u32;
 

@@ -127,10 +127,10 @@ fn workspace_back_and_forth_without_history_uses_sway_error() {
     f.add_output(1, (1920, 1080));
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::RunCommand,
-            "workspace back_and_forth",
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::RunCommand, "workspace back_and_forth")
+                .unwrap(),
+        )
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut f, &mut stream);
     assert_eq!(
@@ -171,10 +171,7 @@ fn workspace_back_and_forth_recreates_a_reaped_previous_workspace() {
 
     for command in ["workspace 1", "workspace 2"] {
         stream
-            .write_all(&swayward_ipc::wire::encode(
-                MessageType::RunCommand,
-                command,
-            ))
+            .write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, command).unwrap())
             .unwrap();
         let (_, reply) = read_ipc_reply(&mut f, &mut stream);
         assert_eq!(reply, r#"[{"success":true}]"#);
@@ -190,10 +187,10 @@ fn workspace_back_and_forth_recreates_a_reaped_previous_workspace() {
         .all(|(_, _, workspace)| workspace.number() != Some(1)));
 
     stream
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::RunCommand,
-            "workspace back_and_forth",
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::RunCommand, "workspace back_and_forth")
+                .unwrap(),
+        )
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut f, &mut stream);
     assert_eq!(reply, r#"[{"success":true}]"#);

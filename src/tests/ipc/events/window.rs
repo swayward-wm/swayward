@@ -224,10 +224,7 @@ fn moving_a_floating_group_to_new_workspace_emits_empty_init() {
 
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -507,7 +504,7 @@ fn a_subscribed_connection_still_answers_queries_and_keeps_its_events() {
     // A second query on the same fd reflects state as of now, not the snapshot
     // taken when the connection was accepted.
     subscriber
-        .write_all(&swayward_ipc::wire::encode(MessageType::GetTree, ""))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetTree, "").unwrap())
         .unwrap();
     let mut pending = remainder;
     let payload = loop {
@@ -545,10 +542,10 @@ fn workspace_window_and_mode_events_match_sway_shapes() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace","window","mode"]"#,
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace","window","mode"]"#)
+                .unwrap(),
+        )
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);

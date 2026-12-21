@@ -12,6 +12,7 @@ use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
 use swayward_config::{CornerRadius, OutputName, PresetSize, Workspace as WorkspaceConfig};
+use swayward_ipc::command::{GapOperation, Sides};
 use swayward_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
 
 use super::floating_tree::{
@@ -548,19 +549,13 @@ impl<W: LayoutElement> Workspace<W> {
         self.update_config(self.base_options.clone());
     }
 
-    pub fn update_gaps(
-        &mut self,
-        inner: bool,
-        sides: [bool; 4],
-        operation: swayward_ipc::command::GapOperation,
-        amount: i32,
-    ) {
+    pub fn update_gaps(&mut self, inner: bool, sides: Sides, operation: GapOperation, amount: i32) {
         let mut layout = self.layout_config.clone().unwrap_or_default();
         let apply = |value: f64| match operation {
-            swayward_ipc::command::GapOperation::Set => f64::from(amount),
-            swayward_ipc::command::GapOperation::Plus => value + f64::from(amount),
-            swayward_ipc::command::GapOperation::Minus => value - f64::from(amount),
-            swayward_ipc::command::GapOperation::Toggle => {
+            GapOperation::Set => f64::from(amount),
+            GapOperation::Plus => value + f64::from(amount),
+            GapOperation::Minus => value - f64::from(amount),
+            GapOperation::Toggle => {
                 if value == 0. {
                     f64::from(amount)
                 } else {
@@ -572,24 +567,22 @@ impl<W: LayoutElement> Workspace<W> {
             self.gaps = apply(self.gaps).max(0.);
             layout.gaps = Some(swayward_config::FloatOrInt(self.gaps));
         } else {
-            let current = self.outer_gaps;
-            let mut values = [current.left, current.right, current.top, current.bottom];
-            for (selected, value) in sides.into_iter().zip(&mut values) {
+            let outer = &mut self.outer_gaps;
+            for (selected, value) in [
+                (sides.left(), &mut outer.left),
+                (sides.right(), &mut outer.right),
+                (sides.top(), &mut outer.top),
+                (sides.bottom(), &mut outer.bottom),
+            ] {
                 if selected {
                     *value = apply(*value);
                 }
             }
-            self.outer_gaps = swayward_config::OuterGaps {
-                left: values[0],
-                right: values[1],
-                top: values[2],
-                bottom: values[3],
-            };
             layout.outer_gaps = Some(swayward_config::OuterGapsPart {
-                left: Some(swayward_config::FloatOrInt(values[0])),
-                right: Some(swayward_config::FloatOrInt(values[1])),
-                top: Some(swayward_config::FloatOrInt(values[2])),
-                bottom: Some(swayward_config::FloatOrInt(values[3])),
+                left: Some(swayward_config::FloatOrInt(outer.left)),
+                right: Some(swayward_config::FloatOrInt(outer.right)),
+                top: Some(swayward_config::FloatOrInt(outer.top)),
+                bottom: Some(swayward_config::FloatOrInt(outer.bottom)),
             });
         }
         self.update_layout_config(Some(layout));

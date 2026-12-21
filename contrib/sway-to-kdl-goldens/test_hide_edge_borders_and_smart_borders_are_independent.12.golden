@@ -11,7 +11,7 @@ input {
 }
 
 layout {
-    smart-borders "on"
+    smart-borders "off"
 }
 ==== sway-to-kdl golden: stderr ====
 manual attention: none

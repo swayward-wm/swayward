@@ -178,7 +178,7 @@ pub(super) async fn handle_client(
             let Subscriptions { applied, valid } = parse_subscriptions(&payload);
             if !valid && applied.is_empty() {
                 write
-                    .write_all(&encode(msg_type, r#"{"success": false}"#))
+                    .write_all(&encode(msg_type, r#"{"success": false}"#)?)
                     .await
                     .context("error writing IPC reply")?;
                 continue;
@@ -210,7 +210,7 @@ pub(super) async fn handle_client(
                 r#"{"success": false}"#
             };
             write
-                .write_all(&encode(msg_type, reply))
+                .write_all(&encode(msg_type, reply)?)
                 .await
                 .context("error writing IPC reply")?;
 
@@ -219,7 +219,7 @@ pub(super) async fn handle_client(
                     .write_all(&swayward_ipc::wire::encode_raw(
                         SwayEventType::Tick as u32,
                         FIRST_TICK,
-                    ))
+                    )?)
                     .await
                     .context("error writing initial tick event")?;
             }
@@ -244,7 +244,7 @@ pub(super) async fn handle_client(
             None => br#"{"success":false,"error":"not implemented"}"#.to_vec(),
         };
         write
-            .write_all(&swayward_ipc::wire::encode_raw_bytes(raw_type, &reply))
+            .write_all(&swayward_ipc::wire::encode_raw_bytes(raw_type, &reply)?)
             .await
             .context("error writing IPC reply")?;
     }
@@ -411,7 +411,7 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
                     queue_ipc_message(
                         &mut write_buffer,
                         &mut write_buffer_size,
-                        &swayward_ipc::wire::encode_raw_bytes(raw_type, &reply),
+                        &swayward_ipc::wire::encode_raw_bytes(raw_type, &reply)?,
                     )?;
                     continue;
                 };
@@ -433,13 +433,13 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
                 queue_ipc_message(
                     &mut write_buffer,
                     &mut write_buffer_size,
-                    &encode(msg_type, reply),
+                    &encode(msg_type, reply)?,
                 )?;
                 if send_first_tick {
                     queue_ipc_message(
                         &mut write_buffer,
                         &mut write_buffer_size,
-                        &encode_raw(SwayEventType::Tick as u32, FIRST_TICK),
+                        &encode_raw(SwayEventType::Tick as u32, FIRST_TICK)?,
                     )?;
                 }
                 continue;
@@ -462,7 +462,7 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
                 let mut json = format!(r#"{{ "first": {first}, "payload": ""#).into_bytes();
                 json_escape_into(c_payload, &mut json);
                 json.extend_from_slice(br#"" }"#);
-                let buf = swayward_ipc::wire::encode_raw_bytes(SwayEventType::Tick as u32, &json);
+                let buf = swayward_ipc::wire::encode_raw_bytes(SwayEventType::Tick as u32, &json)?;
                 queue_ipc_message(&mut write_buffer, &mut write_buffer_size, &buf)?;
             }
             continue;
@@ -475,7 +475,7 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
         }
         let msg_type = msg_type as u32;
         let payload = serde_json::to_string(&payload).context("error formatting event")?;
-        let buf = swayward_ipc::wire::encode_raw(msg_type, &payload);
+        let buf = swayward_ipc::wire::encode_raw(msg_type, &payload)?;
         queue_ipc_message(&mut write_buffer, &mut write_buffer_size, &buf)?;
     }
 }

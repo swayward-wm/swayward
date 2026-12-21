@@ -6,6 +6,8 @@ use crate::utils::MergeWith;
 
 mod action;
 mod decode;
+
+pub(crate) use decode::decode_sway_command;
 mod key;
 
 pub use action::{Action, WorkspaceReference};

@@ -1,5 +1,3 @@
-use super::*;
-
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PointerSetting {
     SendEvents(input::SendEventsMode),
@@ -326,75 +324,4 @@ pub fn apply_libinput_settings(config: &swayward_config::Input, device: &mut inp
             ),
         );
     }
-}
-
-pub fn mods_with_binds(mod_key: ModKey, binds: &Binds, triggers: &[Trigger]) -> HashSet<Modifiers> {
-    let mut rv = HashSet::new();
-    for bind in &binds.0 {
-        if !triggers.contains(&bind.key.trigger) {
-            continue;
-        }
-
-        let mut mods = bind.key.modifiers;
-        if mods.contains(Modifiers::COMPOSITOR) {
-            mods.remove(Modifiers::COMPOSITOR);
-            mods.insert(mod_key.to_modifiers());
-        }
-
-        rv.insert(mods);
-    }
-
-    rv
-}
-
-pub fn mods_with_mouse_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifiers> {
-    mods_with_binds(
-        mod_key,
-        binds,
-        &[
-            Trigger::MouseLeft,
-            Trigger::MouseRight,
-            Trigger::MouseMiddle,
-            Trigger::MouseBack,
-            Trigger::MouseForward,
-        ],
-    )
-}
-
-pub fn mods_with_wheel_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifiers> {
-    mods_with_binds(
-        mod_key,
-        binds,
-        &[
-            Trigger::WheelScrollUp,
-            Trigger::WheelScrollDown,
-            Trigger::WheelScrollLeft,
-            Trigger::WheelScrollRight,
-        ],
-    )
-}
-
-pub fn mods_with_finger_scroll_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifiers> {
-    mods_with_binds(
-        mod_key,
-        binds,
-        &[
-            Trigger::TouchpadScrollUp,
-            Trigger::TouchpadScrollDown,
-            Trigger::TouchpadScrollLeft,
-            Trigger::TouchpadScrollRight,
-        ],
-    )
-}
-
-pub fn mods_with_tablet_stylus_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifiers> {
-    mods_with_binds(
-        mod_key,
-        binds,
-        &[
-            Trigger::TabletStylusButton1,
-            Trigger::TabletStylusButton2,
-            Trigger::TabletStylusButton3,
-        ],
-    )
 }

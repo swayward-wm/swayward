@@ -1,7 +1,7 @@
 use super::*;
 
 impl State {
-    pub(super) fn do_mru_action(&mut self, action: Action) -> Option<Action> {
+    pub(super) fn do_mru_action(&mut self, action: Action) {
         match action {
             Action::MruConfirm => {
                 self.confirm_mru();
@@ -87,8 +87,7 @@ impl State {
                     self.swayward.queue_redraw_mru_output();
                 }
             }
-            action => return Some(action),
+            _ => error!(?action, "misrouted action"),
         }
-        None
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
 
 impl State {
-    pub(super) fn do_monitor_action(&mut self, action: Action) -> Option<Action> {
+    pub(super) fn do_monitor_action(&mut self, action: Action) {
         match action {
             Action::MoveColumnLeftOrToMonitorLeft => {
                 if self.swayward.screenshot_ui.is_open() {
@@ -460,8 +460,7 @@ impl State {
                     }
                 }
             }
-            action => return Some(action),
+            _ => error!(?action, "misrouted action"),
         }
-        None
     }
 }

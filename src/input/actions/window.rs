@@ -1,7 +1,7 @@
 use super::*;
 
 impl State {
-    pub(super) fn do_window_action(&mut self, action: Action) -> Option<Action> {
+    pub(super) fn do_window_action(&mut self, action: Action) {
         match action {
             Action::ToggleKeyboardShortcutsInhibit => {
                 if let Some(inhibitor) =
@@ -140,8 +140,7 @@ impl State {
                     }
                 }
             }
-            action => return Some(action),
+            _ => error!(?action, "misrouted action"),
         }
-        None
     }
 }

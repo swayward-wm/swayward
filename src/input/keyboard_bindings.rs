@@ -47,7 +47,7 @@ pub(super) fn should_intercept_key<'a>(
     suppressed_keys: &mut HashSet<Keycode>,
     held_release_bind: &mut Option<Bind>,
     pending_protocol_release_binds: &mut HashMap<Keycode, Bind>,
-    bindings: impl IntoIterator<Item = &'a Bind> + Clone,
+    bindings: impl IntoIterator<Item = &'a Bind, IntoIter: Clone>,
     event: KeyEventContext<'_>,
     pressed: bool,
     screenshot_ui: &ScreenshotUi,
@@ -61,25 +61,19 @@ pub(super) fn should_intercept_key<'a>(
     } = event;
 
     if !pressed {
-        if let Some(bind) = pending_protocol_release_binds.remove(&key_code) {
-            suppressed_keys.remove(&key_code);
-            return FilterResult::Intercept(Some(bind));
+        let release = pending_protocol_release_binds
+            .remove(&key_code)
+            .or_else(|| held_release_bind.take());
+        if suppressed_keys.remove(&key_code) || release.is_some() {
+            return FilterResult::Intercept(release);
         }
+        return FilterResult::Forward;
     }
 
-    let bindings = bindings.into_iter().collect::<Vec<_>>();
-    let release_bind = pressed
-        .then(|| {
-            find_bind(
-                bindings.iter().copied().filter(|bind| bind.release),
-                event,
-                policy,
-            )
-        })
-        .flatten();
-
+    let bindings = bindings.into_iter();
+    let release_bind = find_bind(bindings.clone().filter(|bind| bind.release), event, policy);
     let mut protocol_release_armed = false;
-    let release_bind = match release_bind {
+    *held_release_bind = match release_bind {
         Some(bind) if is_protocol_release_bind(&bind) => {
             pending_protocol_release_binds.insert(key_code, bind);
             protocol_release_armed = true;
@@ -88,22 +82,8 @@ pub(super) fn should_intercept_key<'a>(
         other => other,
     };
 
-    if held_release_bind.as_ref() != release_bind.as_ref() {
-        if !pressed {
-            suppressed_keys.remove(&key_code);
-            return FilterResult::Intercept(held_release_bind.take());
-        }
-        *held_release_bind = None;
-    }
-    if pressed && release_bind.is_some() {
-        *held_release_bind = release_bind;
-    }
-
-    let mut final_bind = find_bind(
-        bindings.iter().copied().filter(|bind| !bind.release),
-        event,
-        policy,
-    );
+    let mut final_bind = hardcoded_press_bind(event.modified, policy.disable_power_key_handling)
+        .or_else(|| find_bind(bindings.filter(|bind| !bind.release), event, policy));
 
     // Allow only a subset of compositor actions while the screenshot UI is open, since the user
     // cannot see the screen.
@@ -143,26 +123,57 @@ pub(super) fn should_intercept_key<'a>(
         }
     }
 
-    match (final_bind, pressed) {
-        (Some(bind), true) => {
-            if policy.inhibited && bind.allow_inhibiting {
-                FilterResult::Forward
-            } else {
-                suppressed_keys.insert(key_code);
-                FilterResult::Intercept(Some(bind))
-            }
+    match final_bind {
+        Some(bind) if policy.inhibited && bind.allow_inhibiting => FilterResult::Forward,
+        Some(bind) => {
+            suppressed_keys.insert(key_code);
+            FilterResult::Intercept(Some(bind))
         }
-        (_, false) if suppressed_keys.remove(&key_code) => FilterResult::Intercept(None),
-        (_, false) => FilterResult::Forward,
-        (None, true) if held_release_bind.is_some() || protocol_release_armed => {
+        None if held_release_bind.is_some() || protocol_release_armed => {
             suppressed_keys.insert(key_code);
             FilterResult::Intercept(None)
         }
-        (None, true) => FilterResult::Forward,
+        None => FilterResult::Forward,
     }
 }
 
-pub(super) fn find_bind<'a>(
+fn hardcoded_press_bind(modified: Keysym, disable_power_key_handling: bool) -> Option<Bind> {
+    use keysyms::*;
+
+    let action = match modified.raw() {
+        modified if (KEY_XF86Switch_VT_1..=KEY_XF86Switch_VT_12).contains(&modified) => {
+            let vt = (modified - KEY_XF86Switch_VT_1 + 1) as i32;
+            Some(Action::ChangeVt(vt))
+        }
+        key if key == KEY_XF86PowerOff && !disable_power_key_handling => Some(Action::Suspend),
+        _ => None,
+    }?;
+
+    Some(Bind {
+        key: Key {
+            // Not entirely correct but it doesn't matter in how we currently use it.
+            trigger: Trigger::Keysym(modified),
+            modifiers: Modifiers::empty(),
+        },
+        action,
+        mouse_regions: MouseRegions::empty(),
+        input_device: "*".into(),
+        group: None,
+        release: false,
+        repeat: false,
+        cooldown: None,
+        allow_when_locked: false,
+        // In a worst-case scenario, the user has no way to unlock the compositor and a
+        // misbehaving client has a keyboard shortcuts inhibitor, "jailing" the user.
+        // The user must always be able to change VTs to recover from such a situation.
+        // It also makes no sense to inhibit the default power key handling.
+        // Hardcoded binds must never be inhibited.
+        allow_inhibiting: false,
+        hotkey_overlay_title: None,
+    })
+}
+
+fn find_bind<'a>(
     bindings: impl IntoIterator<Item = &'a Bind> + Clone,
     event: KeyEventContext<'_>,
     policy: BindingPolicy,
@@ -181,7 +192,7 @@ pub(super) fn find_bind<'a>(
         mod_key,
         locked,
         inhibited,
-        disable_power_key_handling,
+        ..
     } = policy;
     let context = BindingContext {
         input_device,
@@ -189,42 +200,6 @@ pub(super) fn find_bind<'a>(
         locked,
         inhibited,
     };
-    use keysyms::*;
-
-    // Handle hardcoded binds.
-    let hardcoded_action = match modified.raw() {
-        modified if (KEY_XF86Switch_VT_1..=KEY_XF86Switch_VT_12).contains(&modified) => {
-            let vt = (modified - KEY_XF86Switch_VT_1 + 1) as i32;
-            Some(Action::ChangeVt(vt))
-        }
-        key if key == KEY_XF86PowerOff && !disable_power_key_handling => Some(Action::Suspend),
-        _ => None,
-    };
-
-    if let Some(action) = hardcoded_action {
-        return Some(Bind {
-            key: Key {
-                // Not entirely correct but it doesn't matter in how we currently use it.
-                trigger: Trigger::Keysym(modified),
-                modifiers: Modifiers::empty(),
-            },
-            action,
-            mouse_regions: MouseRegions::empty(),
-            input_device: "*".into(),
-            group: None,
-            release: false,
-            repeat: true,
-            cooldown: None,
-            allow_when_locked: false,
-            // In a worst-case scenario, the user has no way to unlock the compositor and a
-            // misbehaving client has a keyboard shortcuts inhibitor, "jailing" the user.
-            // The user must always be able to change VTs to recover from such a situation.
-            // It also makes no sense to inhibit the default power key handling.
-            // Hardcoded binds must never be inhibited.
-            allow_inhibiting: false,
-            hotkey_overlay_title: None,
-        });
-    }
 
     let modified_bind = find_configured_bind_with_context(
         bindings.clone(),
@@ -265,7 +240,9 @@ pub(super) fn mouse_regions_match(
     click_region: MouseRegions,
     on_workspace: bool,
 ) -> bool {
-    click_region.intersects(configured) && (!on_workspace || configured.contains(click_region))
+    configured.is_empty()
+        || (click_region.intersects(configured)
+            && (!on_workspace || configured.contains(click_region)))
 }
 
 #[cfg(test)]
@@ -764,6 +741,66 @@ pub(super) fn grab_allows_hot_corner(grab: &(dyn PointerGrab<State> + 'static)) 
     true
 }
 
+/// Configured binds in priority order, using only the selected mode's table.
+pub(super) fn active_configured_binds<'a>(
+    config: &'a Config,
+    binding_mode: &str,
+    mru_open: bool,
+) -> impl Iterator<Item = &'a Bind> + Clone {
+    let mode_binds = config
+        .binding_modes
+        .iter()
+        .find(|mode| mode.name == binding_mode)
+        .into_iter()
+        .flat_map(|mode| &mode.binds.0);
+    let general_binds = (!mru_open && binding_mode == "default")
+        .then_some(&config.binds.0)
+        .into_iter()
+        .flatten();
+    let mru_binds = (config.recent_windows.on || mru_open)
+        .then_some(&config.recent_windows.binds)
+        .into_iter()
+        .flatten();
+    mode_binds.chain(general_binds).chain(mru_binds)
+}
+
+#[derive(Default)]
+pub(crate) struct PointerBindModifiers {
+    pub(crate) wheel: HashSet<Modifiers>,
+    pub(crate) finger_scroll: HashSet<Modifiers>,
+    pub(crate) stylus: HashSet<Modifiers>,
+}
+
+impl PointerBindModifiers {
+    pub(crate) fn new(config: &Config, mode: &str, mod_key: ModKey) -> Self {
+        let mut cache = Self::default();
+        // While MRU is open, axis handling bypasses the cache for its dynamic bindings.
+        for bind in active_configured_binds(config, mode, false) {
+            let modifiers = match bind.key.trigger {
+                Trigger::WheelScrollUp
+                | Trigger::WheelScrollDown
+                | Trigger::WheelScrollLeft
+                | Trigger::WheelScrollRight => &mut cache.wheel,
+                Trigger::TouchpadScrollUp
+                | Trigger::TouchpadScrollDown
+                | Trigger::TouchpadScrollLeft
+                | Trigger::TouchpadScrollRight => &mut cache.finger_scroll,
+                Trigger::TabletStylusButton1
+                | Trigger::TabletStylusButton2
+                | Trigger::TabletStylusButton3 => &mut cache.stylus,
+                _ => continue,
+            };
+            let mut mods = bind.key.modifiers;
+            if mods.contains(Modifiers::COMPOSITOR) {
+                mods.remove(Modifiers::COMPOSITOR);
+                mods.insert(mod_key.to_modifiers());
+            }
+            modifiers.insert(mods);
+        }
+        cache
+    }
+}
+
 /// Returns an iterator over bindings.
 ///
 /// Includes dynamically populated bindings like the MRU UI, GlobalShortcuts portal, and xx-hotkey.
@@ -776,29 +813,12 @@ pub(super) fn make_binds_iter<'a>(
     global_shortcuts: &'a crate::dbus::gnome_shell::GlobalShortcutsPortalBinds,
     mods: Modifiers,
 ) -> impl Iterator<Item = &'a Bind> + Clone {
-    // Figure out the binds to use depending on the active mode and whether the MRU is open.
-    let mode_binds = config
-        .binding_modes
-        .iter()
-        .find(|mode| mode.name == binding_mode)
-        .into_iter()
-        .flat_map(|mode| mode.binds.0.iter());
-    let general_binds =
-        (!mru.is_open() && binding_mode == "default").then_some(config.binds.0.iter());
-    let general_binds = general_binds.into_iter().flatten();
-
-    let mru_binds =
-        (config.recent_windows.on || mru.is_open()).then_some(config.recent_windows.binds.iter());
-    let mru_binds = mru_binds.into_iter().flatten();
-
+    let configured = active_configured_binds(config, binding_mode, mru.is_open());
     let mru_open_binds = mru.is_open().then(|| mru.opened_bindings(mods));
     let mru_open_binds = mru_open_binds.into_iter().flatten();
 
-    // General binds take precedence over the MRU binds, followed by client-requested binds.
-    let all_binds = mode_binds
-        .chain(general_binds)
-        .chain(mru_binds)
-        .chain(mru_open_binds);
+    // Client-requested binds have lower priority than all compositor binds.
+    let all_binds = configured.chain(mru_open_binds);
 
     #[cfg(feature = "dbus")]
     let all_binds = all_binds.chain(global_shortcuts.binds());

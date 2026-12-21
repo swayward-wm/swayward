@@ -855,7 +855,9 @@ fn map_time_marks_remain_globally_unique() {
                 app_id: Some(format!("^{app_id}$").parse().unwrap()),
                 ..Default::default()
             }],
-            sway_for_window_commands: vec!["mark --add shared".into()],
+            sway_for_window_commands: vec![swayward_config::SwayForWindowCommand(
+                "mark --add shared".into(),
+            )],
             ..Default::default()
         });
     }

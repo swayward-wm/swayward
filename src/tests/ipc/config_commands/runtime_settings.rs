@@ -122,10 +122,7 @@ fn reloaded_gap_defaults_do_not_change_an_existing_workspace() {
     );
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 

@@ -27,7 +27,7 @@ impl State {
         modifiers: Modifiers,
         mod_key: ModKey,
         input_device: &str,
-        check_region: bool,
+        eligibility: &PointerBindEligibility,
     ) -> (Option<Bind>, Option<Bind>) {
         let (negative, positive) = triggers;
         let config = self.swayward.config.borrow();
@@ -39,23 +39,20 @@ impl State {
             #[cfg(feature = "dbus")]
             &self.swayward.global_shortcuts_portal_binds,
             modifiers,
-        );
+        )
+        .filter(|bind| eligibility.matches_region(bind));
         let negative = find_configured_bind_for_device(
             bindings.clone(),
             mod_key,
             negative,
             mods,
             input_device,
-        );
+        )
+        .filter(|bind| eligibility.allows_in_screenshot(bind));
         let positive =
-            find_configured_bind_for_device(bindings, mod_key, positive, mods, input_device);
-        drop(config);
-        let filter = |bind: &Bind| {
-            (!check_region || self.mouse_bind_matches_region(bind))
-                && (!self.swayward.screenshot_ui.is_open()
-                    || allowed_during_screenshot(&bind.action))
-        };
-        (negative.filter(filter), positive.filter(filter))
+            find_configured_bind_for_device(bindings, mod_key, positive, mods, input_device)
+                .filter(|bind| eligibility.allows_in_screenshot(bind));
+        (negative, positive)
     }
 
     pub(super) fn fire_axis_ticks(

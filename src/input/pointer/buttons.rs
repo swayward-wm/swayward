@@ -42,32 +42,50 @@ pub(super) enum PressIntent {
     None,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn classify_press(
-    button: Option<MouseButton>,
-    policy: DragPolicy,
-    is_tiling: bool,
-    in_floating_group: bool,
-    fullscreen: bool,
-    on_titlebar: bool,
-    overview: bool,
-    grabbed: bool,
-    tiling_drag: bool,
-    tiling_drag_threshold: f64,
-    border_resize: Option<(Point<f64, Logical>, ResizeEdge)>,
-) -> PressIntent {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PressTarget {
+    Tiled,
+    Floating,
+    FloatingGroupChild,
+}
+
+pub(super) struct PressContext {
+    pub(super) button: Option<MouseButton>,
+    pub(super) policy: DragPolicy,
+    pub(super) target: PressTarget,
+    pub(super) fullscreen: bool,
+    pub(super) on_titlebar: bool,
+    pub(super) overview: bool,
+    pub(super) grabbed: bool,
+    pub(super) tiling_drag: bool,
+    pub(super) tiling_drag_threshold: f64,
+    pub(super) border_resize: Option<(Point<f64, Logical>, ResizeEdge)>,
+}
+
+pub(super) fn classify_press(context: PressContext) -> PressIntent {
+    let PressContext {
+        button,
+        policy,
+        target,
+        fullscreen,
+        on_titlebar,
+        overview,
+        grabbed,
+        tiling_drag,
+        tiling_drag_threshold,
+        border_resize,
+    } = context;
+    let is_tiling = target == PressTarget::Tiled;
+    let modifier_move = button == Some(policy.move_button) && policy.mod_down;
+    let titlebar_move = button == Some(MouseButton::Left) && on_titlebar;
     // Sway gates tiled modifier and titlebar drags independently of floating
-    // moves (`sway/input/seatop_default.c:490-500`).
+    // moves. A titlebar drag within a floating group moves the whole group
+    // (sway/input/seatop_default.c:459-463,490-500).
     let regular_move = !fullscreen
-        && if is_tiling {
-            tiling_drag
-                && ((button == Some(policy.move_button) && policy.mod_down)
-                    || (button == Some(MouseButton::Left) && on_titlebar))
-        } else {
-            // A view in a floating group moves the group from a modifier drag
-            // or a titlebar drag (`sway/input/seatop_default.c:459-463`).
-            (button == Some(policy.move_button) && policy.mod_down)
-                || (in_floating_group && button == Some(MouseButton::Left) && on_titlebar)
+        && match target {
+            PressTarget::Tiled => tiling_drag && (modifier_move || titlebar_move),
+            PressTarget::Floating => modifier_move,
+            PressTarget::FloatingGroupChild => modifier_move || titlebar_move,
         };
 
     // Sway resizes from a border on a plain left press, tiled before any
@@ -78,7 +96,7 @@ pub(super) fn classify_press(
     if !overview
         && button == Some(MouseButton::Left)
         && !grabbed
-        && (is_tiling || in_floating_group || !regular_move)
+        && (target != PressTarget::Floating || !regular_move)
     {
         if let Some((location, edges)) = border_resize {
             return PressIntent::BorderResize(location, edges);
@@ -138,6 +156,9 @@ impl State {
             MouseButton::Forward => Trigger::MouseForward,
             _ => return None,
         };
+        let pointer = self.swayward.seat.get_pointer().unwrap();
+        let contents = self.swayward.contents_under(pointer.current_location());
+        let eligibility = self.pointer_bind_eligibility(&contents);
         let config = self.swayward.config.borrow();
         let bindings = make_binds_iter(
             &config,
@@ -147,32 +168,25 @@ impl State {
             #[cfg(feature = "dbus")]
             &self.swayward.global_shortcuts_portal_binds,
             modifiers,
-        );
+        )
+        .filter(|bind| eligibility.matches_region(bind));
         let release = find_configured_bind_for_device(
             bindings.clone().filter(|bind| bind.release),
             mod_key,
             trigger,
             mods,
             input_device,
-        );
+        )
+        .filter(|bind| eligibility.allows_in_screenshot(bind));
         let press = find_configured_bind_for_device(
             bindings.filter(|bind| !bind.release),
             mod_key,
             trigger,
             mods,
             input_device,
-        );
+        )
+        .filter(|bind| eligibility.allows_in_screenshot(bind));
         drop(config);
-        let release = release.filter(|bind| {
-            self.mouse_bind_matches_region(bind)
-                && (!self.swayward.screenshot_ui.is_open()
-                    || allowed_during_screenshot(&bind.action))
-        });
-        let press = press.filter(|bind| {
-            self.mouse_bind_matches_region(bind)
-                && (!self.swayward.screenshot_ui.is_open()
-                    || allowed_during_screenshot(&bind.action))
-        });
         if let Some(release) = release {
             self.swayward
                 .held_release_buttons
@@ -194,55 +208,33 @@ mod tests {
             resize_button: MouseButton::Right,
         };
         let border = (Point::from((1., 2.)), ResizeEdge::LEFT);
-        assert!(matches!(
-            classify_press(
-                Some(MouseButton::Left),
+        let press = |button, target, border_resize| {
+            classify_press(PressContext {
+                button: Some(button),
                 policy,
-                true,
-                false,
-                false,
-                false,
-                false,
-                false,
-                true,
-                8.,
-                Some(border),
-            ),
+                target,
+                fullscreen: false,
+                on_titlebar: false,
+                overview: false,
+                grabbed: false,
+                tiling_drag: true,
+                tiling_drag_threshold: 8.,
+                border_resize,
+            })
+        };
+        assert!(matches!(
+            press(MouseButton::Left, PressTarget::Tiled, Some(border)),
             PressIntent::BorderResize(_, ResizeEdge::LEFT)
         ));
         assert_eq!(
-            classify_press(
-                Some(MouseButton::Left),
-                policy,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                true,
-                8.,
-                Some(border),
-            ),
+            press(MouseButton::Left, PressTarget::Floating, Some(border)),
             PressIntent::Move {
                 tiling: false,
                 threshold: 0.,
             }
         );
         assert_eq!(
-            classify_press(
-                Some(MouseButton::Right),
-                policy,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                true,
-                8.,
-                None,
-            ),
+            press(MouseButton::Right, PressTarget::Floating, None),
             PressIntent::CornerResize
         );
     }
@@ -265,19 +257,18 @@ mod tests {
         };
         let border = (Point::from((1., 2.)), ResizeEdge::RIGHT);
         let press = |button, policy, on_titlebar, tiling_drag, border| {
-            classify_press(
-                Some(button),
+            classify_press(PressContext {
+                button: Some(button),
                 policy,
-                false,
-                true,
-                false,
+                target: PressTarget::FloatingGroupChild,
+                fullscreen: false,
                 on_titlebar,
-                false,
-                false,
+                overview: false,
+                grabbed: false,
                 tiling_drag,
-                8.,
-                border,
-            )
+                tiling_drag_threshold: 8.,
+                border_resize: border,
+            })
         };
         let group_move = PressIntent::Move {
             tiling: false,

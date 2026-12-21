@@ -154,10 +154,7 @@ fn output_runtime_commands_apply_named_state_and_wildcard_fanout() {
     fixture.add_named_output_at("right".into(), (1024, 768), Some((800, 0)));
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["output"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["output"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -355,10 +352,7 @@ fn output_power_commands_update_get_outputs_state() {
     let mut stream = UnixStream::connect(&socket).unwrap();
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["output"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["output"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -486,10 +480,10 @@ fn lock_power_idle_and_hotplug_have_bounded_workspace_window_events() {
 
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace","window","tick"]"#,
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace","window","tick"]"#)
+                .unwrap(),
+        )
         .unwrap();
     let ((_, _), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -648,10 +642,7 @@ fn an_ipc_event_burst_does_not_delay_session_lock_confirmation() {
     fixture.add_output(1, (800, 600));
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -730,10 +721,7 @@ fn disabling_an_output_that_repositions_another_emits_one_output_event() {
     fixture.niri_state().refresh_ipc_outputs();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["output"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["output"]"#).unwrap())
         .unwrap();
     let ((_, _), mut remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());

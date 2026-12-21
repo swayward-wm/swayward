@@ -291,8 +291,9 @@ fn focus_wrapping_maps_exact_modes_and_refuses_unknown_modes() {
         ("focus_wrapping", "FoRcE", Some("force")),
         ("focus_wrapping", "no", Some("no")),
         ("focus_wrapping", "WoRkSpAcE", Some("workspace")),
-        ("focus_wrapping", "toggle", None),
-        ("focus_wrapping", "false", None),
+        ("focus_wrapping", "toggle", Some("no")),
+        ("focus_wrapping", "false", Some("no")),
+        ("focus_wrapping", "maybe", None),
     ] {
         let fixture = fixture_path(format!(
             "swayward-modern-focus-wrapping-{}-{value}.conf",

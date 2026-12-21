@@ -874,10 +874,10 @@ category = "accepted"
 source = "shared; `commands/smart_borders.c`"
 probe = "smart_borders on"
 parser = "accept"
-execution = "partial"
+execution = "complete"
 state = "`Config.layout.smart_borders`; `layout.update_config`"
-classification = "partial: accepts the KDL `no-gaps` alias; criteria execution matches sway's once-per-match behavior"
-cost = "small"
+classification = "implemented, including sway's exact no_gaps spelling and criteria execution once per match"
+cost = "done"
 
 [[command]]
 name = "smart_gaps"

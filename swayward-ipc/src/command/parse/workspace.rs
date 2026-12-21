@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn parse_rename(args: &[&str]) -> Result<Command, String> {
+pub(super) fn parse_rename(args: &[&str]) -> Result<Command, ParseError> {
     const SYNTAX: &str =
         "Expected 'rename workspace <old_name> to <new_name>' or 'rename workspace to <new_name>'";
     checkarg(args.len(), "rename", Expected::AtLeast(3))?;
@@ -44,7 +44,7 @@ pub(super) fn parse_rename(args: &[&str]) -> Result<Command, String> {
     })
 }
 
-pub(super) fn parse_swap(args: &[&str]) -> Result<Command, String> {
+pub(super) fn parse_swap(args: &[&str]) -> Result<Command, ParseError> {
     const SYNTAX: &str = "Expected 'swap container with id|con_id|mark <arg>'";
     let [container, with, kind, value @ ..] = args else {
         return Err(SYNTAX.into());
@@ -57,7 +57,7 @@ pub(super) fn parse_swap(args: &[&str]) -> Result<Command, String> {
     }
     let value = join_words(value);
     let target = if kind.eq_ignore_ascii_case("id") {
-        return Err(SWAP_ID.into());
+        return Err(ParseError::unimplemented(SWAP_ID));
     } else if kind.eq_ignore_ascii_case("con_id") {
         SwapTarget::ConId(value)
     } else if kind.eq_ignore_ascii_case("mark") {
@@ -68,7 +68,7 @@ pub(super) fn parse_swap(args: &[&str]) -> Result<Command, String> {
     Ok(Command::Swap(target))
 }
 
-pub(super) fn parse_workspace_command(args: &[&str]) -> Result<Command, String> {
+pub(super) fn parse_workspace_command(args: &[&str]) -> Result<Command, ParseError> {
     // Sway scans for `output` and `gaps` independently and lets `output` win
     // when both appear (`sway/sway/commands/workspace.c:127-148`).
     if let Some(index) = args
@@ -99,8 +99,8 @@ pub(super) fn parse_workspace_command(args: &[&str]) -> Result<Command, String> 
         }
         _ => (true, args),
     };
-    parse_workspace(args).map(|target| Command::Workspace {
-        target,
+    Ok(Command::Workspace {
+        target: parse_workspace(args)?,
         auto_back_and_forth,
     })
 }
@@ -111,7 +111,7 @@ pub(super) fn parse_workspace_command(args: &[&str]) -> Result<Command, String> 
 /// in every rejection (`sway/sway/commands/workspace.c:57-117`). The amount here
 /// takes no `px` suffix: sway's workspace-gaps parser rejects any trailing text,
 /// unlike `cmd_gaps` (`sway/sway/commands/workspace.c:76-80`).
-pub(super) fn parse_workspace_gaps(args: &[&str], index: usize) -> Result<Command, String> {
+pub(super) fn parse_workspace_gaps(args: &[&str], index: usize) -> Result<Command, ParseError> {
     const EXPECTED: &str = "Expected 'workspace <name> gaps \
          inner|outer|horizontal|vertical|top|right|bottom|left <px>'";
     if index == 0 {

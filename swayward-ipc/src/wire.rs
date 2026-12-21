@@ -18,6 +18,9 @@ pub const MAGIC: &[u8; 6] = b"i3-ipc";
 pub const HEADER_SIZE: usize = 14;
 /// Largest IPC payload accepted from a peer.
 pub const MAX_PAYLOAD_SIZE: u32 = 16 * 1024 * 1024;
+/// Bit sway sets in an event frame's type, which numbers events separately
+/// from requests (`sway/include/ipc.h:27-38`).
+pub const EVENT_BIT: u32 = 1 << 31;
 /// Internal frame-sized marker used to wake and close a server connection.
 ///
 /// This marker is not part of sway's IPC protocol and [`decode_header`] rejects it.
@@ -57,41 +60,74 @@ impl fmt::Display for WireError {
 impl Error for WireError {}
 
 /// Encodes a request frame for a known [`MessageType`].
-pub fn encode(msg_type: MessageType, payload: &str) -> Vec<u8> {
+///
+/// Every encoder rejects a payload whose length the u32 wire field cannot
+/// represent rather than truncating it, which would frame a short header over
+/// a long body and desynchronise the stream.
+pub fn encode(msg_type: MessageType, payload: &str) -> Result<Vec<u8>, WireError> {
     encode_raw(msg_type as u32, payload)
 }
 
 /// Encodes a frame with an uninterpreted numeric message or event type.
-pub fn encode_raw(msg_type: u32, payload: &str) -> Vec<u8> {
+pub fn encode_raw(msg_type: u32, payload: &str) -> Result<Vec<u8>, WireError> {
     encode_raw_bytes(msg_type, payload.as_bytes())
 }
 
-pub fn encode_raw_bytes(msg_type: u32, payload: &[u8]) -> Vec<u8> {
-    encode_raw_with_length(msg_type, payload, payload.len() as u32)
-}
-
-/// Encodes an externally supplied payload, rejecting one whose length the u32
-/// wire field cannot represent instead of truncating it.
-pub fn checked_encode(msg_type: MessageType, payload: &str) -> Result<Vec<u8>, WireError> {
+pub fn encode_raw_bytes(msg_type: u32, payload: &[u8]) -> Result<Vec<u8>, WireError> {
     let len = checked_payload_length(payload.len())?;
-    Ok(encode_raw_with_length(
-        msg_type as u32,
-        payload.as_bytes(),
-        len,
-    ))
+    let mut buf = Vec::with_capacity(HEADER_SIZE + payload.len());
+    buf.extend_from_slice(MAGIC);
+    buf.extend_from_slice(&len.to_ne_bytes());
+    buf.extend_from_slice(&msg_type.to_ne_bytes());
+    buf.extend_from_slice(payload);
+    Ok(buf)
 }
 
 fn checked_payload_length(len: usize) -> Result<u32, WireError> {
     len.try_into().map_err(|_| WireError::PayloadTooLong(len))
 }
 
-fn encode_raw_with_length(msg_type: u32, payload: &[u8], len: u32) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(HEADER_SIZE + payload.len());
-    buf.extend_from_slice(MAGIC);
-    buf.extend_from_slice(&len.to_ne_bytes());
-    buf.extend_from_slice(&msg_type.to_ne_bytes());
-    buf.extend_from_slice(payload);
-    buf
+/// The event types sway subscribes a client to (`sway/include/ipc.h:27-38`).
+///
+/// These are numbered separately from [`MessageType`], so an event frame's
+/// type is this enum's discriminant with [`EVENT_BIT`] set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum EventType {
+    Workspace = 0,
+    Output = 1,
+    Mode = 2,
+    Window = 3,
+    BarconfigUpdate = 4,
+    Binding = 5,
+    Shutdown = 6,
+    Tick = 7,
+    BarStateUpdate = 20,
+    Input = 21,
+}
+
+impl EventType {
+    /// The event this frame type names, whether or not [`EVENT_BIT`] is set.
+    pub fn from_frame_type(raw_type: u32) -> Option<Self> {
+        Some(match raw_type & !EVENT_BIT {
+            0 => Self::Workspace,
+            1 => Self::Output,
+            2 => Self::Mode,
+            3 => Self::Window,
+            4 => Self::BarconfigUpdate,
+            5 => Self::Binding,
+            6 => Self::Shutdown,
+            7 => Self::Tick,
+            20 => Self::BarStateUpdate,
+            21 => Self::Input,
+            _ => return None,
+        })
+    }
+
+    /// The frame type an event of this kind is sent with.
+    pub fn frame_type(self) -> u32 {
+        self as u32 | EVENT_BIT
+    }
 }
 
 /// Decodes a header without interpreting the type.
@@ -149,6 +185,27 @@ mod tests {
     }
 
     #[test]
+    fn event_types_round_trip_through_their_frame_type() {
+        for event in [
+            EventType::Workspace,
+            EventType::Output,
+            EventType::Mode,
+            EventType::Window,
+            EventType::BarconfigUpdate,
+            EventType::Binding,
+            EventType::Shutdown,
+            EventType::Tick,
+            EventType::BarStateUpdate,
+            EventType::Input,
+        ] {
+            assert_eq!(EventType::from_frame_type(event.frame_type()), Some(event));
+            assert_eq!(EventType::from_frame_type(event as u32), Some(event));
+        }
+        assert_eq!(EventType::from_frame_type(8), None);
+        assert_eq!(EventType::from_frame_type(EVENT_BIT | 22), None);
+    }
+
+    #[test]
     fn magic_is_six_bytes_no_nul() {
         assert_eq!(MAGIC.len(), 6);
         assert_eq!(MAGIC, b"i3-ipc");
@@ -157,7 +214,7 @@ mod tests {
     #[test]
     fn header_round_trips() {
         let payload = r#"{"success":true}"#;
-        let buf = encode(MessageType::RunCommand, payload);
+        let buf = encode(MessageType::RunCommand, payload).unwrap();
         assert_eq!(&buf[..6], b"i3-ipc");
         assert_eq!(&buf[6..10], &(payload.len() as u32).to_ne_bytes());
         assert_eq!(
@@ -174,7 +231,7 @@ mod tests {
     #[test]
     fn event_header_sets_high_bit_and_keeps_byte_length() {
         let payload = r#"{"change":"reload"}"#;
-        let buf = encode_raw(1 << 31, payload);
+        let buf = encode_raw(1 << 31, payload).unwrap();
         assert_eq!(&buf[..6], MAGIC);
         assert_eq!(&buf[6..10], &(payload.len() as u32).to_ne_bytes());
         assert_eq!(&buf[10..14], &(1u32 << 31).to_ne_bytes());

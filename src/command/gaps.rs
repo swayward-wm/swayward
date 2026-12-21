@@ -1,12 +1,14 @@
+use swayward_ipc::command::{GapOperation, Sides};
+
 use super::HandlerResult;
 use crate::swayward::State;
 
 pub(super) fn update(
     state: &mut State,
     inner: bool,
-    sides: [bool; 4],
+    sides: Sides,
     all: bool,
-    operation: swayward_ipc::command::GapOperation,
+    operation: GapOperation,
     amount: i32,
 ) -> HandlerResult {
     // `configure_gaps` ends in `arrange_workspace` (sway/commands/gaps.c:112-137).
@@ -23,12 +25,7 @@ pub(super) fn update(
     Ok(None)
 }
 
-pub(super) fn defaults(
-    state: &mut State,
-    inner: bool,
-    sides: [bool; 4],
-    amount: i32,
-) -> HandlerResult {
+pub(super) fn defaults(state: &mut State, inner: bool, sides: Sides, amount: i32) -> HandlerResult {
     // Sway's two-argument form writes the GLOBAL DEFAULT that later
     // workspaces inherit, and does not touch any existing workspace
     // (`sway/sway/commands/gaps.c:48-91`). Live workspaces in swayward
@@ -44,12 +41,12 @@ pub(super) fn defaults(
             layout.gaps = f64::from(amount.max(0));
         } else {
             let outer = &mut layout.outer_gaps;
-            for (selected, value) in sides.into_iter().zip([
-                &mut outer.left,
-                &mut outer.right,
-                &mut outer.top,
-                &mut outer.bottom,
-            ]) {
+            for (selected, value) in [
+                (sides.left(), &mut outer.left),
+                (sides.right(), &mut outer.right),
+                (sides.top(), &mut outer.top),
+                (sides.bottom(), &mut outer.bottom),
+            ] {
                 if selected {
                     *value = f64::from(amount);
                 }
@@ -80,7 +77,7 @@ pub(super) fn workspace(
     state: &mut State,
     name: String,
     inner: bool,
-    sides: [bool; 4],
+    sides: Sides,
     amount: i32,
 ) -> HandlerResult {
     // A per-workspace-name default. Sway stores it on the workspace CONFIG and
@@ -113,12 +110,12 @@ pub(super) fn workspace(
             layout.0.gaps = Some(swayward_config::FloatOrInt(f64::from(amount.max(0))));
         } else {
             let outer = layout.0.outer_gaps.get_or_insert_with(Default::default);
-            for (selected, value) in sides.into_iter().zip([
-                &mut outer.left,
-                &mut outer.right,
-                &mut outer.top,
-                &mut outer.bottom,
-            ]) {
+            for (selected, value) in [
+                (sides.left(), &mut outer.left),
+                (sides.right(), &mut outer.right),
+                (sides.top(), &mut outer.top),
+                (sides.bottom(), &mut outer.bottom),
+            ] {
                 if selected {
                     *value = Some(swayward_config::FloatOrInt(f64::from(amount)));
                 }

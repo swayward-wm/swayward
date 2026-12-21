@@ -50,29 +50,6 @@ EXAMPLES:
     swaywardmsg -t subscribe -m '[\"window\"]'
 ";
 
-/// Sway's message type names, matched case-insensitively as swaymsg does
-/// with strcasecmp (`sway/swaymsg/main.c:528-563`). swaymsg calls
-/// RUN_COMMAND `command`; `run_command` is accepted as well.
-fn message_type(name: &str) -> Option<MessageType> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "command" | "run_command" => MessageType::RunCommand,
-        "get_workspaces" => MessageType::GetWorkspaces,
-        "subscribe" => MessageType::Subscribe,
-        "get_outputs" => MessageType::GetOutputs,
-        "get_tree" => MessageType::GetTree,
-        "get_marks" => MessageType::GetMarks,
-        "get_bar_config" => MessageType::GetBarConfig,
-        "get_version" => MessageType::GetVersion,
-        "get_binding_modes" => MessageType::GetBindingModes,
-        "get_config" => MessageType::GetConfig,
-        "send_tick" => MessageType::SendTick,
-        "get_binding_state" => MessageType::GetBindingState,
-        "get_inputs" => MessageType::GetInputs,
-        "get_seats" => MessageType::GetSeats,
-        _ => return None,
-    })
-}
-
 #[derive(Debug, PartialEq)]
 struct Options {
     msg_type: MessageType,
@@ -206,7 +183,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, Pars
         }
     }
 
-    let msg_type = message_type(&kind).ok_or_else(|| ParseError {
+    let msg_type = MessageType::from_name(&kind).ok_or_else(|| ParseError {
         message: format!("unknown message type: {kind}"),
         quiet,
     })?;
@@ -575,7 +552,7 @@ mod tests {
         );
         for name in listed {
             assert!(
-                message_type(name).is_some(),
+                MessageType::from_name(name).is_some(),
                 "usage lists unknown type {name}"
             );
         }
@@ -583,10 +560,19 @@ mod tests {
 
     #[test]
     fn message_types_match_swaymsg_case_insensitively() {
-        assert_eq!(message_type("GET_TREE"), Some(MessageType::GetTree));
-        assert_eq!(message_type("Command"), Some(MessageType::RunCommand));
-        assert_eq!(message_type("run_command"), Some(MessageType::RunCommand));
-        assert_eq!(message_type("get_nothing"), None);
+        assert_eq!(
+            MessageType::from_name("GET_TREE"),
+            Some(MessageType::GetTree)
+        );
+        assert_eq!(
+            MessageType::from_name("Command"),
+            Some(MessageType::RunCommand)
+        );
+        assert_eq!(
+            MessageType::from_name("run_command"),
+            Some(MessageType::RunCommand)
+        );
+        assert_eq!(MessageType::from_name("get_nothing"), None);
     }
 
     #[test]

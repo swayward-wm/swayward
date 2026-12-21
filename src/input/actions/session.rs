@@ -4,7 +4,7 @@ use super::*;
 use crate::utils::get_monotonic_time;
 
 impl State {
-    pub(super) fn do_session_action(&mut self, action: Action) -> Option<Action> {
+    pub(super) fn do_session_action(&mut self, action: Action) {
         match action {
             Action::SwayCommand(command) => {
                 let _ = crate::command::execute(self, &command);
@@ -12,7 +12,7 @@ impl State {
             Action::Quit(skip_confirmation) => {
                 if !skip_confirmation && self.swayward.exit_confirm_dialog.show() {
                     self.swayward.queue_redraw_all();
-                    return None;
+                    return;
                 }
 
                 info!("quitting as requested");
@@ -42,7 +42,7 @@ impl State {
                             "attempted to activate global shortcut {action} \
                              but gnome_shell is missing"
                         );
-                        return None;
+                        return;
                     };
                     let time = InputTime::from_millis(get_monotonic_time().as_millis() as u32);
                     shell.activate_action(action, time, &mut self.swayward.activation_state);
@@ -58,7 +58,7 @@ impl State {
                             "attempted to deactivate global shortcut {action} \
                              but gnome_shell is missing"
                         );
-                        return None;
+                        return;
                     };
                     let time = InputTime::from_millis(get_monotonic_time().as_millis() as u32);
                     shell.deactivate_action(action, time, &mut self.swayward.activation_state);
@@ -104,8 +104,7 @@ impl State {
                     self.swayward.do_screen_transition(renderer, delay_ms);
                 });
             }
-            action => return Some(action),
+            _ => error!(?action, "misrouted action"),
         }
-        None
     }
 }

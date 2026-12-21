@@ -1,7 +1,7 @@
 use super::*;
 
 impl State {
-    pub(super) fn do_tree_action(&mut self, action: Action) -> Option<Action> {
+    pub(super) fn do_tree_action(&mut self, action: Action) {
         match action {
             Action::FocusWindowInColumn(index) => {
                 self.swayward.layout.focus_window_in_parent(index);
@@ -30,7 +30,7 @@ impl State {
             Action::SwitchLayout(action) => {
                 let Some(keyboard) = &self.swayward.seat.get_keyboard() else {
                     warn!("cannot switch layout: the seat has no keyboard");
-                    return None;
+                    return;
                 };
                 keyboard.with_xkb_state(self, |mut state| match action {
                     LayoutSwitchTarget::Next => state.cycle_next_layout(),
@@ -349,8 +349,7 @@ impl State {
                     self.swayward.queue_redraw_all();
                 }
             }
-            action => return Some(action),
+            _ => error!(?action, "misrouted action"),
         }
-        None
     }
 }

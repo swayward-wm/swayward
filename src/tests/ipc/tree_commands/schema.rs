@@ -236,10 +236,9 @@ fn live_workspace_output_and_marks_match_sway() {
     assert_eq!(outputs[0]["name"], output_name);
 
     stream
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::RunCommand,
-            "mark fixture-mark",
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::RunCommand, "mark fixture-mark").unwrap(),
+        )
         .unwrap();
     let (_, outcome) = read_ipc_reply(&mut f, &mut stream);
     assert_eq!(

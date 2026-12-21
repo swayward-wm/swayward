@@ -3,10 +3,9 @@ fn run_command_returns_one_outcome_per_command_and_keeps_connection_alive() {
     let (mut fixture, socket) = ipc_fixture();
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::RunCommand,
-            "focus left; frobnicate",
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::RunCommand, "focus left; frobnicate").unwrap(),
+        )
         .unwrap();
 
     let (msg_type, payload) = read_ipc_reply(&mut fixture, &mut stream);
@@ -20,7 +19,7 @@ fn run_command_returns_one_outcome_per_command_and_keeps_connection_alive() {
     );
 
     stream
-        .write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, "nop"))
+        .write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, "nop").unwrap())
         .unwrap();
     let (_, payload) = read_ipc_reply(&mut fixture, &mut stream);
     assert_eq!(
@@ -47,10 +46,7 @@ fn mark_event_matches_captured_sway_schema() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -103,10 +99,7 @@ fn plain_mark_on_container_emits_clear_then_add_events() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -162,10 +155,7 @@ fn moving_a_mark_off_a_container_emits_the_containers_unmark_event() {
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -219,10 +209,7 @@ fn close_event_matches_captured_sway_schema_before_removal() {
     fixture.niri_state().ipc_refresh_layout();
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["window"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["window"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -258,10 +245,7 @@ fn marks_round_trip_through_commands_get_marks_and_tree() {
 
     let mut stream = UnixStream::connect(&socket).unwrap();
     stream
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::RunCommand,
-            "mark testmark",
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, "mark testmark").unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut stream);
     assert_eq!(
@@ -270,7 +254,7 @@ fn marks_round_trip_through_commands_get_marks_and_tree() {
     );
 
     stream
-        .write_all(&swayward_ipc::wire::encode(MessageType::GetMarks, ""))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetMarks, "").unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut stream);
     assert_eq!(
@@ -293,10 +277,13 @@ fn marks_round_trip_through_commands_get_marks_and_tree() {
 
     let mut stream = UnixStream::connect(&socket).unwrap();
     stream
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::RunCommand,
-            "mark --add second, mark --add --toggle testmark; [con_mark=second] unmark",
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(
+                MessageType::RunCommand,
+                "mark --add second, mark --add --toggle testmark; [con_mark=second] unmark",
+            )
+            .unwrap(),
+        )
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut stream);
     assert!(serde_json::from_str::<Vec<Value>>(&reply)
@@ -304,7 +291,7 @@ fn marks_round_trip_through_commands_get_marks_and_tree() {
         .iter()
         .all(|outcome| outcome["success"] == true));
     stream
-        .write_all(&swayward_ipc::wire::encode(MessageType::GetMarks, ""))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetMarks, "").unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut stream);
     assert_eq!(
@@ -343,10 +330,7 @@ fn get_marks_reports_container_marks_in_tree_order_like_sway() {
     let mut stream = UnixStream::connect(&socket).unwrap();
     let run = |fixture: &mut Fixture, stream: &mut UnixStream, command: &str| {
         stream
-            .write_all(&swayward_ipc::wire::encode(
-                MessageType::RunCommand,
-                command,
-            ))
+            .write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, command).unwrap())
             .unwrap();
         let (_, reply) = read_ipc_reply(fixture, stream);
         reply
@@ -376,7 +360,7 @@ fn get_marks_reports_container_marks_in_tree_order_like_sway() {
     run(&mut fixture, &mut stream, "mark alpha");
 
     stream
-        .write_all(&swayward_ipc::wire::encode(MessageType::GetMarks, ""))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetMarks, "").unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut stream);
     let marks: Vec<String> = serde_json::from_str(&reply).unwrap();

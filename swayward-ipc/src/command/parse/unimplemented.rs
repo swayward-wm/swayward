@@ -1,9 +1,12 @@
 //! Which parser rejections refuse a command that sway accepts.
 //!
 //! Every rule here names what sway accepts, so a misspelt command is never
-//! reported as merely unimplemented.
+//! reported as merely unimplemented. The rejections are built here, from the
+//! arguments, rather than classified afterwards from their text.
 
 use std::ops::RangeInclusive;
+
+use super::ParseError;
 
 pub(super) const URGENT_POLICY: &str =
     "urgent allow|deny requires client urgency-request policy support";
@@ -22,15 +25,11 @@ pub(super) const HIDE_EDGE_BORDERS_I3: &str =
 pub(super) const SWAP_ID: &str =
     "swap container with id is unsupported because X11 window IDs are unavailable";
 
-/// Sway commands swayward refuses whatever their arguments, with the fewest
-/// arguments sway's handler accepts: `sway/sway/commands/gesture.c:99-109`
-/// and `sway/sway/commands/client.c:79-82`.
-const COMMANDS: &[(&str, usize)] = &[
-    ("bindgesture", 2),
-    ("client.background", 0),
-    ("client.placeholder", 0),
-    ("unbindgesture", 1),
-];
+/// Sway commands swayward has no handler for at all, with the fewest
+/// arguments sway's own handler accepts. Both of these take any arguments and
+/// do nothing (`sway/sway/commands/client.c:79-82`). The gesture commands are
+/// in [`super::spec`] instead, because swayward's parser does reach them.
+const COMMANDS: &[(&str, usize)] = &[("client.background", 0), ("client.placeholder", 0)];
 
 const ONE: RangeInclusive<usize> = 1..=1;
 const AT_LEAST_ONE: RangeInclusive<usize> = 1..=usize::MAX;
@@ -124,76 +123,45 @@ const BIND_OPTIONS: &[&str] = &[
     "--whole-window",
 ];
 
-/// Whether the rejection `message` of the command `name` with arguments
-/// `rest` refuses something sway accepts. `name` is lowercase.
-pub(super) fn sway_accepts(name: &str, rest: &[&str], message: &str, input: &str) -> bool {
-    if let Some((_, min_args)) = COMMANDS.iter().find(|(command, _)| *command == name) {
-        return rest.len() >= *min_args;
-    }
-    if message == GESTURE_BINDINGS {
-        // A gesture binding nested in `mode`, after the mode name.
-        return rest.iter().enumerate().skip(1).any(|(index, word)| {
-            let word = word.to_ascii_lowercase();
-            COMMANDS.iter().any(|(command, min_args)| {
-                command.ends_with("gesture")
-                    && *command == word
-                    && rest.len().saturating_sub(index + 1) >= *min_args
-            })
-        });
-    }
-    if [
-        URGENT_POLICY,
-        BAR_CONFIGURATION,
-        BINDSWITCH_RELOAD,
-        ADAPTIVE_SYNC_TOGGLE,
-        CLIENT_COLOURS,
-        HIDE_EDGE_BORDERS_I3,
-        SWAP_ID,
-    ]
-    .contains(&message)
-    {
-        return true;
-    }
-    if name == "seat" {
-        return rest
+/// The rejection of a command name swayward has no handler for.
+///
+/// Sway has handlers for a few of these, so the refusal is a gap rather than
+/// a mistake when the arguments are ones sway's handler accepts.
+pub(super) fn unknown_command(args: &super::Args<'_>) -> ParseError {
+    let refused_outright = COMMANDS
+        .iter()
+        .find(|(command, _)| *command == args.lower)
+        .is_some_and(|(_, minimum)| args.rest.len() >= *minimum);
+    // Sway's `seat` handler dispatches on its second argument
+    // (`sway/sway/commands/seat.c:30-60`).
+    let seat = args.lower == "seat"
+        && args
+            .rest
             .get(1..)
-            .is_some_and(|args| subcommand_accepts(SEAT_SUBCOMMANDS, args));
-    }
-    if name == "input" && message == INPUT_SUBCOMMAND {
-        return rest
-            .get(1..)
-            .is_some_and(|args| subcommand_accepts(INPUT_SUBCOMMANDS, args));
-    }
-    if let Some(subcommand) = message
-        .strip_prefix("Invalid output subcommand: ")
-        .and_then(|rest| rest.strip_suffix('.'))
-    {
-        return name == "output"
-            && OUTPUT_SUBCOMMANDS.contains(&subcommand.to_ascii_lowercase().as_str());
-    }
-    // The binding parsers name the option they stopped at; this also covers
-    // a binding nested in `mode`.
-    if let Some((command, option)) = message
-        .strip_prefix("unsupported ")
-        .and_then(|rest| rest.split_once(" option "))
-    {
-        return matches!(command, "bindsym" | "bindcode" | "unbindsym" | "unbindcode")
-            && BIND_OPTIONS.contains(&option);
-    }
-    sway_accepts_criteria(message, input)
+            .is_some_and(|rest| subcommand_accepts(SEAT_SUBCOMMANDS, rest));
+    ParseError::unknown_command(format!("Unknown/invalid command '{}'", args.name))
+        .unimplemented_when(refused_outright || seat)
 }
 
-/// Whether `message` refuses an X11-only criterion in the first criteria
-/// block of `input` that sway would accept.
-pub(super) fn sway_accepts_criteria(message: &str, input: &str) -> bool {
-    message.starts_with("X11-only criterion ")
-        && input.find('[').is_some_and(|start| {
-            input.get(start..).is_some_and(|criteria| {
-                super::super::lexer::criteria_end(criteria)
-                    .and_then(|end| criteria.get(..=end))
-                    .is_some_and(crate::criteria::Criteria::sway_accepts_x11_only)
-            })
-        })
+/// The refusal of an `input` subcommand swayward has no handler for, which
+/// sway runs when it is one of its own with an argument count it accepts.
+pub(super) fn input_subcommand(rest: &[&str]) -> ParseError {
+    let accepted = rest
+        .get(1..)
+        .is_some_and(|args| subcommand_accepts(INPUT_SUBCOMMANDS, args));
+    ParseError::invalid(INPUT_SUBCOMMAND).unimplemented_when(accepted)
+}
+
+/// The refusal of an `output` subcommand swayward has no handler for.
+pub(super) fn output_subcommand(name: &str) -> ParseError {
+    ParseError::invalid(format!("Invalid output subcommand: {name}."))
+        .unimplemented_when(OUTPUT_SUBCOMMANDS.contains(&name.to_ascii_lowercase().as_str()))
+}
+
+/// The refusal of a binding option swayward has no handler for.
+pub(super) fn bind_option(command: &str, option: &str) -> ParseError {
+    ParseError::invalid(format!("unsupported {command} option {option}"))
+        .unimplemented_when(BIND_OPTIONS.contains(&option))
 }
 
 #[cfg(test)]

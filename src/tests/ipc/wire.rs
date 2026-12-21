@@ -380,10 +380,7 @@ fn get_bar_config_unknown_id_is_byte_identical_to_sway() {
     let (mut fixture, socket) = ipc_fixture();
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::GetBarConfig,
-            "bar-0",
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetBarConfig, "bar-0").unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut stream);
     assert_eq!(
@@ -396,7 +393,7 @@ fn get_bar_config_unknown_id_is_byte_identical_to_sway() {
 fn invalid_utf8_command_reply_is_byte_identical_to_sway() {
     let (mut fixture, socket) = ipc_fixture();
     let mut stream = UnixStream::connect(socket).unwrap();
-    let mut frame = swayward_ipc::wire::encode_raw(0, "");
+    let mut frame = swayward_ipc::wire::encode_raw(0, "").unwrap();
     frame[6..10].copy_from_slice(&1u32.to_ne_bytes());
     frame.push(0xff);
     stream.write_all(&frame).unwrap();
@@ -425,12 +422,12 @@ fn malformed_frames_do_not_hang_or_wedge_the_server() {
     let cases: [(&str, Vec<u8>); 3] = [
         ("truncated header", b"i3-ipc\x00\x00".to_vec()),
         ("bad magic", {
-            let mut f = swayward_ipc::wire::encode_raw(7, "");
+            let mut f = swayward_ipc::wire::encode_raw(7, "").unwrap();
             f[0] = b'X';
             f
         }),
         ("length longer than payload", {
-            let mut f = swayward_ipc::wire::encode_raw(0, "");
+            let mut f = swayward_ipc::wire::encode_raw(0, "").unwrap();
             f[6..10].copy_from_slice(&64u32.to_ne_bytes());
             f
         }),

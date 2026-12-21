@@ -101,10 +101,7 @@ fn another_key_cancels_a_held_release_binding_without_an_ipc_event() {
     fixture.add_output(1, (1280, 720));
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["binding"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["binding"]"#).unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -302,10 +299,9 @@ fn binding_modes_switch_binds_emit_events_and_list_over_ipc() {
     fixture.add_output(1, (1920, 1080));
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["mode","binding"]"#,
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode(MessageType::Subscribe, r#"["mode","binding"]"#).unwrap(),
+        )
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -343,10 +339,7 @@ fn binding_modes_switch_binds_emit_events_and_list_over_ipc() {
 
     let mut query = UnixStream::connect(socket).unwrap();
     query
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::GetBindingModes,
-            "",
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetBindingModes, "").unwrap())
         .unwrap();
     let (_, payload) = read_ipc_reply(&mut fixture, &mut query);
     assert_eq!(
@@ -355,10 +348,7 @@ fn binding_modes_switch_binds_emit_events_and_list_over_ipc() {
     );
 
     query
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::GetBindingState,
-            "",
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetBindingState, "").unwrap())
         .unwrap();
     let (_, payload) = read_ipc_reply(&mut fixture, &mut query);
     assert_eq!(
@@ -368,10 +358,7 @@ fn binding_modes_switch_binds_emit_events_and_list_over_ipc() {
 
     assert!(crate::command::execute(fixture.niri_state(), "mode resize")[0].success);
     query
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::GetBindingState,
-            "",
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetBindingState, "").unwrap())
         .unwrap();
     let (_, payload) = read_ipc_reply(&mut fixture, &mut query);
     let state = serde_json::from_str::<Value>(&payload).unwrap();
@@ -385,10 +372,7 @@ fn runtime_mode_definition_with_set_creates_a_switchable_pango_mode() {
     fixture.add_output(1, (1920, 1080));
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["mode"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["mode"]"#).unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -415,10 +399,7 @@ fn runtime_mode_definition_with_set_creates_a_switchable_pango_mode() {
 
     let mut query = UnixStream::connect(&socket).unwrap();
     query
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::GetBindingModes,
-            "",
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetBindingModes, "").unwrap())
         .unwrap();
     let (_, payload) = read_ipc_reply(&mut fixture, &mut query);
     assert_eq!(

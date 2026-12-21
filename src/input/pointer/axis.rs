@@ -49,14 +49,20 @@ impl State {
 
         // Handle wheel scroll bindings.
         if source == AxisSource::Wheel {
+            let contents = self.swayward.contents_under(pointer.current_location());
             // If we have a scroll bind with current modifiers, then accumulate and don't pass to
             // Wayland. If there's no bind, reset the accumulator.
             let mods = self.modifier_state();
             let modifiers = modifiers_from_state(mods);
             let should_handle = should_handle_in_overview
                 || is_mru_open
-                || self.swayward.mods_with_wheel_binds.contains(&modifiers);
+                || self
+                    .swayward
+                    .pointer_bind_modifiers
+                    .wheel
+                    .contains(&modifiers);
             if should_handle {
+                let eligibility = self.pointer_bind_eligibility(&contents);
                 let mut handled = false;
                 let horizontal = horizontal_amount_v120.unwrap_or(0.);
                 let ticks = self
@@ -84,7 +90,7 @@ impl State {
                                 modifiers,
                                 mod_key,
                                 &input_device,
-                                true,
+                                &eligibility,
                             )
                         };
 
@@ -126,7 +132,7 @@ impl State {
                             modifiers,
                             mod_key,
                             &input_device,
-                            true,
+                            &eligibility,
                         )
                     };
 
@@ -141,7 +147,6 @@ impl State {
                 self.swayward.vertical_wheel_tracker.reset();
             }
 
-            let contents = self.swayward.contents_under(pointer.current_location());
             if let Some((
                 window,
                 HitType::Activate {
@@ -250,9 +255,13 @@ impl State {
             if is_mru_open
                 || self
                     .swayward
-                    .mods_with_finger_scroll_binds
+                    .pointer_bind_modifiers
+                    .finger_scroll
                     .contains(&modifiers)
             {
+                let eligibility = PointerBindEligibility::unrestricted_region(
+                    self.swayward.screenshot_ui.is_open(),
+                );
                 let ticks = self
                     .swayward
                     .horizontal_finger_scroll_tracker
@@ -264,7 +273,7 @@ impl State {
                         modifiers,
                         mod_key,
                         &input_device,
-                        false,
+                        &eligibility,
                     );
 
                     self.fire_axis_ticks(ticks, bind_left, bind_right);
@@ -281,7 +290,7 @@ impl State {
                         modifiers,
                         mod_key,
                         &input_device,
-                        false,
+                        &eligibility,
                     );
 
                     self.fire_axis_ticks(ticks, bind_up, bind_down);

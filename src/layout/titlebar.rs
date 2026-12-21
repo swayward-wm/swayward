@@ -8,12 +8,15 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::GlesTexture;
 use smithay::utils::{Logical, Rectangle, Transform};
+use swayward_config::BlockOutFrom;
+use swayward_ipc::command::ClientColorClass;
 
 use super::tiling_tree::NodeId;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
+use crate::render_helpers::RenderTarget;
 use crate::utils::to_physical_precise_round;
 
 #[derive(Debug, Clone)]
@@ -34,6 +37,46 @@ pub enum TitlebarState {
     FocusedTabTitle,
     Unfocused,
     Urgent,
+}
+
+impl<I> Titlebar<I> {
+    pub(super) fn present(
+        mut self,
+        target: RenderTarget,
+        block_out_from: Option<BlockOutFrom>,
+        state: impl FnOnce() -> TitlebarState,
+    ) -> Option<Self> {
+        if !self.visible || target.should_hide(block_out_from) {
+            return None;
+        }
+        if target.should_block_out(block_out_from) {
+            self.title.clear();
+            self.marks.clear();
+        }
+        self.state = state();
+        Some(self)
+    }
+}
+
+impl TitlebarState {
+    pub(super) fn for_focus(
+        urgent: bool,
+        focused: bool,
+        workspace_focused: bool,
+        focused_tab_title: bool,
+    ) -> Self {
+        if urgent {
+            Self::Urgent
+        } else if focused && workspace_focused {
+            Self::Focused
+        } else if focused {
+            Self::FocusedInactive
+        } else if focused_tab_title {
+            Self::FocusedTabTitle
+        } else {
+            Self::Unfocused
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -268,13 +311,13 @@ fn paint_titlebar(
 ) -> Option<ImageSurface> {
     let surface = ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
     let cr = cairo::Context::new(&surface).ok()?;
-    let colors = match titlebar.state {
-        TitlebarState::Focused => config.focused,
-        TitlebarState::FocusedInactive => config.focused_inactive,
-        TitlebarState::FocusedTabTitle => config.focused_tab_title,
-        TitlebarState::Unfocused => config.unfocused,
-        TitlebarState::Urgent => config.urgent,
-    };
+    let colors = *config.colors(match titlebar.state {
+        TitlebarState::Focused => ClientColorClass::Focused,
+        TitlebarState::FocusedInactive => ClientColorClass::FocusedInactive,
+        TitlebarState::FocusedTabTitle => ClientColorClass::FocusedTabTitle,
+        TitlebarState::Unfocused => ClientColorClass::Unfocused,
+        TitlebarState::Urgent => ClientColorClass::Urgent,
+    });
     let thickness = scale * f64::from(config.border_thickness);
     let (physical_width, physical_height) = (f64::from(width), f64::from(height));
     let (tl, tr) = top_radius;
@@ -490,8 +533,9 @@ mod tests {
             border_thickness: 3,
             ..Default::default()
         };
-        config.focused.border_color = swayward_config::Color::new_unpremul(1., 0., 0., 1.);
-        config.focused.background_color = swayward_config::Color::new_unpremul(0., 0., 1., 1.);
+        let focused = config.colors_mut(ClientColorClass::Focused);
+        focused.border_color = swayward_config::Color::new_unpremul(1., 0., 0., 1.);
+        focused.background_color = swayward_config::Color::new_unpremul(0., 0., 1., 1.);
         let titlebar = Titlebar {
             target: (),
             rect: Rectangle::from_size((200., 30.).into()),
@@ -502,8 +546,9 @@ mod tests {
             visible: true,
         };
         let mut surface = paint_titlebar(&titlebar, 1., 200, 30, &config, (0., 0.)).unwrap();
-        let border = rgb(config.focused.border_color);
-        let background = rgb(config.focused.background_color);
+        let focused = *config.colors(ClientColorClass::Focused);
+        let border = rgb(focused.border_color);
+        let background = rgb(focused.background_color);
 
         // Every edge carries the ring, and it is exactly `thickness` deep.
         for (x, y) in [

@@ -29,6 +29,7 @@ pub struct Debug {
     pub nested_show_host_cursor: bool,
 }
 
+// swayward defaults to deactivate_unfocused_windows: true, unlike niri.
 impl Default for Debug {
     fn default() -> Self {
         Self {

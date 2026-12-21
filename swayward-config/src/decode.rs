@@ -140,12 +140,14 @@ where
 
                 "popup-during-fullscreen" => {
                     config.borrow_mut().popup_during_fullscreen =
-                        PopupDuringFullscreen::decode_node(node, ctx)?
+                        crate::misc::decode_popup_during_fullscreen(node, ctx)?
                 }
 
                 "focus-on-window-activation" => {
-                    config.borrow_mut().focus_on_window_activation =
-                        parse_arg_node("focus-on-window-activation", node, ctx)?
+                    let value: String = parse_arg_node("focus-on-window-activation", node, ctx)?;
+                    config.borrow_mut().focus_on_window_activation = value
+                        .parse()
+                        .map_err(|error: String| DecodeError::conversion(&node.node_name, error))?
                 }
 
                 "urgent-timeout-ms" => {
@@ -265,21 +267,13 @@ where
         }
     }
 
-    if let Some(titlebar) = &part.titlebar {
-        let mut merged = config.borrow().layout.titlebar.clone();
-        merged.merge_with(titlebar);
-        if merged.horizontal_padding.min(merged.vertical_padding)
-            < f64::from(merged.border_thickness)
-        {
-            ctx.emit_error(DecodeError::unexpected(
-                node,
-                "layout",
-                "titlebar padding cannot be smaller than border thickness",
-            ));
+    let mut config = config.borrow_mut();
+    config.layout.merge_with(&part);
+    if part.titlebar.is_some() {
+        if let Err(error) = config.layout.titlebar.validate() {
+            ctx.emit_error(DecodeError::unexpected(node, "layout", error));
         }
     }
-
-    config.borrow_mut().layout.merge_with(&part);
     Ok(())
 }
 

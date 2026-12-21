@@ -126,7 +126,7 @@ use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 use swayward_config::debug::PreviewRender;
 use swayward_config::output::MaxBpc;
 use swayward_config::{
-    Bind, Config, Modifiers, OutputName, PositiveFloatOrInt, TrackLayout, WarpMouseToFocusMode,
+    Bind, Config, OutputName, PositiveFloatOrInt, TrackLayout, WarpMouseToFocusMode,
     WorkspaceReference, Xkb,
 };
 use wayland_server::protocol::wl_output::WlOutput;
@@ -159,8 +159,7 @@ use crate::input::pick_color_grab::PickColorGrab;
 use crate::input::scroll_swipe_gesture::ScrollSwipeGesture;
 use crate::input::scroll_tracker::ScrollTracker;
 use crate::input::{
-    apply_libinput_settings, has_bind_shadowing_xx_hotkey, mods_with_finger_scroll_binds,
-    mods_with_mouse_binds, mods_with_tablet_stylus_binds, mods_with_wheel_binds, TabletData,
+    apply_libinput_settings, has_bind_shadowing_xx_hotkey, PointerBindModifiers, TabletData,
 };
 use crate::ipc::server::IpcServer;
 use crate::layer::mapped::LayerSurfaceRenderElement;
@@ -223,7 +222,7 @@ pub enum RuntimeWindowRule {
         crate::criteria::Criteria,
         swayward_ipc::command::AssignmentTarget,
     ),
-    NoFocus(String, crate::criteria::Criteria),
+    NoFocus(crate::criteria::Criteria),
 }
 
 pub struct UnmappedIdentity {
@@ -308,7 +307,7 @@ pub struct Swayward {
     /// Node-ID remaps during an active command list, in mutation order.
     pub(crate) command_node_remaps: Option<Vec<crate::layout::NodeRemap>>,
     pub runtime_window_rules: Vec<RuntimeWindowRule>,
-    pub for_window: Vec<(String, String, crate::criteria::Criteria)>,
+    pub for_window: Vec<(crate::criteria::Criteria, String)>,
     /// Runtime `for_window` criteria added since the last successful reload.
     pub runtime_for_window: HashSet<(String, String)>,
     /// Runtime `for_window` criteria already executed for each mapped window.
@@ -512,12 +511,9 @@ pub struct Swayward {
     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
     pub vertical_wheel_tracker: ScrollTracker,
     pub horizontal_wheel_tracker: ScrollTracker,
-    pub mods_with_mouse_binds: HashSet<Modifiers>,
-    pub mods_with_wheel_binds: HashSet<Modifiers>,
-    pub mods_with_tablet_stylus_binds: HashSet<Modifiers>,
     pub vertical_finger_scroll_tracker: ScrollTracker,
     pub horizontal_finger_scroll_tracker: ScrollTracker,
-    pub mods_with_finger_scroll_binds: HashSet<Modifiers>,
+    pub(crate) pointer_bind_modifiers: PointerBindModifiers,
 
     pub lock_state: LockState,
 
@@ -1244,10 +1240,8 @@ impl Swayward {
             CursorManager::new(&config_.cursor.xcursor_theme, config_.cursor.xcursor_size);
 
         let mod_key = backend.mod_key(&config.borrow());
-        let mods_with_mouse_binds = mods_with_mouse_binds(mod_key, &config_.binds);
-        let mods_with_wheel_binds = mods_with_wheel_binds(mod_key, &config_.binds);
-        let mods_with_finger_scroll_binds = mods_with_finger_scroll_binds(mod_key, &config_.binds);
-        let mods_with_tablet_stylus_binds = mods_with_tablet_stylus_binds(mod_key, &config_.binds);
+        let binding_mode = String::from("default");
+        let pointer_bind_modifiers = PointerBindModifiers::new(&config_, &binding_mode, mod_key);
 
         let screenshot_ui = ScreenshotUi::new(animation_clock.clone(), config.clone());
         let window_mru_ui = WindowMruUi::new(config.clone());
@@ -1385,7 +1379,7 @@ impl Swayward {
             for_window: Vec::new(),
             runtime_for_window: HashSet::new(),
             executed_for_window: HashSet::new(),
-            binding_mode: "default".into(),
+            binding_mode,
             runtime_switch_bindings: Vec::new(),
             sway_variables: Vec::new(),
             seat_name,
@@ -1499,14 +1493,11 @@ impl Swayward {
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
             vertical_wheel_tracker: ScrollTracker::new(120),
             horizontal_wheel_tracker: ScrollTracker::new(120),
-            mods_with_mouse_binds,
-            mods_with_wheel_binds,
-            mods_with_tablet_stylus_binds,
 
             // 10 is copied from Clutter: DISCRETE_SCROLL_STEP.
             vertical_finger_scroll_tracker: ScrollTracker::new(10),
             horizontal_finger_scroll_tracker: ScrollTracker::new(10),
-            mods_with_finger_scroll_binds,
+            pointer_bind_modifiers,
 
             lock_state: LockState::Unlocked,
             locked_hint: None,
@@ -1972,6 +1963,18 @@ pub struct NewClient {
 }
 
 impl State {
+    pub(crate) fn set_binding_mode(&mut self, mode: String) {
+        self.swayward.binding_mode = mode;
+        self.refresh_binding_modifiers();
+    }
+
+    pub(crate) fn refresh_binding_modifiers(&mut self) {
+        let config = self.swayward.config.borrow();
+        let mod_key = self.backend.mod_key(&config);
+        self.swayward.pointer_bind_modifiers =
+            PointerBindModifiers::new(&config, &self.swayward.binding_mode, mod_key);
+    }
+
     pub fn release_held_inputs(&mut self, _time: InputTime) {
         if let Some(bind) = self.swayward.held_release_bind.take() {
             self.do_action(bind.action, bind.allow_when_locked);

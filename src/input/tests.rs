@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
 
+use swayward_config::Binds;
+
 use super::libinput::{apply_pointer_settings, PointerSetting};
 use super::*;
 use crate::animation::Clock;
@@ -31,6 +33,11 @@ fn libinput_pointer_settings_report_failures_and_continue() {
 
 #[test]
 fn mouse_region_matching_uses_intersection_except_for_workspace_background() {
+    assert!(mouse_regions_match(
+        MouseRegions::empty(),
+        MouseRegions::empty(),
+        false,
+    ));
     let whole = MouseRegions::all();
     assert!(mouse_regions_match(whole, MouseRegions::CONTENTS, false));
     assert!(mouse_regions_match(whole, MouseRegions::all(), true));
@@ -258,6 +265,68 @@ fn release_bindings_fire_only_when_the_chord_is_released() {
         FilterResult::Intercept(Some(Bind { release: true, .. }))
     ));
     assert!(held_release_bind.is_none());
+}
+
+#[test]
+fn hardcoded_vt_and_power_keys_dispatch_only_on_press() {
+    let screenshot_ui = ScreenshotUi::new(Clock::default(), Default::default());
+    let policy = BindingPolicy {
+        mod_key: ModKey::Super,
+        locked: false,
+        inhibited: false,
+        disable_power_key_handling: false,
+    };
+    for (keysym, action) in [
+        (Keysym::XF86_Switch_VT_1, Action::ChangeVt(1)),
+        (Keysym::XF86_PowerOff, Action::Suspend),
+    ] {
+        let mut suppressed_keys = HashSet::new();
+        let mut held_release_bind = None;
+        let mut pending_protocol_release_binds = std::collections::HashMap::new();
+        let event = KeyEventContext {
+            input_device: "*",
+            key_code: Keycode::from(42u32),
+            modified: keysym,
+            raw: Some(keysym),
+            group: 0,
+            code_modifiers: ModifiersState::default(),
+            raw_modifiers: ModifiersState::default(),
+            translated_modifiers: ModifiersState::default(),
+        };
+        let press = should_intercept_key(
+            &mut suppressed_keys,
+            &mut held_release_bind,
+            &mut pending_protocol_release_binds,
+            [],
+            event,
+            true,
+            &screenshot_ui,
+            policy,
+        );
+        assert!(matches!(&press, FilterResult::Intercept(Some(bind)) if bind.action == action));
+        // release_held_inputs would dispatch any action left in this slot.
+        assert!(
+            held_release_bind.is_none(),
+            "{keysym:?} armed a release bind"
+        );
+        assert!(pending_protocol_release_binds.is_empty());
+        assert!(matches!(
+            press,
+            FilterResult::Intercept(Some(Bind { repeat: false, .. }))
+        ));
+
+        let release = should_intercept_key(
+            &mut suppressed_keys,
+            &mut held_release_bind,
+            &mut pending_protocol_release_binds,
+            [],
+            event,
+            false,
+            &screenshot_ui,
+            policy,
+        );
+        assert!(matches!(release, FilterResult::Intercept(None)));
+    }
 }
 
 #[test]

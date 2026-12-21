@@ -1,7 +1,7 @@
 use super::*;
 
 impl State {
-    pub(super) fn do_screenshot_action(&mut self, action: Action) -> Option<Action> {
+    pub(super) fn do_screenshot_action(&mut self, action: Action) {
         match action {
             Action::ScreenshotScreen(write_to_disk, show_pointer, path) => {
                 let active = self.swayward.layout.active_output().cloned();
@@ -24,7 +24,7 @@ impl State {
             }
             Action::CancelScreenshot => {
                 if !self.swayward.screenshot_ui.is_open() {
-                    return None;
+                    return;
                 }
 
                 self.swayward.screenshot_ui.close();
@@ -58,8 +58,7 @@ impl State {
                     });
                 }
             }
-            action => return Some(action),
+            _ => error!(?action, "misrouted action"),
         }
-        None
     }
 }

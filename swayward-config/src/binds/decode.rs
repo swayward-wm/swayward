@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use knuffel::errors::DecodeError;
 
-use super::{Action, Bind, BindIdentity, Binds, Key, MouseRegions, Trigger};
+use super::{Action, Bind, BindIdentity, Binds, Key, MouseRegions};
 use crate::utils::expect_only_children;
 
 impl Binds {
@@ -50,6 +50,66 @@ impl Binds {
     }
 }
 
+/// Decode a node whose single argument is a sway command string.
+///
+/// A bind's `command` and a window rule's `sway-for-window-command` both take
+/// one, and both refuse an empty one: the string is parsed only when the key
+/// is pressed or the window maps, so a blank one would be a silent no-op.
+/// `None` means the errors have been emitted and the caller should fall back.
+pub(crate) fn decode_sway_command<S: knuffel::traits::ErrorSpan>(
+    node: &knuffel::ast::SpannedNode<S>,
+    ctx: &mut knuffel::decode::Context<S>,
+) -> Option<String> {
+    let name = &*node.node_name;
+    let [argument] = &node.arguments[..] else {
+        ctx.emit_error(DecodeError::unexpected(
+            node,
+            "node",
+            format!("expected {name} \"<sway command>\""),
+        ));
+        return None;
+    };
+    // Knuffel's own `String` decoder refuses a type annotation on the literal
+    // (`knuffel-3.2.0/src/convert.rs:144-155`). This decoder reads the
+    // argument by hand, so it has to refuse one too: without this check
+    // `sway-for-window-command (bogus)"nop"` would be accepted here while the
+    // same annotation is an error on every other string in the config.
+    if let Some(annotation) = &argument.type_name {
+        ctx.emit_error(DecodeError::TypeName {
+            span: annotation.span().clone(),
+            found: Some((**annotation).clone()),
+            expected: knuffel::errors::ExpectedType::no_type(),
+            rust_type: "String",
+        });
+        return None;
+    }
+    let knuffel::ast::Literal::String(command) = &*argument.literal else {
+        ctx.emit_error(DecodeError::unexpected(
+            &argument.literal,
+            "argument",
+            format!("{name} must be a quoted string"),
+        ));
+        return None;
+    };
+    if command.trim().is_empty() {
+        ctx.emit_error(DecodeError::unexpected(
+            &argument.literal,
+            "argument",
+            format!("{name} must not be empty"),
+        ));
+        return None;
+    }
+    if node.children.is_some() || !node.properties.is_empty() {
+        ctx.emit_error(DecodeError::unexpected(
+            node,
+            "node",
+            format!("{name} accepts one quoted string and no children or properties"),
+        ));
+        return None;
+    }
+    Some(command.to_string())
+}
+
 #[derive(Clone)]
 struct BindProps {
     mouse_regions: MouseRegions,
@@ -63,12 +123,9 @@ struct BindProps {
     hotkey_overlay_title: Option<Option<String>>,
 }
 
-impl BindProps {
-    fn decode<S: knuffel::traits::ErrorSpan>(
-        node: &knuffel::ast::SpannedNode<S>,
-        ctx: &mut knuffel::decode::Context<S>,
-    ) -> Result<Self, DecodeError<S>> {
-        let mut props = Self {
+impl Default for BindProps {
+    fn default() -> Self {
+        Self {
             mouse_regions: MouseRegions::empty(),
             input_device: "*".to_owned(),
             release: false,
@@ -78,7 +135,16 @@ impl BindProps {
             allow_when_locked_set: false,
             allow_inhibiting: true,
             hotkey_overlay_title: None,
-        };
+        }
+    }
+}
+
+impl BindProps {
+    fn decode<S: knuffel::traits::ErrorSpan>(
+        node: &knuffel::ast::SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        let mut props = Self::default();
         for (name, val) in &node.properties {
             match &***name {
                 "mouse-regions" => {
@@ -156,21 +222,17 @@ impl BindProps {
         }
     }
 
+    /// A harmless placeholder, so the parent can still diagnose duplicate
+    /// keys when the action did not decode. Only the properties that make up
+    /// the bind's identity are kept; the rest take their defaults.
     fn dummy(&self, key: Key, group: Option<u8>) -> Bind {
-        // A harmless placeholder lets the parent still diagnose duplicate keys.
-        Bind {
-            key,
-            action: Action::Spawn(vec![]),
+        Self {
             mouse_regions: self.mouse_regions,
             input_device: self.input_device.clone(),
-            group,
             release: self.release,
-            repeat: true,
-            cooldown: None,
-            allow_when_locked: false,
-            allow_inhibiting: true,
-            hotkey_overlay_title: None,
+            ..Self::default()
         }
+        .into_bind(key, group, Action::Spawn(vec![]))
     }
 }
 
@@ -243,7 +305,7 @@ where
             .map_err(|e| DecodeError::conversion(&node.node_name, e.wrap_err("invalid keybind")))?;
 
         let props = BindProps::decode(node, ctx)?;
-        let keyboard_trigger = matches!(key.trigger, Trigger::Keysym(_) | Trigger::Keycode(_));
+        let keyboard_trigger = key.trigger.is_keyboard();
         if keyboard_trigger && !props.mouse_regions.is_empty() {
             ctx.emit_error(DecodeError::unexpected(
                 &node.node_name,
@@ -275,45 +337,9 @@ where
                 ));
             }
             if child.node_name.as_ref() == "command" {
-                let command = match &child.arguments[..] {
-                    [argument] => match &*argument.literal {
-                        knuffel::ast::Literal::String(command) if !command.trim().is_empty() => {
-                            command.to_string()
-                        }
-                        knuffel::ast::Literal::String(_) => {
-                            ctx.emit_error(DecodeError::unexpected(
-                                &argument.literal,
-                                "argument",
-                                "command must not be empty",
-                            ));
-                            return Ok(dummy);
-                        }
-                        _ => {
-                            ctx.emit_error(DecodeError::unexpected(
-                                &argument.literal,
-                                "argument",
-                                "command must be a quoted string",
-                            ));
-                            return Ok(dummy);
-                        }
-                    },
-                    _ => {
-                        ctx.emit_error(DecodeError::unexpected(
-                            child,
-                            "node",
-                            "expected command \"<sway command>\"",
-                        ));
-                        return Ok(dummy);
-                    }
-                };
-                if child.children.is_some() || !child.properties.is_empty() {
-                    ctx.emit_error(DecodeError::unexpected(
-                        child,
-                        "node",
-                        "command accepts one quoted string and no children or properties",
-                    ));
+                let Some(command) = decode_sway_command(child, ctx) else {
                     return Ok(dummy);
-                }
+                };
                 return Ok(props.into_bind(key, group, Action::SwayCommand(command)));
             }
             match Action::decode_node(child, ctx) {

@@ -39,8 +39,7 @@ use smithay::wayland::input_method::InputMethodSeat;
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
 use swayward_config::{
-    Action, Bind, Binds, Config, Key, ModKey, Modifiers, MouseRegions, MruDirection, SwitchBinds,
-    Trigger,
+    Action, Bind, Config, Key, ModKey, Modifiers, MouseRegions, MruDirection, SwitchBinds, Trigger,
 };
 use swayward_ipc::LayoutSwitchTarget;
 use touch_overview_grab::TouchOverviewGrab;
@@ -84,11 +83,9 @@ mod touch;
 
 #[cfg(test)]
 pub(crate) use keyboard_bindings::hardcoded_overview_bind;
+pub(crate) use keyboard_bindings::PointerBindModifiers;
 use keyboard_bindings::*;
-pub use libinput::{
-    apply_libinput_settings, mods_with_binds, mods_with_finger_scroll_binds, mods_with_mouse_binds,
-    mods_with_tablet_stylus_binds, mods_with_wheel_binds,
-};
+pub use libinput::apply_libinput_settings;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct IpcInputDevice {

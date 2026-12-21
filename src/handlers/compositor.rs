@@ -393,7 +393,7 @@ impl State {
         let no_focus = self.swayward.runtime_window_rules.iter().any(|rule| {
             matches!(
                 rule,
-                crate::swayward::RuntimeWindowRule::NoFocus(_, criteria)
+                crate::swayward::RuntimeWindowRule::NoFocus(criteria)
                     if identity.matches(criteria)
             )
         });

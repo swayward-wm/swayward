@@ -1,7 +1,7 @@
-use std::str::FromStr;
-
 use knuffel::errors::DecodeError;
-use swayward_ipc::command::BorderStyle;
+// A window rule names the same border styles a `for_window` command does,
+// so the enum and its conversion are defined once in `swayward-ipc`.
+pub use swayward_ipc::command::WindowBorderStyle as SwayWindowBorderStyle;
 use swayward_ipc::ColumnDisplay;
 
 use crate::appearance::{
@@ -52,8 +52,8 @@ pub struct WindowRule {
     pub on_xdg_activate: Option<OnXdgActivate>,
     #[knuffel(child, unwrap(argument))]
     pub grab_mouse_when_focused: Option<bool>,
-    #[knuffel(children(name = "sway-for-window-command"), unwrap(argument))]
-    pub sway_for_window_commands: Vec<String>,
+    #[knuffel(children(name = "sway-for-window-command"))]
+    pub sway_for_window_commands: Vec<SwayForWindowCommand>,
 
     // Rules applied dynamically.
     #[knuffel(child, unwrap(argument))]
@@ -183,41 +183,35 @@ pub struct FloatingPosition {
     pub relative_to: RelativeTo,
 }
 
-/// A concrete border style applied when a matching window opens.
+/// A sway command run when a matching window maps.
 ///
-/// Unlike sway's `border` command, a window rule cannot use `toggle`: rules
-/// describe initial state rather than an operation. `csd` remains valid because
-/// sway accepts it in `for_window` commands (`sway/commands/border.c`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwayWindowBorderStyle {
-    None,
-    Normal,
-    Pixel,
-    Csd,
-}
+/// It is checked the way a bind's `command` is: the string is parsed only
+/// when the window maps, so a blank one would be a silent no-op.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SwayForWindowCommand(pub String);
 
-impl FromStr for SwayWindowBorderStyle {
-    type Err = miette::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "none" => Ok(Self::None),
-            "normal" => Ok(Self::Normal),
-            "pixel" => Ok(Self::Pixel),
-            "csd" => Ok(Self::Csd),
-            _ => Err(miette::miette!("unknown border style `{value}`")),
-        }
+impl<S: knuffel::traits::ErrorSpan> knuffel::Decode<S> for SwayForWindowCommand {
+    fn decode_node(
+        node: &knuffel::ast::SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        Ok(Self(
+            crate::binds::decode_sway_command(node, ctx).unwrap_or_default(),
+        ))
     }
 }
 
-impl From<SwayWindowBorderStyle> for BorderStyle {
-    fn from(style: SwayWindowBorderStyle) -> Self {
-        match style {
-            SwayWindowBorderStyle::None => Self::None,
-            SwayWindowBorderStyle::Normal => Self::Normal,
-            SwayWindowBorderStyle::Pixel => Self::Pixel,
-            SwayWindowBorderStyle::Csd => Self::Csd,
-        }
+impl PartialEq<&str> for SwayForWindowCommand {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl std::ops::Deref for SwayForWindowCommand {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
     }
 }
 

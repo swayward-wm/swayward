@@ -5,10 +5,7 @@ fn output_subscription_emits_exact_event() {
     fixture.add_output(2, (1280, 720));
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["output"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["output"]"#).unwrap())
         .unwrap();
     let ((msg_type, payload), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -33,10 +30,7 @@ fn output_event_is_not_sent_to_a_tick_only_subscriber() {
     fixture.add_output(2, (1280, 720));
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let ((_, _), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -60,10 +54,7 @@ fn shutdown_subscription_emits_exact_exit_event() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["shutdown"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["shutdown"]"#).unwrap())
         .unwrap();
     let ((msg_type, payload), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -88,10 +79,7 @@ fn shutdown_event_is_not_sent_to_a_workspace_only_subscriber() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let ((_, _), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -114,10 +102,7 @@ fn tick_subscription_emits_initial_event_before_real_ticks() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
 
     let ((msg_type, payload), remainder) =
@@ -134,7 +119,7 @@ fn tick_subscription_emits_initial_event_before_real_ticks() {
 
     let mut sender = UnixStream::connect(&socket).unwrap();
     sender
-        .write_all(&swayward_ipc::wire::encode(MessageType::SendTick, "ready"))
+        .write_all(&swayward_ipc::wire::encode(MessageType::SendTick, "ready").unwrap())
         .unwrap();
     let (reply_type, payload) = read_ipc_reply(&mut fixture, &mut sender);
     assert_eq!(reply_type, MessageType::SendTick as u32);
@@ -157,18 +142,12 @@ fn subscribing_to_tick_on_an_existing_subscription_emits_first_tick() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let ((reply_type, reply), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -188,10 +167,7 @@ fn non_tick_subscription_does_not_emit_an_initial_tick() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
 
     let ((msg_type, payload), remainder) =
@@ -219,14 +195,11 @@ fn partial_event_stream_header_survives_an_interleaved_event() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
-    let request = swayward_ipc::wire::encode(MessageType::GetVersion, "");
+    let request = swayward_ipc::wire::encode(MessageType::GetVersion, "").unwrap();
     subscriber.write_all(&request[..7]).unwrap();
     fixture.dispatch();
     fixture
@@ -254,10 +227,9 @@ fn disconnected_event_subscribers_are_removed_without_an_event() {
     for clean_disconnect in [true, false] {
         let mut subscriber = UnixStream::connect(&socket).unwrap();
         subscriber
-            .write_all(&swayward_ipc::wire::encode(
-                MessageType::Subscribe,
-                r#"["output"]"#,
-            ))
+            .write_all(
+                &swayward_ipc::wire::encode(MessageType::Subscribe, r#"["output"]"#).unwrap(),
+            )
             .unwrap();
         let _ = read_ipc_reply(&mut fixture, &mut subscriber);
         assert_eq!(
@@ -307,10 +279,7 @@ fn event_queue_overflow_removes_a_non_reading_subscriber() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["output"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["output"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
 
@@ -335,10 +304,7 @@ fn non_reading_event_subscriber_is_disconnected_without_blocking_ipc() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -380,13 +346,10 @@ fn event_subscription_does_not_block_a_concurrent_query() {
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     let mut query = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     query
-        .write_all(&swayward_ipc::wire::encode(MessageType::GetVersion, ""))
+        .write_all(&swayward_ipc::wire::encode(MessageType::GetVersion, "").unwrap())
         .unwrap();
 
     let (msg_type, payload) = read_ipc_reply(&mut fixture, &mut subscriber);
@@ -406,10 +369,7 @@ fn send_tick_preserves_raw_payload_bytes_like_sway() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let ((_, _), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -419,10 +379,9 @@ fn send_tick_preserves_raw_payload_bytes_like_sway() {
 
     let mut command = UnixStream::connect(socket).unwrap();
     command
-        .write_all(&swayward_ipc::wire::encode_raw_bytes(
-            MessageType::SendTick as u32,
-            b"\xff",
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode_raw_bytes(MessageType::SendTick as u32, b"\xff").unwrap(),
+        )
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut command);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -442,10 +401,7 @@ fn send_tick_escapes_the_payload_like_json_c() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let ((_, _), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -466,7 +422,7 @@ fn send_tick_escapes_the_payload_like_json_c() {
     ];
     for (payload, escaped) in cases {
         command
-            .write_all(&swayward_ipc::wire::encode(MessageType::SendTick, payload))
+            .write_all(&swayward_ipc::wire::encode(MessageType::SendTick, payload).unwrap())
             .unwrap();
         let (_, reply) = read_ipc_reply(&mut fixture, &mut command);
         assert_eq!(reply, r#"{"success": true}"#);
@@ -495,10 +451,7 @@ fn send_tick_escapes_quotes_around_raw_payload_bytes() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let ((_, _), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
@@ -508,10 +461,10 @@ fn send_tick_escapes_quotes_around_raw_payload_bytes() {
 
     let mut command = UnixStream::connect(socket).unwrap();
     command
-        .write_all(&swayward_ipc::wire::encode_raw_bytes(
-            MessageType::SendTick as u32,
-            b"\xff\"}\n",
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode_raw_bytes(MessageType::SendTick as u32, b"\xff\"}\n")
+                .unwrap(),
+        )
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut command);
     assert_eq!(reply, r#"{"success": true}"#);
@@ -542,10 +495,10 @@ fn invalid_utf8_command_error_escapes_quotes() {
     let (mut fixture, socket) = ipc_fixture();
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
-        .write_all(&swayward_ipc::wire::encode_raw_bytes(
-            MessageType::RunCommand as u32,
-            b"\xff\"",
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode_raw_bytes(MessageType::RunCommand as u32, b"\xff\"")
+                .unwrap(),
+        )
         .unwrap();
 
     let ((msg_type, reply), remainder) =
@@ -563,10 +516,7 @@ fn send_tick_truncates_payload_at_first_nul_like_sway() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let ((_, reply), remainder) = read_ipc_frame_bytes(&mut fixture, &mut subscriber, Vec::new());
     assert_eq!(reply, br#"{"success": true}"#);
@@ -576,10 +526,10 @@ fn send_tick_truncates_payload_at_first_nul_like_sway() {
 
     let mut sender = UnixStream::connect(&socket).unwrap();
     sender
-        .write_all(&swayward_ipc::wire::encode_raw_bytes(
-            MessageType::SendTick as u32,
-            b"before\0after",
-        ))
+        .write_all(
+            &swayward_ipc::wire::encode_raw_bytes(MessageType::SendTick as u32, b"before\0after")
+                .unwrap(),
+        )
         .unwrap();
     let ((_, ack), sender_rem) = read_ipc_frame_bytes(&mut fixture, &mut sender, Vec::new());
     assert_eq!(ack, br#"{"success": true}"#);
@@ -597,10 +547,7 @@ fn rejected_mixed_type_subscribe_keeps_tick_prefix_and_skips_initial_tick() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick", 5]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick", 5]"#).unwrap())
         .unwrap();
     let ((_, reply), remainder) = read_ipc_frame_bytes(&mut fixture, &mut subscriber, Vec::new());
     assert_eq!(reply, br#"{"success": false}"#);
@@ -609,7 +556,7 @@ fn rejected_mixed_type_subscribe_keeps_tick_prefix_and_skips_initial_tick() {
     // No initial tick is sent after a failed subscribe, but later ticks arrive.
     let mut sender = UnixStream::connect(&socket).unwrap();
     sender
-        .write_all(&swayward_ipc::wire::encode(MessageType::SendTick, "later"))
+        .write_all(&swayward_ipc::wire::encode(MessageType::SendTick, "later").unwrap())
         .unwrap();
     let ((_, ack), sender_rem) = read_ipc_frame_bytes(&mut fixture, &mut sender, Vec::new());
     assert_eq!(ack, br#"{"success": true}"#);
@@ -627,19 +574,13 @@ fn ticks_do_not_fill_non_tick_subscriber_queues() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let _ = read_ipc_reply(&mut fixture, &mut subscriber);
     let mut command = UnixStream::connect(socket).unwrap();
     for _ in 0..4100 {
         command
-            .write_all(&swayward_ipc::wire::encode(
-                MessageType::SendTick,
-                "barrier",
-            ))
+            .write_all(&swayward_ipc::wire::encode(MessageType::SendTick, "barrier").unwrap())
             .unwrap();
         let _ = read_ipc_reply(&mut fixture, &mut command);
     }
@@ -663,19 +604,13 @@ fn a_later_tick_subscription_receives_send_tick() {
     let (mut fixture, socket) = ipc_fixture();
     let mut subscriber = UnixStream::connect(&socket).unwrap();
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["workspace"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
         .unwrap();
     let ((_, reply), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
     assert_eq!(reply, r#"{"success": true}"#);
     subscriber
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::Subscribe,
-            r#"["tick"]"#,
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
         .unwrap();
     let ((_, reply), remainder) =
         read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, remainder);
@@ -686,7 +621,7 @@ fn a_later_tick_subscription_receives_send_tick() {
 
     let mut command = UnixStream::connect(socket).unwrap();
     command
-        .write_all(&swayward_ipc::wire::encode(MessageType::SendTick, "later"))
+        .write_all(&swayward_ipc::wire::encode(MessageType::SendTick, "later").unwrap())
         .unwrap();
     let (_, reply) = read_ipc_reply(&mut fixture, &mut command);
     assert_eq!(reply, r#"{"success": true}"#);

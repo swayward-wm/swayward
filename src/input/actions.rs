@@ -1,20 +1,11 @@
-#[path = "actions/cast.rs"]
 mod cast;
-#[path = "actions/monitor.rs"]
 mod monitor;
-#[path = "actions/mru.rs"]
 mod mru;
-#[path = "actions/overview.rs"]
 mod overview;
-#[path = "actions/screenshot.rs"]
 mod screenshot;
-#[path = "actions/session.rs"]
 mod session;
-#[path = "actions/tree.rs"]
 mod tree;
-#[path = "actions/window.rs"]
 mod window;
-#[path = "actions/workspace.rs"]
 mod workspace;
 
 use super::*;
@@ -115,17 +106,166 @@ impl State {
     }
 
     fn do_action_unsynced(&mut self, action: Action) {
-        let action = self.do_session_action(action);
-        let action = action.and_then(|action| self.do_screenshot_action(action));
-        let action = action.and_then(|action| self.do_window_action(action));
-        let action = action.and_then(|action| self.do_tree_action(action));
-        let action = action.and_then(|action| self.do_workspace_action(action));
-        let action = action.and_then(|action| self.do_monitor_action(action));
-        let action = action.and_then(|action| self.do_cast_action(action));
-        let action = action.and_then(|action| self.do_overview_action(action));
-        let action = action.and_then(|action| self.do_mru_action(action));
-        if let Some(action) = action {
-            error!(?action, "unhandled action");
+        match action {
+            Action::SwayCommand(..)
+            | Action::Quit(..)
+            | Action::ChangeVt(..)
+            | Action::Suspend
+            | Action::GlobalShortcutActivateAction(..)
+            | Action::GlobalShortcutDeactivateAction(..)
+            | Action::XxHotkeyPress(..)
+            | Action::XxHotkeyRelease(..)
+            | Action::PowerOffMonitors
+            | Action::PowerOnMonitors
+            | Action::ToggleDebugTint
+            | Action::DebugToggleOpaqueRegions
+            | Action::DebugToggleDamage
+            | Action::Spawn(..)
+            | Action::SpawnSh(..)
+            | Action::DoScreenTransition(..) => self.do_session_action(action),
+            Action::ScreenshotScreen(..)
+            | Action::ConfirmScreenshot { .. }
+            | Action::CancelScreenshot
+            | Action::ScreenshotTogglePointer
+            | Action::Screenshot(..)
+            | Action::ScreenshotWindow(..) => self.do_screenshot_action(action),
+            Action::ToggleKeyboardShortcutsInhibit
+            | Action::CloseWindow
+            | Action::CloseWindowById(..)
+            | Action::FullscreenWindow
+            | Action::ToggleWindowedFullscreen
+            | Action::SetColumnWidth(..)
+            | Action::SetWindowWidth(..)
+            | Action::SetWindowHeight(..)
+            | Action::ResetWindowHeight
+            | Action::ExpandColumnToAvailableWidth
+            | Action::ShowHotkeyOverlay
+            | Action::ToggleWindowFloating
+            | Action::MoveWindowToFloating
+            | Action::MoveWindowToTiling
+            | Action::FocusFloating
+            | Action::FocusTiling
+            | Action::SwitchFocusBetweenFloatingAndTiling
+            | Action::ToggleWindowRuleOpacity => self.do_window_action(action),
+            Action::FocusPanelNext => self.swayward.focus_panel(true),
+            Action::FocusPanelPrevious => self.swayward.focus_panel(false),
+            Action::FocusWindowInColumn(..)
+            | Action::FocusWindowPrevious
+            | Action::SwitchLayout(..)
+            | Action::MoveColumnLeft
+            | Action::MoveColumnRight
+            | Action::MoveColumnToFirst
+            | Action::MoveColumnToLast
+            | Action::MoveWindowDown
+            | Action::MoveWindowUp
+            | Action::ConsumeOrExpelWindowLeft
+            | Action::ConsumeOrExpelWindowRight
+            | Action::FocusColumnLeft
+            | Action::FocusColumnLeftUnderMouse
+            | Action::FocusColumnRight
+            | Action::FocusColumnRightUnderMouse
+            | Action::FocusColumnFirst
+            | Action::FocusColumnLast
+            | Action::FocusColumnRightOrFirst
+            | Action::FocusColumnLeftOrLast
+            | Action::FocusColumn(..)
+            | Action::FocusWindowDown
+            | Action::FocusWindowUp
+            | Action::FocusWindowDownOrColumnLeft
+            | Action::FocusWindowDownOrColumnRight
+            | Action::FocusWindowUpOrColumnLeft
+            | Action::FocusWindowUpOrColumnRight
+            | Action::FocusWindowTop
+            | Action::FocusWindowBottom
+            | Action::FocusWindowDownOrTop
+            | Action::FocusWindowUpOrBottom
+            | Action::MoveColumnToIndex(..)
+            | Action::ConsumeWindowIntoColumn
+            | Action::ExpelWindowFromColumn
+            | Action::SwapWindowRight
+            | Action::SwapWindowLeft
+            | Action::ToggleColumnTabbedDisplay
+            | Action::SetColumnDisplay(..)
+            | Action::SwitchPresetColumnWidth
+            | Action::SwitchPresetColumnWidthBack
+            | Action::SwitchPresetWindowWidth
+            | Action::SwitchPresetWindowWidthBack
+            | Action::SwitchPresetWindowHeight
+            | Action::SwitchPresetWindowHeightBack
+            | Action::CenterColumn
+            | Action::CenterWindow
+            | Action::CenterVisibleColumns
+            | Action::MaximizeColumn
+            | Action::MaximizeWindowToEdges => self.do_tree_action(action),
+            Action::MoveWindowDownOrToWorkspaceDown
+            | Action::MoveWindowUpOrToWorkspaceUp
+            | Action::FocusWindowOrWorkspaceDown
+            | Action::FocusWindowOrWorkspaceUp
+            | Action::MoveWindowToWorkspaceDown(..)
+            | Action::MoveWindowToWorkspaceUp(..)
+            | Action::MoveWindowToWorkspace(..)
+            | Action::MoveColumnToWorkspaceDown(..)
+            | Action::MoveColumnToWorkspaceUp(..)
+            | Action::MoveColumnToWorkspace(..)
+            | Action::FocusWorkspaceDown
+            | Action::FocusWorkspaceDownUnderMouse
+            | Action::FocusWorkspaceUp
+            | Action::FocusWorkspaceUpUnderMouse
+            | Action::FocusWorkspace(..)
+            | Action::FocusWorkspacePrevious
+            | Action::MoveWorkspaceDown
+            | Action::MoveWorkspaceUp
+            | Action::MoveWorkspaceToIndex(..)
+            | Action::SetWorkspaceName(..)
+            | Action::UnsetWorkspaceName => self.do_workspace_action(action),
+            Action::MoveColumnLeftOrToMonitorLeft
+            | Action::MoveColumnRightOrToMonitorRight
+            | Action::FocusWindowOrMonitorUp
+            | Action::FocusWindowOrMonitorDown
+            | Action::FocusColumnOrMonitorLeft
+            | Action::FocusColumnOrMonitorRight
+            | Action::FocusMonitorLeft
+            | Action::FocusMonitorRight
+            | Action::FocusMonitorDown
+            | Action::FocusMonitorUp
+            | Action::FocusMonitorPrevious
+            | Action::FocusMonitorNext
+            | Action::FocusMonitor(..)
+            | Action::MoveWindowToMonitorLeft
+            | Action::MoveWindowToMonitorRight
+            | Action::MoveWindowToMonitorDown
+            | Action::MoveWindowToMonitorUp
+            | Action::MoveWindowToMonitorPrevious
+            | Action::MoveWindowToMonitorNext
+            | Action::MoveWindowToMonitor(..)
+            | Action::MoveColumnToMonitorLeft
+            | Action::MoveColumnToMonitorRight
+            | Action::MoveColumnToMonitorDown
+            | Action::MoveColumnToMonitorUp
+            | Action::MoveColumnToMonitorPrevious
+            | Action::MoveColumnToMonitorNext
+            | Action::MoveColumnToMonitor(..)
+            | Action::MoveWorkspaceToMonitorLeft
+            | Action::MoveWorkspaceToMonitorRight
+            | Action::MoveWorkspaceToMonitorDown
+            | Action::MoveWorkspaceToMonitorUp
+            | Action::MoveWorkspaceToMonitorPrevious
+            | Action::MoveWorkspaceToMonitorNext
+            | Action::MoveWorkspaceToMonitor(..) => self.do_monitor_action(action),
+            Action::SetDynamicCastWindow
+            | Action::SetDynamicCastMonitor(..)
+            | Action::ClearDynamicCastTarget => self.do_cast_action(action),
+            Action::ToggleOverview | Action::OpenOverview | Action::CloseOverview => {
+                self.do_overview_action(action)
+            }
+            Action::MruConfirm
+            | Action::MruCancel
+            | Action::MruAdvance { .. }
+            | Action::MruCloseCurrentWindow
+            | Action::MruFirst
+            | Action::MruLast
+            | Action::MruSetScope(..)
+            | Action::MruCycleScope => self.do_mru_action(action),
         }
     }
 }

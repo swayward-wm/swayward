@@ -1,7 +1,7 @@
 use super::*;
 
 impl State {
-    pub(super) fn do_overview_action(&mut self, action: Action) -> Option<Action> {
+    pub(super) fn do_overview_action(&mut self, action: Action) {
         match action {
             Action::ToggleOverview => {
                 // A layer surface holding on-demand focus outranks the
@@ -23,8 +23,7 @@ impl State {
                     self.swayward.queue_redraw_all();
                 }
             }
-            action => return Some(action),
+            _ => error!(?action, "misrouted action"),
         }
-        None
     }
 }

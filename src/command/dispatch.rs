@@ -1,5 +1,5 @@
 use swayward_ipc::command::parse_with_variables;
-use swayward_ipc::{criteria, CommandOutcome};
+use swayward_ipc::CommandOutcome;
 
 use super::settings::execute_global_setting;
 use super::targeted::{
@@ -298,22 +298,25 @@ fn execute_one(
     parsed: ParsedCommand,
     retained_targets: &mut Option<(usize, Vec<Match>)>,
 ) -> CommandOutcome {
-    let (remap_start, targets) = match parsed.criteria.as_deref() {
-        Some(raw) => match criteria::Criteria::parse(raw, focused_con_id(state)) {
-            Ok(criteria) => retained_targets
-                .get_or_insert_with(|| {
-                    let remap_start = state
-                        .swayward
-                        .command_node_remaps
-                        .as_ref()
-                        .map_or(0, Vec::len);
-                    (remap_start, matching_targets(state, &criteria))
-                })
-                .clone(),
-            // Sway parses criteria per command and answers a failed parse
-            // with CMD_INVALID (`sway/sway/commands.c:236-242`).
-            Err(error) => return swayward_ipc::command::parse_error(error),
-        },
+    let (remap_start, targets) = match parsed.criteria.as_ref() {
+        // The block was parsed, and its regexes compiled, when the command
+        // was parsed. Only `con_id=__focused__` depends on the focus the
+        // command runs under, and sway treats a block that resolves to
+        // nothing as empty (`sway/sway/criteria.c:19-42`), which its handler
+        // answers with CMD_INVALID (`sway/sway/commands.c:236-242`).
+        Some(criteria) if criteria.is_empty_with(focused_con_id(state)) => {
+            return swayward_ipc::command::parse_error("Criteria is empty");
+        }
+        Some(criteria) => retained_targets
+            .get_or_insert_with(|| {
+                let remap_start = state
+                    .swayward
+                    .command_node_remaps
+                    .as_ref()
+                    .map_or(0, Vec::len);
+                (remap_start, matching_targets(state, criteria))
+            })
+            .clone(),
         None => (0, Vec::new()),
     };
     if parsed.criteria.is_some() {

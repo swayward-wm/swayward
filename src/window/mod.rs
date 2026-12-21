@@ -306,9 +306,11 @@ impl ResolvedWindowRules {
                 if let Some(x) = rule.on_xdg_activate {
                     resolved.on_xdg_activate = Some(x);
                 }
-                resolved
-                    .sway_for_window_commands
-                    .extend(rule.sway_for_window_commands.iter().cloned());
+                resolved.sway_for_window_commands.extend(
+                    rule.sway_for_window_commands
+                        .iter()
+                        .map(|command| command.0.clone()),
+                );
 
                 if let Some(x) = rule.grab_mouse_when_focused {
                     resolved.grab_mouse_when_focused = Some(x);

@@ -179,10 +179,7 @@ fn runtime_set_variable_survives_across_ipc_connections() {
 
     let mut setter = UnixStream::connect(&socket).unwrap();
     setter
-        .write_all(&swayward_ipc::wire::encode(
-            MessageType::RunCommand,
-            "set $ws first",
-        ))
+        .write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, "set $ws first").unwrap())
         .unwrap();
     let (_, payload) = read_ipc_reply(&mut f, &mut setter);
     assert_eq!(
@@ -193,11 +190,8 @@ fn runtime_set_variable_survives_across_ipc_connections() {
 
     // A different socket sees the compositor-global symbol table.
     let mut user = UnixStream::connect(&socket).unwrap();
-    user.write_all(&swayward_ipc::wire::encode(
-        MessageType::RunCommand,
-        "workspace $ws",
-    ))
-    .unwrap();
+    user.write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, "workspace $ws").unwrap())
+        .unwrap();
     let (_, payload) = read_ipc_reply(&mut f, &mut user);
     assert_eq!(
         serde_json::from_str::<Value>(&payload).unwrap(),
@@ -209,17 +203,11 @@ fn runtime_set_variable_survives_across_ipc_connections() {
     );
 
     // Redefining on that second socket is visible on its next request too.
-    user.write_all(&swayward_ipc::wire::encode(
-        MessageType::RunCommand,
-        "set $ws second",
-    ))
-    .unwrap();
+    user.write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, "set $ws second").unwrap())
+        .unwrap();
     let _ = read_ipc_reply(&mut f, &mut user);
-    user.write_all(&swayward_ipc::wire::encode(
-        MessageType::RunCommand,
-        "workspace $ws",
-    ))
-    .unwrap();
+    user.write_all(&swayward_ipc::wire::encode(MessageType::RunCommand, "workspace $ws").unwrap())
+        .unwrap();
     let _ = read_ipc_reply(&mut f, &mut user);
     assert_eq!(
         f.swayward().layout.active_workspace().unwrap().sway_name(),

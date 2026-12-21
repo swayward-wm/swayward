@@ -155,6 +155,52 @@ fn sway_runtime_settings_decode_from_kdl() {
     assert!(config.input.gap_resize);
 }
 
+/// The KDL value has always been read case-insensitively, while the sway
+/// `title_align` command compares with `strcmp`
+/// (`sway/sway/commands/title_align.c:17-23`). A config that loaded before
+/// must keep loading, so the two are not the same reader.
+#[test]
+fn titlebar_alignment_is_case_insensitive_in_kdl() {
+    for (value, expected) in [
+        ("Right", TitleAlignment::Right),
+        ("RIGHT", TitleAlignment::Right),
+        ("Center", TitleAlignment::Center),
+        ("left", TitleAlignment::Left),
+    ] {
+        let config = Config::parse_mem(&format!(
+            "layout {{ titlebar {{ alignment {value:?}; }}; }}"
+        ))
+        .unwrap_or_else(|error| panic!("alignment {value:?} was refused: {error:?}"));
+        assert_eq!(config.layout.titlebar.alignment, expected, "{value}");
+    }
+    let error = Config::parse_mem(r#"layout { titlebar { alignment "sideways"; }; }"#).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("unknown title alignment"),
+        "{error:?}"
+    );
+}
+
+/// Knuffel refuses a type annotation on a string argument, and the
+/// hand-written sway-command decoder has to refuse one too; otherwise a
+/// command string would be the one place in the config where an annotation
+/// is silently dropped.
+#[test]
+fn a_sway_command_rejects_a_type_annotation() {
+    for source in [
+        r#"binds { Mod+A { command (bogus)"nop"; }; }"#,
+        r#"window-rule { match app-id="^foot$"; sway-for-window-command (bogus)"nop"; }"#,
+    ] {
+        let error = Config::parse_mem(source)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {source}"));
+        assert!(
+            format!("{error:?}").contains("bogus"),
+            "{source}: {error:?}"
+        );
+    }
+    assert!(Config::parse_mem(r#"binds { Mod+A { command "nop"; }; }"#).is_ok());
+}
+
 #[test]
 fn retired_scrolling_layout_settings_are_rejected() {
     for source in [
@@ -403,9 +449,21 @@ fn bind_properties_must_match_the_trigger_kind() {
     for config in [
         r#"binds { Mod+Q mouse-regions="titlebar" { command "nop"; }; }"#,
         r#"binds { Group2+MouseLeft { command "nop"; }; }"#,
+        r#"binds { Mod mouse-regions="titlebar" { command "nop"; }; }"#,
+        r#"binds { Shift mouse-regions="titlebar" { command "nop"; }; }"#,
     ] {
         assert!(Config::parse_mem(config).is_err(), "{config}");
     }
+
+    let config = Config::parse_mem(
+        r#"binds {
+                Group2+Mod { command "nop"; }
+                Group3+Shift { command "nop"; }
+            }"#,
+    )
+    .unwrap();
+    assert_eq!(config.binds.0[0].group, Some(1));
+    assert_eq!(config.binds.0[1].group, Some(2));
 }
 
 #[test]

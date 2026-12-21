@@ -1,7 +1,7 @@
 use super::*;
 
 impl State {
-    pub(super) fn do_workspace_action(&mut self, action: Action) -> Option<Action> {
+    pub(super) fn do_workspace_action(&mut self, action: Action) {
         match action {
             Action::MoveWindowDownOrToWorkspaceDown => {
                 if self.swayward.screenshot_ui.is_open() {
@@ -238,8 +238,7 @@ impl State {
             Action::UnsetWorkspaceName => {
                 self.swayward.layout.unset_workspace_name(None);
             }
-            action => return Some(action),
+            _ => error!(?action, "misrouted action"),
         }
-        None
     }
 }

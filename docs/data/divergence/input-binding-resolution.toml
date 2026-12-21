@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/input/mod.rs", "src/input/keyboard_bindings.rs", "src/swayward.rs", "src/ui/mru.rs"]
+what = "Keep hardcoded VT and power actions out of held release state and key repeat. Use the active binding mode for scroll and stylus modifier eligibility. Drop unused modifier cache exports and a redundant MRU lint allowance."
+why = "Session transitions flush held releases, so a built-in press action stored there could dispatch twice. The same mode selection must drive event lookup and modifier eligibility, or the cache can discard events before lookup sees a configured binding."

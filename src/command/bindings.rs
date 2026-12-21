@@ -164,7 +164,12 @@ pub(super) fn mutate_key_binding(
         )));
     }
     drop(config);
-    refresh_binding_caches(state);
+    let mod_key = state.backend.mod_key(&state.swayward.config.borrow());
+    state
+        .swayward
+        .hotkey_overlay
+        .on_hotkey_config_updated(mod_key);
+    state.refresh_binding_modifiers();
     Ok(())
 }
 
@@ -239,23 +244,6 @@ fn binds_for_mode<'a>(
         .find(|binding_mode| binding_mode.name == mode)
         .map(|binding_mode| &mut binding_mode.binds.0)
         .ok_or_else(|| BindingMutationError::Command(format!("Unknown binding mode '{mode}'")))
-}
-
-fn refresh_binding_caches(state: &mut State) {
-    let config = state.swayward.config.borrow();
-    let mod_key = state.backend.mod_key(&config);
-    state
-        .swayward
-        .hotkey_overlay
-        .on_hotkey_config_updated(mod_key);
-    state.swayward.mods_with_mouse_binds =
-        crate::input::mods_with_mouse_binds(mod_key, &config.binds);
-    state.swayward.mods_with_wheel_binds =
-        crate::input::mods_with_wheel_binds(mod_key, &config.binds);
-    state.swayward.mods_with_tablet_stylus_binds =
-        crate::input::mods_with_tablet_stylus_binds(mod_key, &config.binds);
-    state.swayward.mods_with_finger_scroll_binds =
-        crate::input::mods_with_finger_scroll_binds(mod_key, &config.binds);
 }
 
 impl BindingMutationError {
@@ -386,7 +374,7 @@ pub(super) fn mode(
             };
             pango_markup
         };
-        state.swayward.binding_mode = name.clone();
+        state.set_binding_mode(name.clone());
         if let Some(server) = &state.swayward.ipc_server {
             server.send_event(swayward_ipc::legacy::Event::BindingModeChanged {
                 mode: name,

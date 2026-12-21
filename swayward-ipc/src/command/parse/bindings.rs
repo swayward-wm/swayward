@@ -6,7 +6,7 @@ fn require_bind_args(
     minimum: usize,
     got: usize,
     after_options: bool,
-) -> Result<(), String> {
+) -> Result<(), ParseError> {
     if got >= minimum {
         return Ok(());
     }
@@ -16,10 +16,14 @@ fn require_bind_args(
         )
     } else {
         arity_error(got, name, Expected::AtLeast(minimum))
-    })
+    }
+    .into())
 }
 
-pub(super) fn parse_switch_bind_command(args: &[&str], unbind: bool) -> Result<Command, String> {
+pub(super) fn parse_switch_bind_command(
+    args: &[&str],
+    unbind: bool,
+) -> Result<Command, ParseError> {
     let name = if unbind { "unbindswitch" } else { "bindswitch" };
     let minimum = if unbind { 1 } else { 2 };
     require_bind_args(name, minimum, args.len(), false)?;
@@ -33,15 +37,17 @@ pub(super) fn parse_switch_bind_command(args: &[&str], unbind: bool) -> Result<C
             // unbind accepts and ignores it. Adding such a binding would
             // require replaying tracked switch state during reload.
             "--reload" if unbind => {}
-            "--reload" => return Err(BINDSWITCH_RELOAD.into()),
-            option => return Err(format!("unsupported {name} option {option}")),
+            "--reload" => return Err(ParseError::unimplemented(BINDSWITCH_RELOAD)),
+            // The key-binding options sway also accepts are not switch
+            // binding options, so an unknown one here is a mistake.
+            option => return Err(format!("unsupported {name} option {option}").into()),
         }
         index += 1;
     }
     let remaining = args.get(index..).unwrap_or_default();
     require_bind_args(name, minimum, remaining.len(), true)?;
     let Some((combo, command)) = remaining.split_first() else {
-        return Err(format!("Invalid {name} command"));
+        return Err(format!("Invalid {name} command").into());
     };
     let combo = join_words(&[combo]);
     let Some((switch, state)) = combo.split_once(':') else {
@@ -52,20 +58,23 @@ pub(super) fn parse_switch_bind_command(args: &[&str], unbind: bool) -> Result<C
                 locked,
             })
         } else {
-            Err(format!(
-                "Invalid {name} command (expected binding with the form <switch>:<state>)"
-            ))
+            Err(
+                format!("Invalid {name} command (expected binding with the form <switch>:<state>)")
+                    .into(),
+            )
         };
     };
     if !matches!(switch, "lid" | "tablet") {
         return Err(format!(
             "Invalid {name} command (expected switch binding: unknown switch {switch})"
-        ));
+        )
+        .into());
     }
     if !matches!(state, "on" | "off" | "toggle") {
         return Err(format!(
             "Invalid {name} command (expected switch state: unknown state {state})"
-        ));
+        )
+        .into());
     }
     Ok(Command::SwitchBind {
         switch: combo,
@@ -78,7 +87,7 @@ pub(super) fn parse_bind_command(
     args: &[&str],
     keycode: bool,
     unbind: bool,
-) -> Result<Command, String> {
+) -> Result<Command, ParseError> {
     let name = match (keycode, unbind) {
         (false, false) => "bindsym",
         (false, true) => "unbindsym",
@@ -111,14 +120,14 @@ pub(super) fn parse_bind_command(
             // These sway forms target mouse regions or translate keysyms via
             // the live XKB keymap. The runtime command remains fail-loud until
             // those exact semantics have a backing path.
-            option => return Err(format!("unsupported {name} option {option}")),
+            option => return Err(bind_option(name, option)),
         }
         index += 1;
     }
     let remaining = args.get(index..).unwrap_or_default();
     require_bind_args(name, minimum, remaining.len(), true)?;
     let Some((key, command)) = remaining.split_first() else {
-        return Err(format!("Invalid {name} command"));
+        return Err(format!("Invalid {name} command").into());
     };
     Ok(Command::Bind {
         key: join_words(&[key]),
@@ -132,7 +141,7 @@ pub(super) fn parse_bind_command(
     })
 }
 
-pub(super) fn parse_mode(args: &[&str]) -> Result<Command, String> {
+pub(super) fn parse_mode(args: &[&str]) -> Result<Command, ParseError> {
     let (pango_markup, args) = match args {
         [flag, rest @ ..] if *flag == "--pango_markup" => (true, rest),
         _ => (false, args),
@@ -146,38 +155,11 @@ pub(super) fn parse_mode(args: &[&str]) -> Result<Command, String> {
         .into());
     };
     let name = join_words(&[name]);
-    let subcommand = match subcommand {
-        [] => None,
-        [name, rest @ ..] if name.eq_ignore_ascii_case("set") => Some(Box::new(parse_set(rest)?)),
-        // Sway dispatches the nested word through the same handlers as the
-        // top level, with `config->current_mode` pointed at this mode for the
-        // duration (`sway/sway/commands/mode.c:11-21,80-84`).
-        [name, rest @ ..]
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "bindcode"
-                    | "bindgesture"
-                    | "bindswitch"
-                    | "bindsym"
-                    | "unbindcode"
-                    | "unbindgesture"
-                    | "unbindswitch"
-                    | "unbindsym"
-            ) =>
-        {
-            Some(Box::new(match name.to_ascii_lowercase().as_str() {
-                "bindsym" => parse_bind_command(rest, false, false)?,
-                "unbindsym" => parse_bind_command(rest, false, true)?,
-                "bindcode" => parse_bind_command(rest, true, false)?,
-                "unbindcode" => parse_bind_command(rest, true, true)?,
-                "bindswitch" => parse_switch_bind_command(rest, false)?,
-                "unbindswitch" => parse_switch_bind_command(rest, true)?,
-                // Same refusal as the top-level form: swayward has no gesture
-                // command-binding table to insert into.
-                _ => return Err(GESTURE_BINDINGS.into()),
-            }))
-        }
-        [name, ..] => return Err(format!("Unknown/invalid command '{name}'")),
+    // The nested word is one of sway's `mode_handlers`, dispatched through
+    // the same table entry as at the top level.
+    let subcommand = match subcommand.split_first() {
+        None => None,
+        Some((subcommand, rest)) => Some(Box::new(parse_mode_subcommand(subcommand, rest)?)),
     };
     Ok(Command::Mode {
         name,
@@ -186,13 +168,13 @@ pub(super) fn parse_mode(args: &[&str]) -> Result<Command, String> {
     })
 }
 
-pub(super) fn parse_set(args: &[&str]) -> Result<Command, String> {
+pub(super) fn parse_set(args: &[&str]) -> Result<Command, ParseError> {
     checkarg(args.len(), "set", Expected::AtLeast(2))?;
     let [name, value @ ..] = args else {
-        return Err(arity_error(0, "set", Expected::AtLeast(2)));
+        return Err(arity_error(0, "set", Expected::AtLeast(2)).into());
     };
     if !name.starts_with('$') {
-        return Err(format!("variable '{name}' must start with $"));
+        return Err(format!("variable '{name}' must start with $").into());
     }
     Ok(Command::Set {
         name: (*name).to_owned(),

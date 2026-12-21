@@ -32,7 +32,11 @@ def normalized_hash(path):
 
 
 def normalise(text, prefixes):
-    """Replace each (path, placeholder) prefix, in given and resolved spelling."""
+    """Replace each (path, placeholder) prefix, in given and resolved spelling.
+
+    contrib/test-sway-to-kdl.py imports this one for its goldens, so a
+    machine path is hidden the same way in both.
+    """
     spellings = []
     for path, placeholder in prefixes:
         for spelling in {os.path.abspath(path), str(Path(path).resolve())}:

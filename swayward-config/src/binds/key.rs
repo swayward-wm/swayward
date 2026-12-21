@@ -4,7 +4,8 @@ use bitflags::bitflags;
 use miette::miette;
 use smithay::input::keyboard::keysyms::KEY_NoSymbol;
 use smithay::input::keyboard::xkb::{keysym_from_name, KEYSYM_CASE_INSENSITIVE, KEYSYM_NO_FLAGS};
-use smithay::input::keyboard::{keysyms, Keysym};
+use smithay::input::keyboard::Keysym;
+use swayward_ipc::command::Modifier;
 
 use crate::input::ModKey;
 
@@ -42,7 +43,7 @@ impl Trigger {
     pub fn is_modifier(self) -> bool {
         match self {
             Self::CompositorMod | Self::Modifier(_) => true,
-            Self::Keysym(keysym) => !Self::keysym_modifier(keysym).is_empty(),
+            Self::Keysym(keysym) => ModKey::from_keysym(keysym).is_some(),
             _ => false,
         }
     }
@@ -51,7 +52,8 @@ impl Trigger {
         match self {
             Self::CompositorMod => Modifiers::COMPOSITOR,
             Self::Modifier(modifier) => modifier.to_modifiers(),
-            Self::Keysym(keysym) => Self::keysym_modifier(keysym),
+            Self::Keysym(keysym) => ModKey::from_keysym(keysym)
+                .map_or_else(Modifiers::empty, |modifier| modifier.to_modifiers()),
             _ => Modifiers::empty(),
         }
     }
@@ -65,16 +67,23 @@ impl Trigger {
                 | Trigger::Modifier(_)
         )
     }
+}
 
-    fn keysym_modifier(keysym: Keysym) -> Modifiers {
-        match keysym.raw() {
-            keysyms::KEY_Control_L | keysyms::KEY_Control_R => Modifiers::CTRL,
-            keysyms::KEY_Shift_L | keysyms::KEY_Shift_R => Modifiers::SHIFT,
-            keysyms::KEY_Alt_L | keysyms::KEY_Alt_R => Modifiers::ALT,
-            keysyms::KEY_Super_L | keysyms::KEY_Super_R => Modifiers::SUPER,
-            keysyms::KEY_ISO_Level3_Shift => Modifiers::ISO_LEVEL3_SHIFT,
-            keysyms::KEY_ISO_Level5_Shift => Modifiers::ISO_LEVEL5_SHIFT,
-            _ => Modifiers::empty(),
+impl Modifiers {
+    /// The bit a named modifier sets.
+    ///
+    /// `Modifier` is the single name table, so `Mod1` and `Alt` mean the same
+    /// here, in a `mod-key` and in sway's `floating_modifier` command.
+    fn named(modifier: Modifier) -> Self {
+        match modifier {
+            Modifier::Lock => Self::CAPS,
+            Modifier::Num => Self::NUM,
+            Modifier::Ctrl => Self::CTRL,
+            Modifier::Shift => Self::SHIFT,
+            Modifier::Alt => Self::ALT,
+            Modifier::Super => Self::SUPER,
+            Modifier::IsoLevel3Shift => Self::ISO_LEVEL3_SHIFT,
+            Modifier::IsoLevel5Shift => Self::ISO_LEVEL5_SHIFT,
         }
     }
 }
@@ -122,33 +131,10 @@ impl FromStr for Key {
         for part in split {
             let part = part.trim();
             if part.eq_ignore_ascii_case("mod") {
-                modifiers |= Modifiers::COMPOSITOR
-            } else if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("control") {
-                modifiers |= Modifiers::CTRL;
-            } else if part.eq_ignore_ascii_case("shift") {
-                modifiers |= Modifiers::SHIFT;
-            } else if part.eq_ignore_ascii_case("lock") {
-                modifiers |= Modifiers::CAPS;
-            } else if part.eq_ignore_ascii_case("alt") || part.eq_ignore_ascii_case("mod1") {
-                modifiers |= Modifiers::ALT;
-            } else if part.eq_ignore_ascii_case("super")
-                || part.eq_ignore_ascii_case("logo")
-                || part.eq_ignore_ascii_case("win")
-                || part.eq_ignore_ascii_case("mod4")
-            {
-                modifiers |= Modifiers::SUPER;
-            } else if part.eq_ignore_ascii_case("num") || part.eq_ignore_ascii_case("mod2") {
-                modifiers |= Modifiers::NUM;
-            } else if part.eq_ignore_ascii_case("iso_level3_shift")
-                || part.eq_ignore_ascii_case("mod5")
-            {
-                modifiers |= Modifiers::ISO_LEVEL3_SHIFT;
-            } else if part.eq_ignore_ascii_case("iso_level5_shift")
-                || part.eq_ignore_ascii_case("mod3")
-            {
-                modifiers |= Modifiers::ISO_LEVEL5_SHIFT;
+                modifiers |= Modifiers::COMPOSITOR;
             } else {
-                return Err(miette!("invalid modifier: {part}"));
+                modifiers |=
+                    Modifiers::named(part.parse().map_err(|error: String| miette!(error))?);
             }
         }
 
@@ -166,18 +152,15 @@ impl FromStr for Key {
             Trigger::Keycode(keycode)
         } else if key.eq_ignore_ascii_case("mod") {
             Trigger::CompositorMod
-        } else if key.eq_ignore_ascii_case("ctrl") || key.eq_ignore_ascii_case("control") {
-            Trigger::Modifier(ModKey::Ctrl)
-        } else if key.eq_ignore_ascii_case("shift") {
-            Trigger::Modifier(ModKey::Shift)
-        } else if key.eq_ignore_ascii_case("alt") {
-            Trigger::Modifier(ModKey::Alt)
-        } else if key.eq_ignore_ascii_case("super") || key.eq_ignore_ascii_case("win") {
-            Trigger::Modifier(ModKey::Super)
-        } else if key.eq_ignore_ascii_case("iso_level3_shift") || key.eq_ignore_ascii_case("mod5") {
-            Trigger::Modifier(ModKey::IsoLevel3Shift)
-        } else if key.eq_ignore_ascii_case("iso_level5_shift") || key.eq_ignore_ascii_case("mod3") {
-            Trigger::Modifier(ModKey::IsoLevel5Shift)
+        } else if let Some(modifier) = key
+            .parse::<Modifier>()
+            .ok()
+            .and_then(|modifier| ModKey::try_from(modifier).ok())
+        {
+            // A bare modifier name is a trigger of its own. The lock
+            // modifiers have no `ModKey`, so they fall through to the keysym
+            // lookup, which finds Caps_Lock and Num_Lock by name.
+            Trigger::Modifier(modifier)
         } else if key.eq_ignore_ascii_case("MouseLeft") {
             Trigger::MouseLeft
         } else if key.eq_ignore_ascii_case("MouseRight") {

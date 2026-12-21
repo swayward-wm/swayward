@@ -355,12 +355,17 @@ impl State {
 
                     if self
                         .swayward
-                        .mods_with_tablet_stylus_binds
+                        .pointer_bind_modifiers
+                        .stylus
                         .contains(&modifiers)
                     {
                         let bind = {
                             let config = self.swayward.config.borrow();
-                            let bindings = config.binds.0.iter();
+                            let bindings = active_configured_binds(
+                                &config,
+                                &self.swayward.binding_mode,
+                                false,
+                            );
                             find_configured_bind_for_device(
                                 bindings,
                                 mod_key,
@@ -375,7 +380,7 @@ impl State {
                         });
                         if let Some(bind) = bind {
                             self.swayward.suppressed_buttons.insert(button);
-                            self.handle_bind(bind.clone());
+                            self.handle_bind(bind);
                             return;
                         }
                     }

@@ -74,16 +74,9 @@ fn move_target_to_adjacent_output(
     else {
         return;
     };
-    let (horizontal, positive) = match direction {
-        Direction::Left => (true, false),
-        Direction::Right => (true, true),
-        Direction::Up => (false, false),
-        Direction::Down => (false, true),
-    };
-    if let Some(output) =
-        state
-            .swayward
-            .adjacent_output(reference, reference_point, horizontal, positive)
+    if let Some(output) = state
+        .swayward
+        .adjacent_output(reference, reference_point, direction)
     {
         let layout_direction = match direction {
             Direction::Left => crate::layout::tiling_tree::Direction::Left,
@@ -276,14 +269,7 @@ pub(super) fn set_client_colors(
         ),
     };
     let mut config = state.swayward.config.borrow_mut();
-    let titlebar = &mut config.layout.titlebar;
-    *match class {
-        ClientColorClass::Focused => &mut titlebar.focused,
-        ClientColorClass::FocusedInactive => &mut titlebar.focused_inactive,
-        ClientColorClass::FocusedTabTitle => &mut titlebar.focused_tab_title,
-        ClientColorClass::Unfocused => &mut titlebar.unfocused,
-        ClientColorClass::Urgent => &mut titlebar.urgent,
-    } = colors;
+    *config.layout.titlebar.colors_mut(class) = colors;
     state.swayward.layout.update_config(&config);
     drop(config);
     state.swayward.queue_redraw_all();
@@ -1011,15 +997,21 @@ pub(super) fn matching_targets(state: &State, criteria: &criteria::Criteria) -> 
     // the workspace focused it matches nothing (`criteria_matches_view`,
     // sway/sway/criteria.c:193-197, 453-465).
     let focused_id = focused_id(state).filter(|_| focused_node(state) == FocusedNode::View);
-    let focused_info = windows()
-        .find(|snapshot| Some(snapshot.id) == focused_id)
-        .map(|snapshot| snapshot.info(state))
-        .unwrap_or_default();
+    // `con_id=__focused__` resolves against the seat's focused container,
+    // which may be a split with no view in it, so it is not the focused
+    // view's id (`sway/sway/criteria.c:682-690`).
+    let focus = criteria::Focus {
+        view: windows()
+            .find(|snapshot| Some(snapshot.id) == focused_id)
+            .map(|snapshot| snapshot.info(state))
+            .unwrap_or_default(),
+        con_id: focused_con_id(state),
+    };
     if let Some(order) = criteria.urgent() {
         // Sway stable-sorts the urgent views by urgency time and takes the
         // oldest or the latest (`sway/sway/criteria.c:434-447`).
         let mut urgent = windows()
-            .filter(|snapshot| criteria.matches(&snapshot.info(state), &focused_info))
+            .filter(|snapshot| criteria.matches(&snapshot.info(state), &focus))
             .collect::<Vec<_>>();
         urgent.sort_by_key(|snapshot| snapshot.urgent_since);
         if matches!(order, criteria::Urgent::Latest) {
@@ -1038,7 +1030,7 @@ pub(super) fn matching_targets(state: &State, criteria: &criteria::Criteria) -> 
     for candidate in &candidates {
         let found = match candidate {
             Candidate::Window(snapshot) => criteria
-                .matches(&snapshot.info(state), &focused_info)
+                .matches(&snapshot.info(state), &focus)
                 .then_some(Match {
                     target: CommandTarget::Window(snapshot.id),
                     node: None,
@@ -1051,7 +1043,7 @@ pub(super) fn matching_targets(state: &State, criteria: &criteria::Criteria) -> 
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 criteria
-                    .matches_container(crate::ipc::tree::container_id(*node) as u64, marks)
+                    .matches_container(crate::ipc::tree::container_id(*node) as u64, marks, &focus)
                     .then_some(Match {
                         target: *target,
                         node: Some(*node),
@@ -1089,8 +1081,8 @@ pub fn run_for_window(state: &mut State, id: crate::window::mapped::MappedId) {
         .swayward
         .for_window
         .iter()
-        .filter_map(|(raw, command, criteria)| {
-            let key = (id, raw.clone(), command.clone());
+        .filter_map(|(criteria, command)| {
+            let key = (id, criteria.raw().to_owned(), command.clone());
             (!state.swayward.executed_for_window.contains(&key)
                 && matching_ids(state, criteria).contains(&id))
             .then_some(key)

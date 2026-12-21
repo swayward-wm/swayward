@@ -3,31 +3,30 @@ use super::*;
 pub(super) const INVALID_LAYOUT_ARGUMENT: &str = "Invalid argument.";
 pub(super) const INVALID_LAYOUT_INDEX: &str = "Invalid layout index.";
 
-pub(super) fn parse_input_command(args: &[&str]) -> Result<Command, String> {
+pub(super) fn parse_input_command(args: &[&str]) -> Result<Command, ParseError> {
     let [identifier, subcommand, values @ ..] = args else {
-        return Err(INPUT_SUBCOMMAND.into());
+        return Err(input_subcommand(args));
     };
     // Sway looks input subcommands up case-insensitively
     // (`sway/sway/commands.c:145-149`, `sway/sway/commands/input.c:42`).
     if !subcommand.eq_ignore_ascii_case("xkb_switch_layout") {
-        return Err(INPUT_SUBCOMMAND.into());
+        return Err(input_subcommand(args));
     }
     let [target] = values else {
-        return Err(arity_error(
-            values.len(),
-            "xkb_switch_layout",
-            Expected::EqualTo(1),
-        ));
+        return Err(arity_error(values.len(), "xkb_switch_layout", Expected::EqualTo(1)).into());
     };
+    // Sway reports a bad layout as CMD_FAILURE
+    // (`sway/sway/commands/input/xkb_switch_layout.c:66-71`).
+    let invalid = || ParseError::failure(INVALID_LAYOUT_ARGUMENT);
     let target = match *target {
         "next" => XkbLayoutTarget::Next,
         "prev" => XkbLayoutTarget::Prev,
         value => {
-            let index: i64 = value.parse().map_err(|_| INVALID_LAYOUT_ARGUMENT)?;
+            let index: i64 = value.parse().map_err(|_| invalid())?;
             if index < 0 {
-                return Err(INVALID_LAYOUT_INDEX.into());
+                return Err(ParseError::failure(INVALID_LAYOUT_INDEX));
             }
-            XkbLayoutTarget::Index(index.try_into().map_err(|_| INVALID_LAYOUT_ARGUMENT)?)
+            XkbLayoutTarget::Index(index.try_into().map_err(|_| invalid())?)
         }
     };
     Ok(Command::InputSwitchLayout {
@@ -38,7 +37,7 @@ pub(super) fn parse_input_command(args: &[&str]) -> Result<Command, String> {
 
 /// One output subcommand parsed from the arguments after its name, with the
 /// number of arguments it consumed.
-type OutputSubcommand = fn(&str, &[&str]) -> Result<(crate::OutputAction, usize), String>;
+type OutputSubcommand = fn(&str, &[&str]) -> Result<(crate::OutputAction, usize), ParseError>;
 
 /// Sway's output subcommands (`sway/sway/commands/output.c:9-30`), matched
 /// case-insensitively.
@@ -56,9 +55,9 @@ const OUTPUT_SUBCOMMANDS: &[(&[&str], OutputSubcommand)] = &[
     (&["power", "dpms"], parse_output_power),
 ];
 
-pub(super) fn parse_output_command(args: &[&str]) -> Result<Command, String> {
+pub(super) fn parse_output_command(args: &[&str]) -> Result<Command, ParseError> {
     let Some((target, mut args)) = args.split_first() else {
-        return Err(arity_error(0, "output", Expected::AtLeast(1)));
+        return Err(arity_error(0, "output", Expected::AtLeast(1)).into());
     };
     let mut actions = Vec::new();
     while let Some((name, rest)) = args.split_first() {
@@ -67,7 +66,7 @@ pub(super) fn parse_output_command(args: &[&str]) -> Result<Command, String> {
             .iter()
             .find(|(names, _)| names.contains(&lowercase.as_str()))
         else {
-            return Err(format!("Invalid output subcommand: {name}."));
+            return Err(output_subcommand(name));
         };
         let (action, consumed) = parse(target, rest)?;
         action.validate()?;
@@ -83,7 +82,7 @@ pub(super) fn parse_output_command(args: &[&str]) -> Result<Command, String> {
         }
         args = rest
             .get(consumed..)
-            .ok_or_else(|| format!("Invalid output subcommand: {name}."))?;
+            .ok_or_else(|| output_subcommand(name))?;
     }
 
     Ok(Command::Output {
@@ -92,7 +91,10 @@ pub(super) fn parse_output_command(args: &[&str]) -> Result<Command, String> {
     })
 }
 
-fn parse_output_toggle(target: &str, _: &[&str]) -> Result<(crate::OutputAction, usize), String> {
+fn parse_output_toggle(
+    target: &str,
+    _: &[&str],
+) -> Result<(crate::OutputAction, usize), ParseError> {
     // `sway/sway/commands/output/toggle.c:12-15`.
     if target == "*" {
         return Err("Cannot apply toggle to all outputs.".into());
@@ -100,7 +102,7 @@ fn parse_output_toggle(target: &str, _: &[&str]) -> Result<(crate::OutputAction,
     Ok((crate::OutputAction::Toggle, 0))
 }
 
-fn parse_output_mode(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, usize), String> {
+fn parse_output_mode(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, usize), ParseError> {
     let (custom, rest) = match rest {
         [flag, rest @ ..] if *flag == "--custom" => (true, rest),
         rest => (false, rest),
@@ -142,7 +144,7 @@ fn parse_output_mode(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, usi
     Ok((action, usize::from(custom) + consumed))
 }
 
-fn parse_output_scale(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, usize), String> {
+fn parse_output_scale(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, usize), ParseError> {
     let Some(value) = rest.first() else {
         return Err("Missing scale argument.".into());
     };
@@ -168,7 +170,10 @@ fn parse_output_scale(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, us
     Ok((crate::OutputAction::Scale { scale }, 1))
 }
 
-fn parse_output_transform(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, usize), String> {
+fn parse_output_transform(
+    _: &str,
+    rest: &[&str],
+) -> Result<(crate::OutputAction, usize), ParseError> {
     let Some(value) = rest.first() else {
         return Err("Missing transform argument.".into());
     };
@@ -187,7 +192,10 @@ fn parse_output_transform(_: &str, rest: &[&str]) -> Result<(crate::OutputAction
     Ok((crate::OutputAction::Transform { transform }, 1))
 }
 
-fn parse_output_position(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, usize), String> {
+fn parse_output_position(
+    _: &str,
+    rest: &[&str],
+) -> Result<(crate::OutputAction, usize), ParseError> {
     let Some(value) = rest.first() else {
         return Err("Missing position argument.".into());
     };
@@ -214,17 +222,17 @@ fn parse_output_position(_: &str, rest: &[&str]) -> Result<(crate::OutputAction,
 fn parse_output_adaptive_sync(
     target: &str,
     rest: &[&str],
-) -> Result<(crate::OutputAction, usize), String> {
+) -> Result<(crate::OutputAction, usize), ParseError> {
     let Some(value) = rest.first() else {
         return Err("Missing adaptive_sync argument".into());
     };
     if value.eq_ignore_ascii_case("toggle") {
         return Err(if target == "*" {
-            "Cannot apply toggle to all outputs"
+            ParseError::invalid("Cannot apply toggle to all outputs")
         } else {
-            ADAPTIVE_SYNC_TOGGLE
-        }
-        .into());
+            // Sway accepts this; swayward has no per-output toggle state.
+            ParseError::unimplemented(ADAPTIVE_SYNC_TOGGLE)
+        });
     }
     Ok((
         crate::OutputAction::Vrr {
@@ -237,7 +245,10 @@ fn parse_output_adaptive_sync(
     ))
 }
 
-fn parse_output_bit_depth(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, usize), String> {
+fn parse_output_bit_depth(
+    _: &str,
+    rest: &[&str],
+) -> Result<(crate::OutputAction, usize), ParseError> {
     let Some(value) = rest.first() else {
         return Err("Missing bit depth argument.".into());
     };
@@ -250,7 +261,10 @@ fn parse_output_bit_depth(_: &str, rest: &[&str]) -> Result<(crate::OutputAction
     Ok((crate::OutputAction::MaxBpc { max_bpc }, 1))
 }
 
-fn parse_output_modeline(_: &str, rest: &[&str]) -> Result<(crate::OutputAction, usize), String> {
+fn parse_output_modeline(
+    _: &str,
+    rest: &[&str],
+) -> Result<(crate::OutputAction, usize), ParseError> {
     const INVALID: &str = "Invalid modeline";
     let [clock, timings @ .., hsync_polarity, vsync_polarity] = rest.get(..11).ok_or(INVALID)?
     else {
@@ -285,7 +299,10 @@ fn parse_polarity<T: std::str::FromStr<Err = &'static str>>(value: &str) -> Resu
     value.to_ascii_lowercase().parse().map_err(str::to_owned)
 }
 
-fn parse_output_power(target: &str, rest: &[&str]) -> Result<(crate::OutputAction, usize), String> {
+fn parse_output_power(
+    target: &str,
+    rest: &[&str],
+) -> Result<(crate::OutputAction, usize), ParseError> {
     let Some(value) = rest.first() else {
         return Err("Missing power argument".into());
     };

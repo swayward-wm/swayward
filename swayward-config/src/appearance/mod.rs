@@ -13,6 +13,7 @@ pub use titlebar::*;
 #[cfg(test)]
 mod tests {
     use insta::{assert_debug_snapshot, assert_snapshot};
+    use swayward_ipc::command::ClientColorClass;
 
     use super::*;
     use crate::utils::MergeWith;
@@ -23,19 +24,21 @@ mod tests {
         let titlebar = Titlebar::default();
 
         assert_eq!(
-            titlebar.focused.background_color,
+            titlebar.colors(ClientColorClass::Focused).background_color,
             Color::from_rgba8_unpremul(0x28, 0x55, 0x77, 0xff)
         );
         assert_eq!(
-            titlebar.focused_inactive.background_color,
+            titlebar
+                .colors(ClientColorClass::FocusedInactive)
+                .background_color,
             Color::from_rgba8_unpremul(0x5f, 0x67, 0x6a, 0xff)
         );
         assert_eq!(
-            titlebar.unfocused.text_color,
+            titlebar.colors(ClientColorClass::Unfocused).text_color,
             Color::from_rgba8_unpremul(0x88, 0x88, 0x88, 0xff)
         );
         assert_eq!(
-            titlebar.urgent.background_color,
+            titlebar.colors(ClientColorClass::Urgent).background_color,
             Color::from_rgba8_unpremul(0x90, 0, 0, 0xff)
         );
     }

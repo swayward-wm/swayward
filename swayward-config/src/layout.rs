@@ -1,6 +1,12 @@
 use std::str::FromStr;
 
 use knuffel::errors::DecodeError;
+// The sway settings a command and the config both name are defined once, in
+// `swayward-ipc`, so a value cannot mean one thing here and another there.
+pub use swayward_ipc::command::{
+    Border as SwayBorder, DefaultBorderStyle as SwayBorderStyle, FocusWrapping, HideEdgeBorders,
+    SmartBorders, SmartGaps,
+};
 use swayward_ipc::SizeChange;
 
 use crate::appearance::{
@@ -29,9 +35,9 @@ pub struct Layout {
     pub smart_gaps: SmartGaps,
     /// Border style applied to a new window when no rule overrides it.
     ///
-    /// sway's `default_border` / `default_floating_border`. Stored as the IPC
-    /// border style so the command, the window rule and the tile all speak
-    /// the same type.
+    /// sway's `default_border` / `default_floating_border`. The style is the
+    /// subset `default_border` accepts, which is why it is not the full
+    /// [`swayward_ipc::command::BorderStyle`] the `border` command takes.
     pub default_border: SwayBorderDefault,
     pub default_floating_border: SwayBorderDefault,
     pub floating_minimum_size: FloatingSize,
@@ -113,8 +119,6 @@ impl MergeWith<LayoutPart> for Layout {
             hide_edge_borders,
             smart_borders,
             smart_gaps,
-            default_border,
-            default_floating_border,
             floating_minimum_size,
             floating_maximum_size,
             struts,
@@ -122,6 +126,12 @@ impl MergeWith<LayoutPart> for Layout {
             fullscreen_backdrop_color,
         );
 
+        if let Some(x) = part.default_border {
+            self.default_border = x.into();
+        }
+        if let Some(x) = part.default_floating_border {
+            self.default_floating_border = x.into();
+        }
         if let Some(x) = part.default_column_width {
             self.default_column_width = x.0;
         }
@@ -180,9 +190,9 @@ pub struct LayoutPart {
     #[knuffel(child, unwrap(argument, str))]
     pub smart_gaps: Option<SmartGaps>,
     #[knuffel(child)]
-    pub default_border: Option<SwayBorderDefault>,
+    pub default_border: Option<SwayBorderDefaultPart>,
     #[knuffel(child)]
-    pub default_floating_border: Option<SwayBorderDefault>,
+    pub default_floating_border: Option<SwayBorderDefaultPart>,
     #[knuffel(child)]
     pub floating_minimum_size: Option<FloatingSize>,
     #[knuffel(child)]
@@ -267,56 +277,14 @@ impl FromStr for WorkspaceLayout {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DefaultPresetSize(pub Option<PresetSize>);
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum SmartGaps {
-    #[default]
-    Off,
-    On,
-    InverseOuter,
-}
-
-impl FromStr for SmartGaps {
-    type Err = miette::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.to_ascii_lowercase().as_str() {
-            "off" => Ok(Self::Off),
-            "on" => Ok(Self::On),
-            "inverse-outer" => Ok(Self::InverseOuter),
-            _ => Err(miette::miette!("unknown smart gaps mode `{value}`")),
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum FocusWrapping {
-    #[default]
-    Yes,
-    No,
-    Force,
-    Workspace,
-}
-
-impl FromStr for FocusWrapping {
-    type Err = miette::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match &*value.to_ascii_lowercase() {
-            "yes" => Ok(Self::Yes),
-            "no" => Ok(Self::No),
-            "force" => Ok(Self::Force),
-            "workspace" => Ok(Self::Workspace),
-            _ => Err(miette::miette!("unknown focus wrapping mode `{value}`")),
-        }
-    }
-}
-
 #[cfg(test)]
 mod sway_enum_tests {
     use super::*;
 
+    /// The config-only settings keep their own `FromStr`; the ones a sway
+    /// command also sets are spelt and tested in `swayward-ipc`.
     #[test]
-    fn parses_case_insensitive_sway_enums() {
+    fn parses_case_insensitive_config_only_enums() {
         assert_eq!(
             "Horizontal".parse::<DefaultOrientation>().unwrap(),
             DefaultOrientation::Horizontal
@@ -325,27 +293,11 @@ mod sway_enum_tests {
             "Tabbed".parse::<WorkspaceLayout>().unwrap(),
             WorkspaceLayout::Tabbed
         );
-        for (value, expected) in [
-            ("YES", FocusWrapping::Yes),
-            ("No", FocusWrapping::No),
-            ("force", FocusWrapping::Force),
-            ("wOrKsPaCe", FocusWrapping::Workspace),
-        ] {
-            assert_eq!(value.parse::<FocusWrapping>().unwrap(), expected);
-        }
     }
 
     #[test]
     fn layout_defaults_to_sways_zero_gaps() {
         assert_eq!(Layout::default().gaps, 0.);
-    }
-
-    #[test]
-    fn accepts_sways_smart_border_no_gaps_spelling() {
-        assert_eq!(
-            "no_gaps".parse::<SmartBorders>().unwrap(),
-            SmartBorders::NoGaps
-        );
     }
 }
 
@@ -398,89 +350,23 @@ pub struct Struts {
     pub bottom: FloatOrInt<-65535, 65535>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
-pub enum HideEdgeBorders {
-    #[default]
-    None,
-    Vertical,
-    Horizontal,
-    Both,
-}
-
-impl FromStr for HideEdgeBorders {
-    type Err = miette::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "none" => Ok(Self::None),
-            "vertical" => Ok(Self::Vertical),
-            "horizontal" => Ok(Self::Horizontal),
-            "both" => Ok(Self::Both),
-            _ => Err(miette::miette!("unknown edge border mode `{value}`")),
-        }
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
-pub enum SmartBorders {
-    #[default]
-    Off,
-    On,
-    NoGaps,
-}
-
-impl FromStr for SmartBorders {
-    type Err = miette::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "off" => Ok(Self::Off),
-            "on" => Ok(Self::On),
-            "no-gaps" | "no_gaps" => Ok(Self::NoGaps),
-            _ => Err(miette::miette!("unknown smart border mode `{value}`")),
-        }
-    }
-}
-
 /// sway's `default_border`: a style and an optional explicit width.
+pub type SwayBorderDefault = SwayBorder<SwayBorderStyle>;
+
+/// The KDL spelling of a [`SwayBorderDefault`].
 #[derive(knuffel::Decode, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SwayBorderDefault {
+pub struct SwayBorderDefaultPart {
     #[knuffel(argument, str)]
     pub style: SwayBorderStyle,
     #[knuffel(property)]
     pub width: Option<u16>,
 }
 
-impl Default for SwayBorderDefault {
-    fn default() -> Self {
+impl From<SwayBorderDefaultPart> for SwayBorderDefault {
+    fn from(part: SwayBorderDefaultPart) -> Self {
         Self {
-            style: SwayBorderStyle::Normal,
-            width: None,
-        }
-    }
-}
-
-/// The subset of sway border styles a default may take.
-///
-/// `csd` and `toggle` are valid for the `border` command but not as a default
-/// (`sway/sway/commands/default_border.c:12-21`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum SwayBorderStyle {
-    None,
-    #[default]
-    Normal,
-    Pixel,
-}
-
-impl FromStr for SwayBorderStyle {
-    type Err = miette::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "none" => Ok(Self::None),
-            "normal" => Ok(Self::Normal),
-            "pixel" => Ok(Self::Pixel),
-            _ => Err(miette::miette!("unknown border style `{value}`")),
+            style: part.style,
+            width: part.width,
         }
     }
 }

@@ -19,6 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
 SCRIPT = Path(__file__).with_name("sway-to-kdl")
+CORPUS = Path(__file__).with_name("sway-to-kdl-corpus")
 
 # Every translator run is compared with a committed golden: the input, stdout
 # and stderr between marker lines. SWAY_TO_KDL_UPDATE_GOLDENS=1 rewrites them;
@@ -29,16 +30,28 @@ UPDATE_GOLDENS = os.environ.get("SWAY_TO_KDL_UPDATE_GOLDENS") == "1"
 TRACE = os.environ.get("SWAY_TO_KDL_TRACE")
 
 
-def prefix_spellings(path, placeholder):
-    path = Path(path)
-    return [(os.path.abspath(path), placeholder), (str(path.resolve()), placeholder)]
+def load_contrib(path, name):
+    """The contrib script at path, imported as name.
+
+    The scripts have no .py suffix, so spec_from_file_location needs a
+    loader. Each one runs standalone, and nothing in it runs on import.
+    """
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses resolves annotations through sys.modules on Python 3.9.
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
 
 
-def normalise(text, prefixes):
-    # Longest first, so a resolved spelling that extends a given one wins.
-    for prefix, placeholder in sorted(prefixes, key=lambda p: -len(p[0])):
-        text = text.replace(prefix, placeholder)
-    return text
+def load_script():
+    return load_contrib(SCRIPT, "sway_to_kdl")
+
+
+# One normalise, the corpus audit's: it replaces each (path, placeholder)
+# prefix in both its given and its resolved spelling.
+normalise = load_contrib(CORPUS, "sway_to_kdl_corpus").normalise
 
 
 def golden_section(name, content):
@@ -95,9 +108,9 @@ class TranslatorTests(unittest.TestCase):
         )
         self.golden_calls += 1
         golden = GOLDENS / f"{self._testMethodName}.{self.golden_calls}.golden"
-        prefixes = prefix_spellings(ROOT, "<repo>")
+        prefixes = [(ROOT, "<repo>")]
         if tmp is not None:
-            prefixes += prefix_spellings(tmp, "<tmp>")
+            prefixes.append((tmp, "<tmp>"))
         # An input byte that is not UTF-8 is recorded as a \\xNN escape.
         sections = [
             golden_section(
@@ -346,6 +359,59 @@ bindsym Mod5+q workspace 1
                     f"// sway-to-kdl: sway xkb_numlock {value}", result.stdout
                 )
                 self.assertIn("manual attention: none", result.stderr)
+
+    def test_xkb_numlock_toggle_reads_sways_constant_false(self):
+        # input_cmd_xkb_numlock passes parse_boolean the constant false, not
+        # the numlock set so far, so a toggle after `enabled` leaves numlock
+        # on rather than switching it off.
+        for source, expected in [
+            ("xkb_numlock enabled\n    xkb_numlock toggle\n", "numlock\n"),
+            ("xkb_numlock disabled\n    xkb_numlock toggle\n", "numlock\n"),
+            ("xkb_numlock toggle\n    xkb_numlock toggle\n", "numlock\n"),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(
+                    f"input type:keyboard {{\n    {source}}}\n"
+                )
+                self.assertIn(expected, result.stdout)
+                self.assertNotIn("numlock false", result.stdout)
+                self.assertIn("manual attention: none", result.stderr)
+
+    def test_input_booleans_read_sways_boolean_vocabulary(self):
+        # Each libinput toggle goes through parse_boolean against the
+        # constant true (sway/commands/input/tap.c and its kin), so sway's
+        # whole true vocabulary enables it and toggle disables it.
+        for item, expected in [
+            ("tap 1", "tap\n"),
+            ("tap yes", "tap\n"),
+            ("tap enabled", "tap\n"),
+            ("natural_scroll on", "natural-scroll\n"),
+            ("middle_emulation true", "middle-emulation\n"),
+            ("drag yes", "drag true\n"),
+            ("drag 0", "drag false\n"),
+            ("drag toggle", "drag false\n"),
+            ("drag_lock enabled", "drag-lock\n"),
+        ]:
+            with self.subTest(item=item):
+                result = self.translate(f"input type:touchpad {{\n    {item}\n}}\n")
+                self.assertIn(expected, result.stdout)
+                self.assertIn("manual attention: none", result.stderr)
+
+        # A toggle disables the flags, which are written by their absence.
+        result = self.translate(
+            "input type:touchpad {\n    tap enabled\n    tap toggle\n}\n"
+        )
+        self.assertNotIn("    tap\n", result.stdout)
+        self.assertIn("// sway-to-kdl: sway tap toggle", result.stdout)
+        self.assertIn("manual attention: none", result.stderr)
+
+        # A word that is no sway boolean stays fail-loud rather than
+        # translating as off: swayward has no sticky drag lock.
+        for item in ["drag_lock enabled_sticky", "tap sometimes"]:
+            with self.subTest(item=item):
+                result = self.translate(f"input type:touchpad {{\n    {item}\n}}\n")
+                self.assertIn(f"unhandled input directive: {item}", result.stdout)
+                self.assertIn("manual attention: 1 directive(s)", result.stderr)
 
     def test_single_line_and_generic_input_selectors_translate(self):
         result = self.translate(
@@ -1378,8 +1444,11 @@ bindsym Mod5+q workspace 1
 
         for source, expected in [
             ("smart_borders sometimes\n", "off"),
+            # cmd_smart_borders passes parse_boolean the constant true, not
+            # its own smart_borders, so every toggle turns them off.
             ("smart_borders on\nsmart_borders toggle\n", "off"),
-            ("smart_borders off\nsmart_borders toggle\n", "on"),
+            ("smart_borders off\nsmart_borders toggle\n", "off"),
+            ("smart_borders no_gaps\nsmart_borders toggle\n", "off"),
         ]:
             with self.subTest(source=source):
                 result = self.translate(source)
@@ -1828,6 +1897,342 @@ bindsym Mod5+q workspace 1
         result = self.translate("workspace_auto_back_and_forth no\n")
         self.assertIn("workspace-auto-back-and-forth false", result.stdout)
         self.assertIn("manual attention: none", result.stderr)
+
+    def test_single_argument_settings_accept_quoted_arguments(self):
+        # The settings read config_command's arguments, so a quoted one is
+        # the word it spells (sway/commands.c:409-423).
+        for source, expected in [
+            ('title_align "center"\n', 'alignment "center"'),
+            ("title_align 'center'\n", 'alignment "center"'),
+            ('smart_gaps "on"\n', 'smart-gaps "on"'),
+            ('workspace_layout "tabbed"\n', 'workspace-layout "tabbed"'),
+            ('tiling_drag_threshold "17"\n', "tiling-drag-threshold 17"),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(expected, result.stdout)
+                self.assertIn("manual attention: none", result.stderr)
+
+    def test_every_boolean_setting_reads_sways_boolean_words(self):
+        # parse_boolean's true words and `toggle` work for every boolean
+        # setting, against the setting's current value (common/util.c:40-54).
+        for source, expected in [
+            ("smart_gaps yes\n", 'smart-gaps "on"'),
+            ("smart_gaps enabled\n", 'smart-gaps "on"'),
+            ("smart_gaps 1\n", 'smart-gaps "on"'),
+            ("smart_gaps toggle\n", 'smart-gaps "on"'),
+            ("smart_gaps on\nsmart_gaps toggle\n", 'smart-gaps "off"'),
+            ("smart_gaps toggle\nsmart_gaps toggle\n", 'smart-gaps "off"'),
+            ("smart_gaps inverse_outer\n", 'smart-gaps "inverse-outer"'),
+            # i3's force_focus_wrapping no is sway's ordinary wrapping.
+            ("force_focus_wrapping toggle\n", 'focus-wrapping "force"'),
+            ("force_focus_wrapping yes\n", 'focus-wrapping "force"'),
+            ("force_focus_wrapping no\n", 'focus-wrapping "yes"'),
+            (
+                "force_focus_wrapping toggle\nforce_focus_wrapping toggle\n",
+                'focus-wrapping "yes"',
+            ),
+            # Sway wraps unless the config says no, so the first toggle is no.
+            ("focus_wrapping toggle\n", 'focus-wrapping "no"'),
+            ("focus_wrapping no\nfocus_wrapping toggle\n", 'focus-wrapping "yes"'),
+            ("focus_wrapping enabled\n", 'focus-wrapping "yes"'),
+            ("show_marks toggle\n", "show-marks false"),
+            ("show_marks no\nshow_marks toggle\n", "show-marks true"),
+            ("tiling_drag toggle\n", "tiling-drag false"),
+            ("tiling_drag disable\ntiling_drag toggle\n", "tiling-drag true"),
+            ("primary_selection toggle\n", "clipboard { disable-primary; }"),
+            ("xwayland toggle\n", "xwayland-satellite {"),
+            # These three pass parse_boolean the constant true rather than
+            # their own state, so a toggle after an explicit off disables
+            # them again instead of restoring them.
+            ("smart_borders toggle\n", 'smart-borders "off"'),
+            (
+                "xwayland disable\nxwayland toggle\n",
+                "xwayland-satellite {\n    off\n}",
+            ),
+            (
+                "primary_selection disable\nprimary_selection toggle\n",
+                "clipboard { disable-primary; }",
+            ),
+            # cmd_focus_wrapping compares its mode with WRAP_YES, so force
+            # and workspace are both not-yes and toggle to yes.
+            ("focus_wrapping force\nfocus_wrapping toggle\n", 'focus-wrapping "yes"'),
+            (
+                "focus_wrapping workspace\nfocus_wrapping toggle\n",
+                'focus-wrapping "yes"',
+            ),
+            ("focus_wrapping yes\nfocus_wrapping toggle\n", 'focus-wrapping "no"'),
+            # cmd_smart_gaps passes parse_boolean its enum, and the nonzero
+            # SMART_GAPS_INVERSE_OUTER reads as true.
+            ("smart_gaps inverse_outer\nsmart_gaps toggle\n", 'smart-gaps "off"'),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(expected, result.stdout)
+                self.assertIn("manual attention: none", result.stderr)
+
+    def test_workspace_auto_back_and_forth_toggles_to_true(self):
+        result = self.translate("workspace_auto_back_and_forth toggle\n")
+        self.assertIn("workspace-auto-back-and-forth\n", result.stdout)
+        self.assertNotIn("workspace-auto-back-and-forth false", result.stdout)
+        self.assertIn("manual attention: none", result.stderr)
+
+        result = self.translate(
+            "workspace_auto_back_and_forth toggle\n"
+            "workspace_auto_back_and_forth toggle\n"
+        )
+        self.assertIn("workspace-auto-back-and-forth false", result.stdout)
+        self.assertIn("manual attention: none", result.stderr)
+
+    def test_settings_refuse_a_word_that_is_no_sway_boolean(self):
+        for source, reason in [
+            ("smart_gaps bogus\n", "expected smart_gaps on|off|toggle|inverse_outer"),
+            ("title_align middle\n", "expected title_align left|center|right"),
+            ("workspace_layout splith\n", "unsupported workspace layout"),
+            ("tiling_drag_threshold 5px\n", "expected tiling_drag_threshold <px>"),
+            ("tiling_drag_threshold -1\n", "expected tiling_drag_threshold <px>"),
+            ("show_marks\n", "expected show_marks on|off|toggle"),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(reason, result.stdout)
+                self.assertIn("manual attention: 1 directive(s)", result.stderr)
+
+    def test_malformed_numbers_are_refused_instead_of_written_as_kdl(self):
+        # A line whose brace lost its space used to reach the output as it
+        # stood, breaking the KDL around it.
+        for source, reason in [
+            ("blur_passes 2}\n", "blur_passes takes a whole number, 0 or more"),
+            ("blur_passes x\n", "blur_passes takes a whole number, 0 or more"),
+            ("blur_radius -1\n", "blur_radius takes a whole number, 0 or more"),
+            ("corner_radius 2}\n", "corner_radius takes a whole number of pixels"),
+            ("corner_radius 1.5\n", "corner_radius takes a whole number of pixels"),
+            (
+                "for_window [app_id=a] corner_radius 2}\n",
+                "corner_radius takes a whole number of pixels",
+            ),
+            (
+                "input type:keyboard {\n    repeat_delay 300}\n}\n",
+                "unhandled input directive: repeat_delay 300}",
+            ),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(reason, result.stdout)
+                self.assertNotIn("}}", result.stdout)
+                self.assertIn("manual attention: 1 directive(s)", result.stderr)
+
+    def test_swayfx_booleans_read_sways_boolean_vocabulary(self):
+        # SwayFX reads its effect arguments with parse_boolean, so `blur no`
+        # disables and `blur 1` enables; the words used to be compared with
+        # enable/on alone, which read every other false spelling as on.
+        for source, expected, absent in [
+            ("blur no\n", "blur {\n    off\n}", "    on\n"),
+            ("blur 1\n", "blur {\n    on\n}", "    off\n"),
+            ("blur enable\nblur toggle\n", "blur {\n    off\n}", "    on\n"),
+            (
+                "for_window [app_id=a] blur yes\n",
+                "blur true",
+                "blur false",
+            ),
+            (
+                "for_window [app_id=a] shadows false\n",
+                "shadow {\n        off\n    }",
+                "shadow {\n        on\n    }",
+            ),
+            (
+                "layer_effects waybar blur 0\n",
+                "blur false",
+                "blur true",
+            ),
+            ("shadows no\n", "shadow {\n        off\n    }", "shadow {\n        on\n"),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(expected, result.stdout)
+                self.assertNotIn(absent, result.stdout)
+                self.assertIn("manual attention: none", result.stderr)
+
+        # A rule holds no state for a blur_xray toggle to read, and a word
+        # that is no sway boolean is refused rather than read as off.
+        for source in [
+            "for_window [app_id=a] blur_xray toggle\n",
+            "for_window [app_id=a] blur_xray sometimes\n",
+            "blur sometimes\n",
+            "shadows sometimes\n",
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn("takes one of sway's boolean words", result.stdout)
+                self.assertIn("manual attention: 1 directive(s)", result.stderr)
+
+    def test_swayfx_toggle_reads_the_state_swayfx_reads(self):
+        # cmd_blur and cmd_shadows call parse_boolean against the constant
+        # true (swayfx/sway/commands/blur.c:22, shadows.c:21), so `toggle`
+        # always disables them, wherever they are written; the translator
+        # used to read its own state at the top level, and to refuse the
+        # toggle in a for_window or layer_effects rule.
+        for source, expected, absent in [
+            ("blur toggle\n", "blur {\n    off\n}", "    on\n"),
+            ("blur on\nblur toggle\n", "blur {\n    off\n}", "    on\n"),
+            ("for_window [app_id=a] blur toggle\n", "blur false", "blur true"),
+            ("layer_effects waybar blur toggle\n", "blur false", "blur true"),
+            (
+                "shadows toggle\n",
+                "shadow {\n        off\n    }",
+                "shadow {\n        on\n    }",
+            ),
+            (
+                "for_window [app_id=a] shadows toggle\n",
+                "shadow {\n        off\n    }",
+                "shadow {\n        on\n    }",
+            ),
+            (
+                "layer_effects waybar shadows toggle\n",
+                "shadow {\n        off\n    }",
+                "shadow {\n        on\n    }",
+            ),
+            # cmd_blur_xray toggles the global xray state it keeps
+            # (swayfx/sway/commands/blur_xray.c:14), which starts off.
+            ("blur_xray toggle\n", "xray true", "xray false"),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(expected, result.stdout)
+                self.assertNotIn(absent, result.stdout)
+                self.assertIn("manual attention: none", result.stderr)
+
+        # That global state carries across directives, so a second toggle
+        # flips it back and the last window-rule written wins.
+        for source in [
+            "blur_xray on\nblur_xray toggle\n",
+            "blur_xray toggle\nblur_xray toggle\n",
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertGreater(
+                    result.stdout.rindex("xray false"),
+                    result.stdout.rindex("xray true"),
+                )
+                self.assertIn("manual attention: none", result.stderr)
+
+    def test_quoted_boolean_arguments_are_read_without_their_quotes(self):
+        # config_command strips the quotes from each argument before the
+        # handler sees it (sway/commands.c:409-423); the translator used to
+        # split the raw line, so a quoted boolean was reported instead.
+        for source, expected in [
+            ("blur \"yes\"\n", "blur {\n    on\n}"),
+            ("shadows 'no'\n", "shadow {\n        off\n    }"),
+            ("blur_xray \"on\"\n", "xray true"),
+            ("corner_radius \"8\"\n", "geometry-corner-radius 8"),
+            ("input type:touchpad tap \"yes\"\n", "touchpad {\n        tap\n"),
+            (
+                "input type:touchpad {\n    click_method \"clickfinger\"\n}\n",
+                'click-method "clickfinger"',
+            ),
+            (
+                "input type:touchpad {\n    pointer_accel \"0.3\"\n}\n",
+                "accel-speed 0.3",
+            ),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(expected, result.stdout)
+                self.assertNotIn('\\"', result.stdout)
+                self.assertIn("manual attention: none", result.stderr)
+
+    def test_input_flags_outside_their_device_block_are_reported(self):
+        # swayward takes each libinput flag only in the device blocks whose
+        # part has that field: a `mouse { dwt }` fails `swayward validate`,
+        # so the directive is reported instead of emitted.
+        for selector, setting, device, kdl_name in [
+            ("type:pointer", "dwt true", "mouse", "dwt"),
+            ("type:pointer", "tap enabled", "mouse", "tap"),
+            ("type:pointer", "drag_lock enabled", "mouse", "drag-lock"),
+            ("type:touch", "natural_scroll true", "touch", "natural-scroll"),
+            ("type:touch", 'pointer_accel "0.3"', "touch", "accel-speed"),
+            ("type:touch", "scroll_factor 2", "touch", "scroll-factor"),
+            ("type:pointer", "xkb_layout us", "mouse", "layout"),
+        ]:
+            source = f"input {selector} {setting}\n"
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(
+                    f"swayward has no {kdl_name} in its {device} settings: {setting}",
+                    result.stdout,
+                )
+                self.assertNotIn(f"{device} {{\n        {kdl_name}", result.stdout)
+                self.assertIn("manual attention: 1 directive(s)", result.stderr)
+
+        # The same flags stay in the device blocks that take them.
+        for source, expected in [
+            ("input type:touchpad dwt true\n", "touchpad {\n        dwt\n"),
+            (
+                "input type:pointer natural_scroll true\n",
+                "mouse {\n        natural-scroll\n",
+            ),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(expected, result.stdout)
+                self.assertIn("manual attention: none", result.stderr)
+
+    def test_integers_outside_swaywards_range_are_reported(self):
+        # Sway reads these with atoi or strtol, so a config may hold a
+        # number swayward's u8, u16 and FloatOrInt fields refuse; emitting
+        # it would generate KDL that fails `swayward validate`.
+        for source, reason in [
+            ("blur_passes 256\n", "blur_passes takes a whole number from 0 to 255"),
+            ("blur_radius 101\n", "blur_radius takes a whole number from 0 to 100"),
+            (
+                "tiling_drag_threshold 4294967296\n",
+                "tiling_drag_threshold takes a whole number from 0 to 4294967295",
+            ),
+            (
+                "input type:keyboard {\n    repeat_rate 300\n}\n",
+                "repeat_rate takes a whole number from 0 to 255",
+            ),
+            (
+                "input type:keyboard {\n    repeat_delay 65536\n}\n",
+                "repeat_delay takes a whole number from 0 to 65535",
+            ),
+        ]:
+            with self.subTest(source=source):
+                result = self.translate(source)
+                self.assertIn(reason, result.stdout)
+                self.assertIn("manual attention: 1 directive(s)", result.stderr)
+
+        # The largest value each one takes still translates.
+        result = self.translate(
+            "blur_passes 255\n"
+            "blur_radius 100\n"
+            "tiling_drag_threshold 4294967295\n"
+            "input type:keyboard {\n    repeat_rate 255\n    repeat_delay 65535\n}\n"
+        )
+        for expected in [
+            "passes 255",
+            "offset 100",
+            "tiling-drag-threshold 4294967295",
+            "repeat-rate 255",
+            "repeat-delay 65535",
+        ]:
+            self.assertIn(expected, result.stdout)
+        self.assertIn("manual attention: none", result.stderr)
+
+    def test_layer_effects_shares_the_window_rule_effects(self):
+        result = self.translate(
+            "layer_effects waybar corner_radius 8; blur enable; shadows enable\n"
+            "for_window [app_id=a] blur_xray enable\n"
+        )
+        self.assertIn("geometry-corner-radius 8", result.stdout)
+        # A layer rule has no clip-to-geometry; a window rule has one.
+        self.assertNotIn("clip-to-geometry", result.stdout)
+        self.assertIn("xray true", result.stdout)
+        self.assertIn("manual attention: none", result.stderr)
+
+        result = self.translate("layer_effects waybar corner_radius 8}\n")
+        self.assertIn("unhandled layer_effects directive", result.stdout)
+        self.assertNotIn("8}", result.stdout.split("//")[0])
 
     def test_new_runtime_settings_translate_to_typed_kdl(self):
         result = self.translate(
@@ -3140,12 +3545,12 @@ bindsym Mod5+q workspace 1
         self.assertIn(
             "<tmp>/config:1: cannot find the home directory in "
             "~nosuchuser-sway-to-kdl/config: include ~nosuchuser-sway-to-kdl/config\n",
-            normalise(err, prefix_spellings(directory, "<tmp>")),
+            normalise(err, [(directory, "<tmp>")]),
         )
         self.assertIn(
             "<tmp>/config:2: cannot read included file <tmp>/loop: Too many levels "
             "of symbolic links: include loop\n",
-            normalise(err, prefix_spellings(directory, "<tmp>")),
+            normalise(err, [(directory, "<tmp>")]),
         )
         self.assertIn("manual attention: 2 directive(s)", err)
         self.assertIn('spawn-sh-at-startup "after"', out)
@@ -3317,16 +3722,9 @@ class NumberTests(unittest.TestCase):
                 self.assertIsNone(strtof_value(text))
 
 
-def load_script():
-    # The script has no .py suffix, so spec_from_file_location needs a loader.
-    loader = importlib.machinery.SourceFileLoader("sway_to_kdl", str(SCRIPT))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec)
-    # dataclasses resolves annotations through sys.modules on Python 3.9.
-    sys.modules[loader.name] = module
-    loader.exec_module(module)
-    return module
-
+# Case tables for the lexer ports, derived from reading sway 1.12's
+# common/stringop.c and sway/commands.c:205-335. Inputs are raw strings so a
+# backslash in a case is one backslash in the input.
 
 # Case tables for the lexer ports, derived from reading sway 1.12's
 # common/stringop.c and sway/commands.c:205-335. Inputs are raw strings so a
