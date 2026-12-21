@@ -76,7 +76,7 @@ impl<W: LayoutElement> Workspace<W> {
             return;
         }
         self.floating.yield_fullscreen();
-        self.floating_is_active = FloatingActive::No;
+        self.layer_focus.select_tiling();
     }
 
     /// `container_fullscreen_disable` (sway/tree/container.c:1246-1258). A
@@ -104,7 +104,7 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn focused_container_fullscreen_mode(
         &self,
     ) -> Option<crate::layout::tiling_tree::FullscreenMode> {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             let window = self.active_window()?.id();
             if self.floating.tree_root_for_window(window).is_some() {
                 return self.floating.focused_fullscreen_mode();
@@ -119,7 +119,7 @@ impl<W: LayoutElement> Workspace<W> {
         &mut self,
         mode: Option<crate::layout::tiling_tree::FullscreenMode>,
     ) -> bool {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             let Some(window) = self.active_window().map(LayoutElement::id).cloned() else {
                 return false;
             };
@@ -179,7 +179,7 @@ impl<W: LayoutElement> Workspace<W> {
         let was_floating = tile.restore_to_floating;
         tile.restore_to_floating = floating.unwrap_or(!was_floating);
         if tile.restore_to_floating != was_floating {
-            tile.floating_stamp = tile.restore_to_floating.then_some(stamp);
+            tile.layers.floating_stamp = tile.restore_to_floating.then_some(stamp);
         }
         // container_set_floating moves a CSD view's border either way
         // (sway/tree/container.c:955-965, 995-1003).

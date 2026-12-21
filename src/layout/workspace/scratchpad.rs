@@ -37,7 +37,8 @@ impl<W: LayoutElement> Workspace<W> {
             ensure_min_max_size(content_width.round() as i32, min_size.w, max_size.w);
         let window_height =
             ensure_min_max_size(content_height.round() as i32, min_size.h, max_size.h);
-        tile.floating_window_size = Some(Size::from((window_width.max(1), window_height.max(1))));
+        tile.layers.floating_window_size =
+            Some(Size::from((window_width.max(1), window_height.max(1))));
 
         // The view is floating and out of fullscreen by now, with its own
         // border on every edge and its own titlebar
@@ -50,7 +51,7 @@ impl<W: LayoutElement> Workspace<W> {
         )));
         let pos = self.working_area.loc
             + (self.working_area.size.to_point() - tile_size.to_point()).downscale(2.);
-        tile.floating_pos = Some(self.floating.logical_to_size_frac(pos));
+        tile.layers.floating_pos = Some(self.floating.logical_to_size_frac(pos));
     }
 
     pub fn remap_floating_position(

@@ -19,9 +19,9 @@ fn detached_subtree_attaches_with_shape_and_internal_focus() {
     let moved = destination
         .iter_depth_first()
         .filter_map(|(id, node)| matches!(node, TreeNode::Split { .. }).then_some(id))
-        .find(|id| destination.leaf_ids_in(*id).len() == 2)
+        .find(|id| destination.leaf_ids_in(*id).count() == 2)
         .unwrap();
-    assert_eq!(destination.leaf_ids_in(moved).len(), 2);
+    assert_eq!(destination.leaf_ids_in(moved).count(), 2);
     assert_eq!(destination.focus(), destination.node_for_window(&3));
     destination.set_focus(moved);
     destination.focus_child();
@@ -137,10 +137,10 @@ fn detaching_the_full_root_keeps_the_empty_workspace_layout() {
 
     assert_eq!(source.split_layout(source.root), Some(layout));
     assert_eq!(source.representation_layout(), layout);
-    let DetachedNode::Split {
+    let DetachedNode::Split(DetachedSplit {
         layout: moved_layout,
         ..
-    } = detached.node
+    }) = detached.node
     else {
         panic!("the moved workspace children are a split");
     };
@@ -432,16 +432,14 @@ fn move_subtree_to_ancestor_appends_after_existing_children() {
         parent: Some(t.root),
         value: TreeNode::Split {
             layout: Layout::SplitH,
-            children: vec![b],
-            percents: vec![1.],
+            children: SplitChildren::new([b]),
             meta: SplitMeta::default(),
         },
     });
     t.nodes.get_mut(&b).unwrap().parent = Some(parent);
     t.nodes.get_mut(&t.root).unwrap().value = TreeNode::Split {
         layout: Layout::SplitH,
-        children: vec![a, parent, c],
-        percents: vec![1. / 3.; 3],
+        children: SplitChildren::from_shares([a, parent, c].into_iter().zip([1. / 3.; 3])),
         meta: SplitMeta::default(),
     };
     assert!(t.move_subtree_to_node(b, t.root));

@@ -39,7 +39,7 @@ impl<W: LayoutElement> TilingTree<W> {
     /// them; it is blocked on an oracle harness that can drive real pointer motion.
     pub fn tiled_drop_target(&self, pos: Point<f64, Logical>) -> Option<(NodeId, ResizeEdge)> {
         let geometries = self.compute_geometry();
-        let visible = self.visible_leaves();
+        let visible = &geometries.visible_leaves;
         let (id, rect) = geometries
             .ipc_nodes
             .iter()
@@ -115,10 +115,8 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub fn windows(&self) -> impl Iterator<Item = (NodeId, &W)> {
-        self.iter_depth_first().filter_map(|(id, node)| match node {
-            TreeNode::Leaf { tile } => Some((id, tile.window())),
-            TreeNode::Split { .. } => None,
-        })
+        self.leaf_tiles_in(self.root)
+            .map(|(id, tile)| (id, tile.window()))
     }
 
     /// The tiled slot a fullscreen node reports after sway re-arranged its
@@ -266,11 +264,8 @@ impl<'a, W: LayoutElement> IpcSnapshot<'a, W> {
         };
         Some(match &self.tree.nodes.get(&id)?.value {
             TreeNode::Split {
-                layout,
-                children,
-                percents,
-                ..
-            } => self.split(id, *layout, children, percents, percent),
+                layout, children, ..
+            } => self.split(id, *layout, children, children.percents(), percent),
             TreeNode::Leaf { tile } => self.leaf(id, tile, percent, inside_pending_wrapper),
         })
     }
@@ -589,7 +584,6 @@ impl<'a, W: LayoutElement> IpcSnapshot<'a, W> {
         let TreeNode::Split {
             layout: layout @ (Layout::SplitH | Layout::SplitV),
             children,
-            percents,
             ..
         } = &tree.nodes.get(&parent)?.value
         else {
@@ -601,7 +595,7 @@ impl<'a, W: LayoutElement> IpcSnapshot<'a, W> {
             .filter_map(|child| self.geometries.tiled_ipc_nodes.get(child).copied())
             .map(|rect| geometry::axis_extent(*layout, rect))
             .sum::<f64>();
-        child_shares(available.round(), percents)
+        child_shares(available.round(), children.percents())
             .get(index)
             .copied()
     }

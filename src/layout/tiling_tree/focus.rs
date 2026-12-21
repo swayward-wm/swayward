@@ -25,9 +25,9 @@ impl<W: LayoutElement> TilingTree<W> {
         self.capped_entry_stamps
             .iter()
             .filter(|(node, (_, arrival))| {
-                self.leaf_ids_in(**node).into_iter().all(|leaf| {
-                    self.tile(leaf)
-                        .and_then(|tile| tile.window().focus_timestamp())
+                self.leaf_tiles_in(**node).all(|(_, tile)| {
+                    tile.window()
+                        .focus_timestamp()
                         .is_none_or(|stamp| stamp <= *arrival)
                 })
             })
@@ -47,9 +47,8 @@ impl<W: LayoutElement> TilingTree<W> {
                 continue;
             }
             let newest = self
-                .leaf_ids_in(ancestor)
-                .into_iter()
-                .filter_map(|leaf| self.tile(leaf)?.window().focus_timestamp())
+                .leaf_tiles_in(ancestor)
+                .filter_map(|(_, tile)| tile.window().focus_timestamp())
                 .max();
             if let Some(stamp) = newest {
                 stamps.push((ancestor, stamp));
@@ -65,15 +64,14 @@ impl<W: LayoutElement> TilingTree<W> {
         &self,
         node: NodeId,
     ) -> Vec<(NodeId, std::time::Duration)> {
-        let moved = self.leaf_ids_in(node);
+        let moved: HashSet<_> = self.leaf_ids_in(node).collect();
         let mut stamps = Vec::new();
         let mut parent = self.nodes.get(&node).and_then(|node| node.parent);
         while let Some(ancestor) = parent.filter(|ancestor| *ancestor != self.root) {
             let newest = self
-                .leaf_ids_in(ancestor)
-                .into_iter()
-                .filter(|leaf| !moved.contains(leaf))
-                .filter_map(|leaf| self.tile(leaf)?.window().focus_timestamp())
+                .leaf_tiles_in(ancestor)
+                .filter(|(leaf, _)| !moved.contains(leaf))
+                .filter_map(|(_, tile)| tile.window().focus_timestamp())
                 .max();
             if let Some(stamp) = newest {
                 stamps.push((ancestor, stamp));
@@ -116,9 +114,8 @@ impl<W: LayoutElement> TilingTree<W> {
         stamps: Vec<(NodeId, std::time::Duration)>,
     ) {
         let Some(arrival) = self
-            .node_for_window(window)
-            .and_then(|leaf| self.tile(leaf))
-            .and_then(|tile| tile.window().focus_timestamp())
+            .leaf_for_window(window)
+            .and_then(|(_, tile)| tile.window().focus_timestamp())
         else {
             return;
         };
@@ -245,6 +242,7 @@ impl<W: LayoutElement> TilingTree<W> {
             .insert(rank.min(self.focus_history.len()), node);
     }
 
+    #[cfg(test)]
     pub(super) fn window_focus_history(&self) -> Vec<W::Id> {
         self.focus_history
             .iter()
@@ -252,11 +250,51 @@ impl<W: LayoutElement> TilingTree<W> {
             .collect()
     }
 
-    pub(super) fn restore_window_focus_history(&mut self, history: Vec<W::Id>) {
-        self.focus_history = history
-            .into_iter()
-            .filter_map(|window| self.node_for_window(&window))
-            .collect();
+    /// Reinsert leaves at a fixed seat-stack rank. As with removing and
+    /// inserting each leaf in reverse order, a leaf removed from above the
+    /// rank lets the next surviving entry (possibly another arrival) rise.
+    pub(super) fn reinsert_focus_history(&mut self, leaves: &[NodeId], rank: usize) {
+        if leaves.is_empty() {
+            return;
+        }
+        let mut old = std::mem::take(&mut self.focus_history).into_iter();
+        let mut prefix: Vec<_> = old.by_ref().take(rank).map(|id| (id, false)).collect();
+        let mut old_prefix: HashSet<_> = prefix.iter().map(|(id, _)| *id).collect();
+        let mut prefix_len = prefix.len();
+        let mut restored = HashSet::with_capacity(leaves.len());
+        let mut arrivals = Vec::with_capacity(leaves.len());
+        for &leaf in leaves.iter().rev() {
+            if !restored.insert(leaf) {
+                continue;
+            }
+            if old_prefix.remove(&leaf) {
+                prefix_len -= 1;
+            }
+            if prefix_len < rank {
+                if let Some(id) = arrivals.pop() {
+                    prefix.push((id, true));
+                    prefix_len += 1;
+                } else if let Some(id) = old.find(|id| !restored.contains(id)) {
+                    old_prefix.insert(id);
+                    prefix.push((id, false));
+                    prefix_len += 1;
+                }
+            }
+            if prefix_len < rank {
+                prefix.push((leaf, true));
+                prefix_len += 1;
+            } else {
+                arrivals.push(leaf);
+            }
+        }
+        self.focus_history.extend(
+            prefix
+                .into_iter()
+                .filter_map(|(id, arrived)| (arrived || !restored.contains(&id)).then_some(id)),
+        );
+        self.focus_history.extend(arrivals.into_iter().rev());
+        self.focus_history
+            .extend(old.filter(|id| !restored.contains(id)));
     }
 
     /// Ranks a window that arrived without being activated by when it last had focus. Sway keeps
@@ -265,9 +303,12 @@ impl<W: LayoutElement> TilingTree<W> {
     /// container, and the next move to that workspace lands beside it
     /// (`seat_get_focus_inactive_tiling`, sway/input/seat.c:1374-1389; sway/commands/move.c:515).
     pub(crate) fn rank_arrived_window_by_focus_timestamp(&mut self, window: &W::Id) {
-        let Some(leaf) = self.node_for_window(window) else {
-            return;
-        };
+        if let Some((leaf, _)) = self.leaf_for_window(window) {
+            self.rank_arrived_leaf_by_focus_timestamp(leaf);
+        }
+    }
+
+    pub(super) fn rank_arrived_leaf_by_focus_timestamp(&mut self, leaf: NodeId) {
         let Some(stamp) = self
             .tile(leaf)
             .and_then(|tile| tile.window().focus_timestamp())
@@ -346,9 +387,8 @@ impl<W: LayoutElement> TilingTree<W> {
             .copied()
             .find(|candidate| *candidate != self.root && self.nodes.contains_key(candidate))?;
         let newest_in = |node: NodeId| {
-            self.leaf_ids_in(node)
-                .into_iter()
-                .filter_map(|leaf| Some((leaf, self.tile(leaf)?.window().focus_timestamp()?)))
+            self.leaf_tiles_in(node)
+                .filter_map(|(leaf, tile)| Some((leaf, tile.window().focus_timestamp()?)))
                 .max_by_key(|(_, stamp)| *stamp)
         };
         let head_stamp = newest_in(head).map(|(_, stamp)| stamp);
@@ -683,7 +723,7 @@ impl<W: LayoutElement> TilingTree<W> {
                 return None;
             };
             if matches!(layout, Layout::Tabbed | Layout::Stacked) {
-                break (parent, children.clone());
+                break (parent, children);
             }
             child = parent;
         };
@@ -888,10 +928,7 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub fn tiles(&self) -> impl Iterator<Item = &Tile<W>> {
-        self.iter_depth_first().filter_map(|(_, node)| match node {
-            TreeNode::Leaf { tile } => Some(tile.as_ref()),
-            TreeNode::Split { .. } => None,
-        })
+        self.leaf_tiles_in(self.root).map(|(_, tile)| tile)
     }
 
     pub fn tiles_mut(&mut self) -> impl Iterator<Item = &mut Tile<W>> {
@@ -950,15 +987,11 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub fn focus_last(&mut self) {
-        let focus = self
-            .iter_depth_first()
-            .filter_map(|(id, node)| matches!(node, TreeNode::Leaf { .. }).then_some(id))
-            .last();
-        self.set_focus_id(focus);
+        self.set_focus_id(self.last_leaf());
     }
 
     pub fn focus_window_in_subtree(&mut self, subtree: NodeId, index: usize) {
-        let leaf = self.leaf_ids_in(subtree).get(index).copied();
+        let leaf = self.leaf_ids_in(subtree).nth(index);
         if let Some(leaf) = leaf {
             self.set_focus_id(Some(leaf));
         }
@@ -1030,7 +1063,7 @@ impl<W: LayoutElement> TilingTree<W> {
         // Hidden tabs share the shown tab's box, so only visible leaves compete. Ties go to the
         // first in tree order, not to HashMap order.
         let geometries = self.compute_geometry();
-        let visible = self.visible_leaves();
+        let visible = &geometries.visible_leaves;
         let edge = |rect: &Rectangle<f64, Logical>| {
             if bottom {
                 -(rect.loc.y + rect.size.h)
@@ -1153,6 +1186,9 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub(super) fn focused_leaf_in(&self, id: NodeId) -> Option<NodeId> {
+        if self.tile(id).is_some() {
+            return Some(id);
+        }
         self.focus_history
             .iter()
             .copied()

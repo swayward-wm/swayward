@@ -702,10 +702,9 @@ fn focusing_a_container_focuses_every_view_below_it() {
     assert!(t.is_visually_focused(b) && t.is_visually_focused(c));
     assert!(!t.is_visually_focused(a));
 
-    // Focused views are drawn first, in depth-first order, then the rest.
+    // Focused views are drawn first, in depth-first order, then the remaining views.
     let order: Vec<_> = t.leaf_render_order(t.focus()).map(|(id, _)| id).collect();
-    assert_eq!(order[..2], [b, c]);
-    assert!(order.contains(&a) && order.contains(&split));
+    assert_eq!(order, [b, c, a]);
 
     // Views below the focused container share its titlebar class.
     assert_eq!(t.titlebar_state(b, true), titlebar::TitlebarState::Focused);
@@ -726,7 +725,7 @@ fn focusing_a_container_focuses_every_view_below_it() {
     assert!([a, b, c].iter().all(|id| colors[id] == focused));
     assert_eq!(t.titlebar_state(a, true), titlebar::TitlebarState::Focused);
     let order: Vec<_> = t.leaf_render_order(t.focus()).map(|(id, _)| id).collect();
-    assert_eq!(order[..3], [a, b, c]);
+    assert_eq!(order, [a, b, c]);
 }
 
 #[test]

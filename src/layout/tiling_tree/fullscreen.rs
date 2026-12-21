@@ -1,6 +1,186 @@
 use super::*;
 
 impl<W: LayoutElement> TilingTree<W> {
+    /// Nodes left out of their parent's split: mapped or moved views and a
+    /// container that arrived fullscreen. Their siblings keep their boxes.
+    pub(super) fn split_excluded(&self) -> std::borrow::Cow<'_, HashSet<NodeId>> {
+        let arrived = self
+            .fullscreen_arrived
+            .then(|| self.fullscreen_node())
+            .flatten();
+        if arrived.is_none() && self.moved_under_fullscreen.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.mapped_under_fullscreen);
+        }
+        let mut excluded = self.mapped_under_fullscreen.clone();
+        excluded.extend(arrived);
+        // An orphaned global fullscreen floater left its singleton ancestors
+        // empty in sway; those containers would have been reaped, so take no share.
+        if let Some(mut id) = arrived
+            .filter(|id| self.is_floating_fullscreen(*id) && self.global_fullscreen_orphaned())
+        {
+            while let Some(parent) = self
+                .parent_of_node(id)
+                .filter(|parent| *parent != self.root && self.split_len(*parent) == Some(1))
+            {
+                excluded.insert(parent);
+                id = parent;
+            }
+        }
+        excluded.extend(self.moved_under_fullscreen.keys().copied());
+        std::borrow::Cow::Owned(excluded)
+    }
+
+    /// What sway left unarranged under this tree's fullscreen container: the views mapped or
+    /// moved under it and the boxes every other node last had. For a fullscreen container
+    /// that leaves the tree for a floating one; pass it to
+    /// [`Self::keep_unarranged_for_floating_fullscreen`] once it has left.
+    pub(in crate::layout) fn hidden_under_fullscreen(&self) -> HiddenUnderFullscreen {
+        let mut boxes = HashMap::new();
+        if let Some(fullscreen) = self.fullscreen_node() {
+            let excluded = self.split_excluded();
+            boxes.extend(
+                self.compute_geometry()
+                    .ipc_nodes
+                    .into_iter()
+                    .filter(|(id, _)| {
+                        *id != self.root
+                            && !excluded.contains(id)
+                            && !self.contains_node(fullscreen, *id)
+                    }),
+            );
+            boxes.extend(self.active_stale_fullscreen_rects());
+        }
+        HiddenUnderFullscreen {
+            mapped: self.mapped_under_fullscreen.clone(),
+            moved: self.moved_under_fullscreen.clone(),
+            boxes,
+        }
+    }
+
+    /// The workspace stays fullscreen while its fullscreen container moves into a floating
+    /// tree, and the arrange that follows reaches only that container
+    /// (sway/tree/arrange.c:310-316), so the tiled nodes keep their boxes until the workspace
+    /// has no fullscreen container left ([`Self::forget_floating_fullscreen`]).
+    pub(in crate::layout) fn keep_unarranged_for_floating_fullscreen(
+        &mut self,
+        hidden: HiddenUnderFullscreen,
+    ) {
+        self.restore_hidden_under_fullscreen(hidden);
+        self.fullscreen_in_floating = true;
+    }
+
+    /// A floating container became the workspace's fullscreen without passing through this
+    /// tree. `arrange_root` then reached only that container (sway/commands/fullscreen.c:55,
+    /// sway/tree/arrange.c:310-316), so every tiled node keeps the box it had until the
+    /// fullscreen ends ([`Self::forget_floating_fullscreen`]).
+    pub(in crate::layout) fn enter_floating_fullscreen(&mut self) {
+        if self.fullscreen_in_floating || self.fullscreen_node().is_some() {
+            return;
+        }
+        self.suspend_tiled_arrangement(None);
+    }
+
+    /// This floating tree's fullscreen container gave the workspace fullscreen to a tiled
+    /// one (`container_set_fullscreen`, sway/tree/container.c:1308-1313). The arrange that
+    /// follows reaches only the new fullscreen container (sway/tree/arrange.c:310-316), so
+    /// every node here keeps the box it had until the workspace fullscreen ends
+    /// ([`Self::forget_floating_fullscreen`]).
+    pub(in crate::layout) fn yield_fullscreen(&mut self) {
+        let Some(fullscreen) = self.fullscreen_node() else {
+            return;
+        };
+        self.suspend_tiled_arrangement(Some(fullscreen));
+    }
+
+    fn suspend_tiled_arrangement(&mut self, yielding: Option<NodeId>) {
+        let mut boxes = self.compute_geometry().ipc_nodes;
+        boxes.remove(&self.root);
+        if let Some(fullscreen) = yielding {
+            self.set_node_fullscreen(fullscreen, None);
+        }
+        self.keep_unarranged_for_floating_fullscreen(HiddenUnderFullscreen {
+            mapped: HashSet::new(),
+            moved: HashMap::new(),
+            boxes,
+        });
+    }
+
+    /// The floating fullscreen container is returning to this tree (`floating disable`). It
+    /// stays fullscreen, and `arrange_workspace` reaches only it
+    /// (sway/commands/floating.c:55, sway/tree/arrange.c:310-316), so the hidden state goes
+    /// back to the tree's own fullscreen: take it here and pass it to
+    /// [`Self::restore_hidden_under_fullscreen`] after the attach.
+    pub(in crate::layout) fn take_floating_fullscreen(&mut self) -> Option<HiddenUnderFullscreen> {
+        if !std::mem::take(&mut self.fullscreen_in_floating) {
+            return None;
+        }
+        Some(HiddenUnderFullscreen {
+            mapped: std::mem::take(&mut self.mapped_under_fullscreen),
+            moved: std::mem::take(&mut self.moved_under_fullscreen),
+            boxes: std::mem::take(&mut self.unarranged_under_fullscreen),
+        })
+    }
+
+    /// The sticky fullscreen floater holding this tree's fullscreen was carried to another
+    /// workspace (see `unarranged_after_sticky_carry`): the tiled nodes keep the boxes in
+    /// `hidden`, taken before it left, and the views mapped or moved under it keep their
+    /// never-arranged boxes.
+    pub(in crate::layout) fn keep_unarranged_after_sticky_carry(
+        &mut self,
+        hidden: HiddenUnderFullscreen,
+    ) {
+        if self.fullscreen_node().is_some() {
+            return;
+        }
+        self.restore_hidden_under_fullscreen(hidden);
+        self.unarranged_after_sticky_carry = true;
+    }
+
+    pub(in crate::layout) fn restore_hidden_under_fullscreen(
+        &mut self,
+        hidden: HiddenUnderFullscreen,
+    ) {
+        let HiddenUnderFullscreen {
+            mut mapped,
+            mut moved,
+            mut boxes,
+        } = hidden;
+        mapped.retain(|id| self.nodes.contains_key(id));
+        moved.retain(|id, _| self.nodes.contains_key(id));
+        boxes.retain(|id, _| self.nodes.contains_key(id));
+        self.mapped_under_fullscreen = mapped;
+        self.moved_under_fullscreen = moved;
+        self.unarranged_under_fullscreen = boxes;
+    }
+
+    /// The floating fullscreen container that took over this tree's fullscreen ended, and
+    /// `cmd_fullscreen` arranged the whole root (sway/commands/fullscreen.c:55), so every
+    /// tiled node has its box, border and percent again.
+    pub(in crate::layout) fn forget_floating_fullscreen(&mut self) {
+        if self.take_floating_fullscreen().is_some() {
+            self.request_window_sizes();
+        }
+    }
+
+    pub(super) fn clear_hidden_views(&mut self) {
+        self.mapped_under_fullscreen.clear();
+        self.moved_under_fullscreen.clear();
+    }
+
+    fn clear_fullscreen_layout_wrappers(&mut self) {
+        self.fullscreen_layout_wrappers.clear();
+        self.pre_layout_ipc_rects.clear();
+    }
+
+    /// Nothing is left to keep the siblings' old boxes after the last
+    /// fullscreen container leaves the arena.
+    pub(super) fn clear_fullscreen_exclusions(&mut self) {
+        self.clear_hidden_views();
+        self.unarranged_under_fullscreen.clear();
+        self.split_under_fullscreen.clear();
+        self.clear_fullscreen_layout_wrappers();
+    }
+
     /// Sets `id`'s pending fullscreen mode, creating its pending entry only when there is a
     /// mode to record.
     pub(super) fn set_pending_fullscreen(
@@ -41,33 +221,10 @@ impl<W: LayoutElement> TilingTree<W> {
         id: NodeId,
         fullscreen: Option<FullscreenMode>,
     ) -> bool {
-        if !self.nodes.contains_key(&id) {
-            return false;
-        }
-        if self.fullscreen_mode(id) == fullscreen {
+        if !self.nodes.contains_key(&id) || self.fullscreen_mode(id) == fullscreen {
             return false;
         }
         let current = self.fullscreen_node();
-        // `container_set_fullscreen` (sway/tree/container.c:1307-1333):
-        // disabling touches only `id`; workspace mode ends both the global
-        // and the workspace fullscreen container; global mode ends only the
-        // global one and `id`'s own workspace mode, so a workspace fullscreen
-        // ancestor keeps its mode beside the new global view.
-        let cleared: Vec<NodeId> = self
-            .pending_modes
-            .iter()
-            .filter_map(|(node, mode)| {
-                let mode = mode.fullscreen?;
-                let keep = match fullscreen {
-                    None => *node != id,
-                    Some(FullscreenMode::Global) => {
-                        *node != id && mode == FullscreenMode::Workspace
-                    }
-                    Some(FullscreenMode::Workspace) => false,
-                };
-                (!keep).then_some(*node)
-            })
-            .collect();
         // Fullscreen moving from a container to its descendant leaves the
         // container, and the splits between them, at their fullscreen boxes
         // (container_set_fullscreen, sway/tree/container.c:1312-1315).
@@ -103,13 +260,14 @@ impl<W: LayoutElement> TilingTree<W> {
         );
         let unarranged = if replaced_unrelated {
             let geometries = self.compute_geometry();
+            let excluded = self.split_excluded();
             geometries
                 .ipc_nodes
                 .into_iter()
                 .filter(|(node, _)| {
                     *node != self.root
                         && !self.contains_node(id, *node)
-                        && !self.split_excluded().contains(node)
+                        && !excluded.contains(node)
                         && !self.wrapper_arranged_boxes.contains_key(node)
                 })
                 .collect()
@@ -124,12 +282,9 @@ impl<W: LayoutElement> TilingTree<W> {
         // too: `arrange_workspace` reaches only the new workspace fullscreen
         // container (sway/tree/arrange.c:310-316).
         let keeps_unarranged_wrapper = fullscreen == Some(FullscreenMode::Workspace)
-            && self.unarranged_wrappers.iter().any(|wrapper| {
-                self.nodes
-                    .get(&id)
-                    .and_then(|node| node.parent)
-                    .is_some_and(|parent| parent == *wrapper)
-            });
+            && self
+                .parent_of_node(id)
+                .is_some_and(|parent| self.unarranged_wrappers.contains(&parent));
         if replaced_unrelated || keeps_unarranged_wrapper {
             // A `layout` wrapper's subtree keeps the empty-box layout
             // `arrange_container(wrapper)` gave it; only the new fullscreen
@@ -142,24 +297,25 @@ impl<W: LayoutElement> TilingTree<W> {
         // output box, even inside a never-arranged `layout` wrapper.
         self.fullscreen_rearranged = replaced_unrelated;
         self.stale_fullscreen_rects = stale;
-        if replaced_unrelated {
-            // The views hidden under the old fullscreen container stay as
-            // they were; the new one is arranged.
-            self.mapped_under_fullscreen.remove(&id);
-            self.moved_under_fullscreen.remove(&id);
-        }
         self.unarranged_under_fullscreen = unarranged;
         self.split_under_fullscreen.clear();
-        for node in cleared {
-            if let Some(mode) = self.pending_modes.get_mut(&node) {
+        // Disabling touches only `id`; workspace mode ends both the global
+        // and workspace modes; global mode preserves other workspace modes
+        // (sway/tree/container.c:1307-1333).
+        for (&node, mode) in &mut self.pending_modes {
+            if match fullscreen {
+                None => node == id,
+                Some(FullscreenMode::Global) => {
+                    node == id || mode.fullscreen == Some(FullscreenMode::Global)
+                }
+                Some(FullscreenMode::Workspace) => true,
+            } {
                 mode.fullscreen = None;
             }
         }
         if current.is_some() && !replaced_unrelated {
-            self.mapped_under_fullscreen.clear();
-            self.moved_under_fullscreen.clear();
-            self.fullscreen_layout_wrappers.clear();
-            self.pre_layout_ipc_rects.clear();
+            self.clear_hidden_views();
+            self.clear_fullscreen_layout_wrappers();
         }
         if let Some(fullscreen) = fullscreen {
             // The arrange that follows always reaches the new fullscreen container
@@ -245,8 +401,7 @@ impl<W: LayoutElement> TilingTree<W> {
     /// Any arrange of this workspace lays out the nodes a sticky carry left unarranged.
     pub(super) fn forget_unarranged_after_sticky_carry(&mut self) {
         if std::mem::take(&mut self.unarranged_after_sticky_carry) {
-            self.mapped_under_fullscreen.clear();
-            self.moved_under_fullscreen.clear();
+            self.clear_hidden_views();
             self.unarranged_under_fullscreen.clear();
         }
     }
@@ -416,10 +571,7 @@ impl<W: LayoutElement> TilingTree<W> {
         while let Some((id, rect)) = stack.pop() {
             boxes.insert(id, rect);
             let Some(TreeNode::Split {
-                layout,
-                children,
-                percents,
-                ..
+                layout, children, ..
             }) = self.nodes.get(&id).map(|node| &node.value)
             else {
                 continue;
@@ -434,7 +586,7 @@ impl<W: LayoutElement> TilingTree<W> {
                     sway_child_box(
                         *layout,
                         rect,
-                        percents,
+                        children.percents(),
                         index,
                         is_view,
                         self.titlebar_height,

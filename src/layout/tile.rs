@@ -68,14 +68,10 @@ pub struct Tile<W: LayoutElement> {
 
     /// The border around the window.
     border: FocusRing,
-    sway_border: Option<(BorderStyle, u16)>,
-    sway_uses_csd: bool,
-    /// The style a CSD view returns to when it is tiled again
-    /// (`con->saved_border`, sway/commands/border.c:15-31).
-    sway_saved_border: Option<BorderStyle>,
-    /// Set while a swap re-parents the view: sway's `swap_places` never calls
-    /// `container_set_floating`, so the stored border stays as it was.
-    sway_csd_pinned: bool,
+
+    /// Sway's own border state for this view; see [`SwayDecoration`].
+    sway: SwayDecoration,
+
     border_edges: ResizeEdge,
     border_visible: bool,
     titlebar_attached: bool,
@@ -98,43 +94,19 @@ pub struct Tile<W: LayoutElement> {
     fullscreen_backdrop: SolidColorBuffer,
 
     /// Whether the tile should float upon unfullscreening.
+    ///
+    /// The flag that picks which half of [`LayerMemory`] applies. It stays a field of its
+    /// own because the tiling tree reads and writes it directly.
     pub(super) restore_to_floating: bool,
 
-    /// Position in the tiling focus history before this tile became floating.
-    pub(super) tiling_focus_rank: Option<usize>,
+    /// What this tile remembers of the layer it is not in; see [`LayerMemory`].
+    pub(super) layers: LayerMemory,
 
-    /// Parent container before this tile became floating.
-    pub(super) tiling_parent: Option<super::tiling_tree::NodeId>,
-
-    /// Floating stack stamp this tile held when it left the floating layer.
-    /// A view that goes fullscreen stays in sway's `workspace->floating` list
-    /// at its slot (`container_fullscreen_workspace` does not move it,
-    /// sway/tree/container.c:1186-1218), so IPC lists it there.
-    pub(super) floating_stamp: Option<u64>,
     pub(super) is_sticky: bool,
 
     /// When this tile joined the tail of sway's seat focus stack; see
     /// [`super::tiling_tree::next_seat_stack_seq`].
     seat_stack_seq: u64,
-
-    /// The size that the window should assume when going floating.
-    ///
-    /// This is generally the last size the window had when it was floating. It can be unknown if
-    /// the window starts out in the tiling layout or fullscreen.
-    pub(super) floating_window_size: Option<Size<i32, Logical>>,
-
-    /// The position that the tile should assume when going floating, relative to the floating
-    /// space working area.
-    ///
-    /// This is generally the last position the tile had when it was floating. It can be unknown if
-    /// the window starts out in the tiling layout.
-    pub(super) floating_pos: Option<Point<f64, SizeFrac>>,
-
-    /// Currently selected preset width index when this tile is floating.
-    pub(super) floating_preset_width_idx: Option<usize>,
-
-    /// Currently selected preset height index when this tile is floating.
-    pub(super) floating_preset_height_idx: Option<usize>,
 
     /// The animation upon opening a window.
     open_animation: Option<OpenAnimation>,
@@ -192,6 +164,71 @@ pub struct Tile<W: LayoutElement> {
 
     /// Configurable properties of the layout.
     pub(super) options: Rc<Options>,
+}
+
+/// What a tile remembers of the layer it is not currently in.
+///
+/// A sway container carries its floating box and its tiled slot at the same time
+/// (`con->floating_width`, `con->floating_height`, `con->x`/`y` while floating, and the
+/// parent it detached from), so toggling `floating` twice puts a view back exactly where it
+/// was (`container_set_floating`, sway/tree/container.c:941-1011). The fields move together
+/// through every float, unfloat and swap, and losing one of them is what makes a view jump;
+/// keeping them in one value is what lets [`Tile::clear_tree_placement`] drop the tiling
+/// half without naming each field at every call site.
+#[derive(Debug, Default)]
+pub(super) struct LayerMemory {
+    /// Position in the tiling focus history before this tile became floating.
+    pub(super) tiling_focus_rank: Option<usize>,
+
+    /// Parent container before this tile became floating.
+    pub(super) tiling_parent: Option<super::tiling_tree::NodeId>,
+
+    /// Floating stack stamp this tile held when it left the floating layer.
+    /// A view that goes fullscreen stays in sway's `workspace->floating` list
+    /// at its slot (`container_fullscreen_workspace` does not move it,
+    /// sway/tree/container.c:1186-1218), so IPC lists it there.
+    pub(super) floating_stamp: Option<u64>,
+
+    /// The size that the window should assume when going floating.
+    ///
+    /// This is generally the last size the window had when it was floating. It can be
+    /// unknown if the window starts out in the tiling layout or fullscreen.
+    pub(super) floating_window_size: Option<Size<i32, Logical>>,
+
+    /// The position that the tile should assume when going floating, relative to the
+    /// floating space working area.
+    ///
+    /// This is generally the last position the tile had when it was floating. It can be
+    /// unknown if the window starts out in the tiling layout.
+    pub(super) floating_pos: Option<Point<f64, SizeFrac>>,
+
+    /// Currently selected preset width index when this tile is floating.
+    pub(super) floating_preset_width_idx: Option<usize>,
+
+    /// Currently selected preset height index when this tile is floating.
+    pub(super) floating_preset_height_idx: Option<usize>,
+}
+
+/// Sway's border state for a view, which outlives the `FocusRing` that draws it.
+///
+/// Sway keeps `border`, `border_thickness` and `saved_border` on the container and carries
+/// them across floating, tiling and swaps (`container_set_floating`, sway/tree/container.c,
+/// `cmd_border`, sway/commands/border.c:15-31). Keeping them together says which fields
+/// those paths must move as a unit: `border` alone is meaningless without the CSD flags
+/// that decide what `border toggle` and a re-tile resolve it to.
+#[derive(Debug, Default)]
+struct SwayDecoration {
+    /// The style and thickness a command set, `None` while the view still follows the
+    /// configured default.
+    border: Option<(BorderStyle, u16)>,
+    /// Whether the view currently draws its own decorations.
+    uses_csd: bool,
+    /// The style a CSD view returns to when it is tiled again
+    /// (`con->saved_border`, sway/commands/border.c:15-31).
+    saved_border: Option<BorderStyle>,
+    /// Set while a swap re-parents the view: sway's `swap_places` never calls
+    /// `container_set_floating`, so the stored border stays as it was.
+    csd_pinned: bool,
 }
 
 swayward_render_elements! {
@@ -257,7 +294,7 @@ pub(super) struct AlphaAnimation {
 impl<W: LayoutElement> Tile<W> {
     /// See [`Self::floating_stamp`].
     pub fn floating_stamp(&self) -> Option<u64> {
-        self.floating_stamp
+        self.layers.floating_stamp
     }
 
     /// See [`Self::seat_stack_seq`].
@@ -285,10 +322,7 @@ impl<W: LayoutElement> Tile<W> {
         let mut tile = Self {
             window,
             border: FocusRing::new(border_config.into()),
-            sway_border: None,
-            sway_uses_csd: false,
-            sway_saved_border: None,
-            sway_csd_pinned: false,
+            sway: SwayDecoration::default(),
             border_edges: ResizeEdge::all(),
             border_visible: true,
             titlebar_attached: false,
@@ -299,15 +333,9 @@ impl<W: LayoutElement> Tile<W> {
             sizing_mode,
             fullscreen_backdrop: SolidColorBuffer::new((0., 0.), fullscreen_backdrop_color),
             restore_to_floating: false,
-            tiling_focus_rank: None,
-            tiling_parent: None,
-            floating_stamp: None,
+            layers: LayerMemory::default(),
             is_sticky: false,
             seat_stack_seq: super::tiling_tree::next_seat_stack_seq(),
-            floating_window_size: None,
-            floating_pos: None,
-            floating_preset_width_idx: None,
-            floating_preset_height_idx: None,
             open_animation: None,
             resize_animation: None,
             move_x_animation: None,
@@ -338,21 +366,21 @@ impl<W: LayoutElement> Tile<W> {
         scale: f64,
         options: Rc<Options>,
     ) {
-        if self.sway_border.is_none()
+        if self.sway.border.is_none()
             && self.options.layout.default_border != options.layout.default_border
         {
             // Sway copies the current default into a container when it is
             // created. Preserve that effective value before replacing the
             // shared options, so a later default change affects only future
             // windows.
-            self.sway_border = Some(self.default_sway_border());
+            self.sway.border = Some(self.default_sway_border());
         }
         // If preset widths or heights changed, clear our stored preset index.
         if self.options.layout.preset_column_widths != options.layout.preset_column_widths {
-            self.floating_preset_width_idx = None;
+            self.layers.floating_preset_width_idx = None;
         }
         if self.options.layout.preset_window_heights != options.layout.preset_window_heights {
-            self.floating_preset_height_idx = None;
+            self.layers.floating_preset_height_idx = None;
         }
 
         self.view_size = view_size;
@@ -801,6 +829,18 @@ impl<W: LayoutElement> Tile<W> {
                 move_.from += offset / value;
             }
         }
+    }
+
+    /// Forgets the tiling slot this tile remembers and stops its move animations.
+    ///
+    /// A swap re-parents the tile outright rather than floating or unfloating it, so the
+    /// parent and focus rank it would return to no longer exist (`swap_places` does not call
+    /// `container_set_floating`, sway/tree/container.c:1718-1798), and an animation toward
+    /// the old slot would drag the tile across the screen.
+    pub(super) fn clear_tree_placement(&mut self) {
+        self.layers.tiling_parent = None;
+        self.layers.tiling_focus_rank = None;
+        self.stop_move_animations();
     }
 
     pub fn stop_move_animations(&mut self) {
@@ -1949,7 +1989,8 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn sway_border(&self) -> (BorderStyle, u16) {
         let (style, width) = self
-            .sway_border
+            .sway
+            .border
             .unwrap_or_else(|| self.default_sway_border());
         (style, if style == BorderStyle::None { 0 } else { width })
     }
@@ -1959,7 +2000,8 @@ impl<W: LayoutElement> Tile<W> {
     /// (`c->current.border_thickness`, sway/ipc-json.c:760-761) whatever the
     /// style.
     pub fn sway_border_thickness(&self) -> (BorderStyle, u16) {
-        self.sway_border
+        self.sway
+            .border
             .unwrap_or_else(|| self.default_sway_border())
     }
 
@@ -2010,10 +2052,11 @@ impl<W: LayoutElement> Tile<W> {
     ) -> Result<f64, &'static str> {
         let old_width = self.effective_border_width().unwrap_or(0.);
         let (current_style, current_width) = self
-            .sway_border
+            .sway
+            .border
             .unwrap_or_else(|| self.default_sway_border());
         let style = match style {
-            BorderStyle::Toggle if self.sway_uses_csd => BorderStyle::None,
+            BorderStyle::Toggle if self.sway.uses_csd => BorderStyle::None,
             BorderStyle::Toggle => match current_style {
                 BorderStyle::None => BorderStyle::Pixel,
                 BorderStyle::Pixel => BorderStyle::Normal,
@@ -2027,10 +2070,10 @@ impl<W: LayoutElement> Tile<W> {
         }
         self.window
             .request_server_decoration(style != BorderStyle::Csd);
-        if style == BorderStyle::Csd && !self.sway_uses_csd {
-            self.sway_saved_border = Some(current_style);
+        if style == BorderStyle::Csd && !self.sway.uses_csd {
+            self.sway.saved_border = Some(current_style);
         }
-        self.sway_uses_csd = style == BorderStyle::Csd;
+        self.sway.uses_csd = style == BorderStyle::Csd;
         let style = if style == BorderStyle::Csd && !floating {
             current_style
         } else {
@@ -2040,7 +2083,7 @@ impl<W: LayoutElement> Tile<W> {
         // (cmd_border, sway/commands/border.c:90-92); a style change alone
         // keeps it. i3 resets it to 2 or 1 instead.
         let width = width.unwrap_or(current_width);
-        self.sway_border = Some((style, width));
+        self.sway.border = Some((style, width));
         self.update_border_config();
         Ok(self.effective_border_width().unwrap_or(0.) - old_width)
     }
@@ -2052,7 +2095,7 @@ impl<W: LayoutElement> Tile<W> {
     /// `csd` (sway/tree/view.c:909-917, sway/tree/container.c:955-965). A tiled
     /// view keeps its stored border.
     pub fn use_client_decorations_from_map(&mut self, floating: bool) {
-        self.sway_uses_csd = true;
+        self.sway.uses_csd = true;
         self.set_sway_csd_floating(floating);
     }
 
@@ -2062,41 +2105,42 @@ impl<W: LayoutElement> Tile<W> {
     /// the matching decoration mode (sway/tree/container.c:955-964, 995-1003).
     /// A view that is not using CSD is left alone.
     pub fn set_sway_csd_floating(&mut self, floating: bool) {
-        if !self.sway_uses_csd || self.sway_csd_pinned {
+        if !self.sway.uses_csd || self.sway.csd_pinned {
             return;
         }
         // A view mapped with CSD may still follow `default_border`; it goes
         // back to following it when tiled again.
         let (style, width) = self
-            .sway_border
+            .sway
+            .border
             .unwrap_or_else(|| self.default_sway_border());
         let border = if floating {
             if style == BorderStyle::Csd {
                 return;
             }
-            self.sway_saved_border = self.sway_border.map(|(style, _)| style);
+            self.sway.saved_border = self.sway.border.map(|(style, _)| style);
             Some((BorderStyle::Csd, width))
         } else {
             if style != BorderStyle::Csd {
                 return;
             }
-            self.sway_saved_border.map(|style| (style, width))
+            self.sway.saved_border.map(|style| (style, width))
         };
         self.window.request_server_decoration(!floating);
-        self.sway_border = border;
+        self.sway.border = border;
         self.update_border_config();
     }
 
     /// Keeps the stored border through a re-parent that sway does without
     /// `container_set_floating` (`swap_places`, sway/tree/container.c:1718-1764).
     pub fn pin_sway_csd(&mut self, pinned: bool) {
-        self.sway_csd_pinned = pinned;
+        self.sway.csd_pinned = pinned;
     }
 
     fn update_border_config(&mut self) {
         let rules = self.window.rules();
         let mut config = self.options.layout.border.merged_with(&rules.border);
-        if let Some((style, width)) = self.sway_border {
+        if let Some((style, width)) = self.sway.border {
             config.off = matches!(style, BorderStyle::None | BorderStyle::Csd);
             if matches!(style, BorderStyle::Pixel | BorderStyle::Normal) {
                 config.width = f64::from(width);

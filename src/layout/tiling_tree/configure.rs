@@ -5,41 +5,6 @@ impl<W: LayoutElement> TilingTree<W> {
         apply_struts(self.parent_area, self.scale, self.options.layout.struts)
     }
 
-    /// Nodes left out of their parent's split: views mapped under fullscreen,
-    /// and a fullscreen node that arrived fullscreen. Sway zeroes only the
-    /// moved container's width fraction and never re-arranges its new parent
-    /// while the workspace is fullscreen, so the siblings keep their boxes.
-    pub(super) fn split_excluded(&self) -> std::borrow::Cow<'_, HashSet<NodeId>> {
-        let arrived = self
-            .fullscreen_arrived
-            .then(|| self.fullscreen_node())
-            .flatten();
-        if arrived.is_none() && self.moved_under_fullscreen.is_empty() {
-            return std::borrow::Cow::Borrowed(&self.mapped_under_fullscreen);
-        }
-        let mut excluded = self.mapped_under_fullscreen.clone();
-        excluded.extend(arrived);
-        // A global fullscreen view floated out of a split left it empty, and
-        // `container_reap_empty` destroyed it (sway/tree/container.c:969-975);
-        // with `root->fullscreen_global` cleared the workspace is arranged in
-        // full, so the split's singleton ancestors take no share either.
-        if let Some(mut id) = arrived
-            .filter(|id| self.is_floating_fullscreen(*id) && self.global_fullscreen_orphaned())
-        {
-            while let Some(parent) = self
-                .nodes
-                .get(&id)
-                .and_then(|node| node.parent)
-                .filter(|parent| *parent != self.root && self.split_len(*parent) == Some(1))
-            {
-                excluded.insert(parent);
-                id = parent;
-            }
-        }
-        excluded.extend(self.moved_under_fullscreen.keys().copied());
-        std::borrow::Cow::Owned(excluded)
-    }
-
     /// Record that `window` was moved into this tree while it was fullscreen.
     /// `source_rect` is its IPC box in the source tree: sway keeps the moved
     /// container's position and content box, zeroing only its width and height.
@@ -70,10 +35,9 @@ impl<W: LayoutElement> TilingTree<W> {
                 .tile(id)
                 .and_then(|tile| tile.window().focus_timestamp());
             let newest = self
-                .leaf_ids_in(self.root)
-                .into_iter()
-                .filter(|leaf| *leaf != id)
-                .filter_map(|leaf| self.tile(leaf)?.window().focus_timestamp())
+                .leaf_tiles_in(self.root)
+                .filter(|(leaf, _)| *leaf != id)
+                .filter_map(|(_, tile)| tile.window().focus_timestamp())
                 .max();
             self.focus_history.retain(|candidate| *candidate != id);
             let rank = if stamp > newest {
@@ -225,7 +189,7 @@ impl<W: LayoutElement> TilingTree<W> {
             stale_fullscreen_rects: &self.active_stale_fullscreen_rects(),
             hide_edge_borders: self.options.layout.hide_edge_borders,
             smart_borders: self.options.layout.smart_borders,
-            visible_leaves: &visible_leaves,
+            visible_leaves,
             draw_uncovered_top_border: self.options.layout.draw_uncovered_top_border,
             floating_group: self.resident_root,
             // `arrange_container` lays a fullscreen container's children out in its pending
@@ -265,17 +229,12 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub(super) fn visible_leaves(&self) -> HashSet<NodeId> {
-        if let Some(fullscreen) = self.fullscreen_node() {
-            let mut visible = HashSet::new();
-            self.collect_visible(fullscreen, &mut visible);
-            return visible;
-        }
         let mut visible = HashSet::new();
-        self.collect_visible(self.root, &mut visible);
+        self.collect_visible(self.fullscreen_node().unwrap_or(self.root), &mut visible);
         visible
     }
 
-    pub(super) fn collect_visible(&self, id: NodeId, visible: &mut HashSet<NodeId>) {
+    fn collect_visible(&self, id: NodeId, visible: &mut HashSet<NodeId>) {
         let Some(node) = self.nodes.get(&id) else {
             return;
         };
@@ -304,15 +263,8 @@ impl<W: LayoutElement> TilingTree<W> {
         if self.nodes.get(&second)?.parent != Some(parent) {
             return None;
         }
-        let TreeNode::Split {
-            children, percents, ..
-        } = &self.nodes.get(&parent)?.value
-        else {
-            return None;
-        };
-        let first = children.iter().position(|id| *id == first)?;
-        let second = children.iter().position(|id| *id == second)?;
-        Some((*percents.get(first)?, *percents.get(second)?))
+        let children = self.split_children(parent)?;
+        Some((children.percent(first)?, children.percent(second)?))
     }
 
     pub fn node_geometry(&self, id: NodeId) -> Option<Rectangle<f64, Logical>> {
@@ -367,22 +319,7 @@ impl<W: LayoutElement> TilingTree<W> {
             if let TreeNode::Leaf { tile } = &mut node.value {
                 let transaction = transaction.clone();
                 if let Some(rect) = geometries.leaf_boxes.get(id) {
-                    tile.set_border_edges(
-                        geometries
-                            .border_edges
-                            .get(id)
-                            .copied()
-                            .unwrap_or_else(ResizeEdge::all),
-                    );
-                    tile.set_decorated_box(
-                        geometries
-                            .border_corners
-                            .get(id)
-                            .copied()
-                            .unwrap_or(DecoratedCorners::NONE),
-                        geometries.titlebar_attached.contains(id),
-                        geometries.titlebar_owned_by_parent.contains(id),
-                    );
+                    geometries.apply_tile_decorations(*id, tile);
                     let mode = self.pending_modes.get(id).copied().unwrap_or_default();
                     if mode.fullscreen.is_some() {
                         tile.request_fullscreen(animate, transaction);

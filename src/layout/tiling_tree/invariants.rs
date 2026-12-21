@@ -96,10 +96,8 @@ impl<W: LayoutElement> TilingTree<W> {
     fn check_node(&self, id: NodeId, seen: &mut HashSet<NodeId>) {
         assert!(seen.insert(id), "cycle or duplicate child at {id:?}");
         let node = self.nodes.get(&id).expect("child missing from arena");
-        if let TreeNode::Split {
-            children, percents, ..
-        } = &node.value
-        {
+        if let TreeNode::Split { children, .. } = &node.value {
+            let percents = children.percents();
             assert!(
                 id == self.root || !children.is_empty(),
                 "non-root split must have at least one child"

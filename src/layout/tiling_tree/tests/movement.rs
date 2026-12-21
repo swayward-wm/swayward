@@ -10,8 +10,7 @@ fn directional_move_squashes_the_whole_tree() {
         parent: None,
         value: TreeNode::Split {
             layout: Layout::SplitH,
-            children: vec![first, second],
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares([(first, 0.5), (second, 0.5)]),
             meta: SplitMeta::default(),
         },
     });
@@ -19,8 +18,7 @@ fn directional_move_squashes_the_whole_tree() {
         parent: Some(t.root),
         value: TreeNode::Split {
             layout: Layout::SplitV,
-            children: vec![child],
-            percents: vec![1.],
+            children: SplitChildren::new([child]),
             meta: SplitMeta::default(),
         },
     });
@@ -30,8 +28,7 @@ fn directional_move_squashes_the_whole_tree() {
     t.nodes.get_mut(&third).unwrap().parent = Some(t.root);
     t.nodes.get_mut(&t.root).unwrap().value = TreeNode::Split {
         layout: Layout::SplitH,
-        children: vec![container, third],
-        percents: vec![0.5, 0.5],
+        children: SplitChildren::from_shares([(container, 0.5), (third, 0.5)]),
         meta: SplitMeta::default(),
     };
 
@@ -128,8 +125,7 @@ fn directional_move_squashes_after_reordering_siblings() {
         parent: None,
         value: TreeNode::Split {
             layout: Layout::SplitH,
-            children: vec![first, second],
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares([(first, 0.5), (second, 0.5)]),
             meta: SplitMeta::default(),
         },
     });
@@ -137,8 +133,7 @@ fn directional_move_squashes_after_reordering_siblings() {
         parent: Some(t.root),
         value: TreeNode::Split {
             layout: Layout::SplitV,
-            children: vec![child],
-            percents: vec![1.],
+            children: SplitChildren::new([child]),
             meta: SplitMeta::default(),
         },
     });
@@ -149,8 +144,7 @@ fn directional_move_squashes_after_reordering_siblings() {
     t.nodes.get_mut(&fourth).unwrap().parent = Some(t.root);
     t.nodes.get_mut(&t.root).unwrap().value = TreeNode::Split {
         layout: Layout::SplitH,
-        children: vec![container, third, fourth],
-        percents: vec![0.5, 0.25, 0.25],
+        children: SplitChildren::from_shares([(container, 0.5), (third, 0.25), (fourth, 0.25)]),
         meta: SplitMeta::default(),
     };
 
@@ -249,9 +243,10 @@ fn directional_move_descends_before_the_inactive_child_of_a_perpendicular_branch
         ] if *top == top_right && *inactive == bottom_right && *id == left)
     ));
     let parent = t.nodes[&left].parent.unwrap();
-    let TreeNode::Split { percents, .. } = &t.nodes[&parent].value else {
+    let TreeNode::Split { children, .. } = &t.nodes[&parent].value else {
         panic!("destination must be a split");
     };
+    let percents = children.percents();
     for percent in percents {
         assert!((percent - 1. / 3.).abs() < 1e-9);
     }
@@ -292,9 +287,10 @@ fn directional_move_prepends_to_a_parallel_branch() {
             IpcNode::Leaf { id: second, .. },
         ] if *id == top && *first == first_bottom && *second == second_bottom
     ));
-    let TreeNode::Split { percents, .. } = &t.nodes[branch].value else {
+    let TreeNode::Split { children, .. } = &t.nodes[branch].value else {
         unreachable!();
     };
+    let percents = children.percents();
     for percent in percents {
         assert!((percent - 1. / 3.).abs() < 1e-9);
     }
@@ -410,8 +406,7 @@ fn swapping_the_root_is_refused_instead_of_panicking() {
             parent: None,
             value: TreeNode::Split {
                 layout: Layout::SplitH,
-                children: Vec::new(),
-                percents: Vec::new(),
+                children: SplitChildren::default(),
                 meta: SplitMeta::default(),
             },
         },
@@ -519,9 +514,10 @@ fn reorienting_move_squashes_like_sway() {
         })
         .collect();
     assert_eq!(ids, [Some(c), Some(b), Some(a)], "{tree:?}");
-    let TreeNode::Split { percents, .. } = &t.nodes[&t.root].value else {
+    let TreeNode::Split { children, .. } = &t.nodes[&t.root].value else {
         unreachable!()
     };
+    let percents = children.percents();
     for percent in percents {
         assert!((percent - 1. / 3.).abs() < 1e-9, "{percents:?}");
     }
@@ -593,8 +589,7 @@ fn move_promotes_into_the_first_parallel_ancestor_at_its_edge() {
         parent: None,
         value: TreeNode::Split {
             layout: Layout::Tabbed,
-            children: vec![a, b],
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares([(a, 0.5), (b, 0.5)]),
             meta: SplitMeta::default(),
         },
     });
@@ -602,8 +597,7 @@ fn move_promotes_into_the_first_parallel_ancestor_at_its_edge() {
         parent: Some(t.root),
         value: TreeNode::Split {
             layout: Layout::Stacked,
-            children: vec![tabs, c],
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares([(tabs, 0.5), (c, 0.5)]),
             meta: SplitMeta::default(),
         },
     });
@@ -613,8 +607,7 @@ fn move_promotes_into_the_first_parallel_ancestor_at_its_edge() {
     t.nodes.get_mut(&c).unwrap().parent = Some(stack);
     t.nodes.get_mut(&t.root).unwrap().value = TreeNode::Split {
         layout: Layout::SplitH,
-        children: vec![stack],
-        percents: vec![1.],
+        children: SplitChildren::new([stack]),
         meta: SplitMeta::default(),
     };
     t.set_focus(b);
@@ -654,12 +647,10 @@ fn promotion_beside_an_ancestor_shares_like_sway() {
 
     assert!(t.move_direction(c, Direction::Right));
 
-    let TreeNode::Split {
-        children, percents, ..
-    } = &t.nodes[&t.root].value
-    else {
+    let TreeNode::Split { children, .. } = &t.nodes[&t.root].value else {
         unreachable!()
     };
+    let percents = children.percents();
     assert_eq!(children.len(), 3);
     assert_eq!(children.last(), Some(&c));
     for percent in percents {
@@ -683,8 +674,7 @@ fn move_into_a_parallel_branch_squashes_like_sway() {
         parent: None,
         value: TreeNode::Split {
             layout: Layout::SplitH,
-            children: vec![a, b],
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares([(a, 0.5), (b, 0.5)]),
             meta: SplitMeta::default(),
         },
     });
@@ -692,8 +682,7 @@ fn move_into_a_parallel_branch_squashes_like_sway() {
         parent: Some(t.root),
         value: TreeNode::Split {
             layout: Layout::SplitV,
-            children: vec![h, c],
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares([(h, 0.5), (c, 0.5)]),
             meta: SplitMeta::default(),
         },
     });
@@ -703,8 +692,7 @@ fn move_into_a_parallel_branch_squashes_like_sway() {
     t.nodes.get_mut(&c).unwrap().parent = Some(v);
     t.nodes.get_mut(&t.root).unwrap().value = TreeNode::Split {
         layout: Layout::SplitH,
-        children: vec![v],
-        percents: vec![1.],
+        children: SplitChildren::new([v]),
         meta: SplitMeta::default(),
     };
     t.set_focus(c);
@@ -715,7 +703,7 @@ fn move_into_a_parallel_branch_squashes_like_sway() {
     let TreeNode::Split { children, .. } = &t.nodes[&t.root].value else {
         unreachable!()
     };
-    assert_eq!(children, &[c, b, a]);
+    assert_eq!(children.as_slice(), &[c, b, a]);
     t.check_invariants();
 }
 
@@ -735,12 +723,10 @@ fn promotion_from_a_parallel_split_keeps_the_moved_fraction() {
 
     assert!(t.move_direction(e, Direction::Right));
 
-    let TreeNode::Split {
-        children, percents, ..
-    } = &t.nodes[&t.root].value
-    else {
+    let TreeNode::Split { children, .. } = &t.nodes[&t.root].value else {
         unreachable!()
     };
+    let percents = children.percents();
     assert_eq!(children.len(), 5);
     assert_eq!(children.last(), Some(&e));
     // a, b and c keep 0.25 and e keeps 0.5; the zeroed ancestor takes their

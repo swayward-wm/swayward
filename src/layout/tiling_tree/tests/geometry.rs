@@ -207,8 +207,12 @@ fn a_sub_pixel_last_child_reports_a_non_negative_percent() {
         parent: Some(root),
         value: TreeNode::Split {
             layout: Layout::SplitV,
-            children: leaves.clone(),
-            percents: vec![0.25, 0.4997758843775979, 0.25, 0.00022411562240215455],
+            children: SplitChildren::from_shares(leaves.iter().copied().zip([
+                0.25,
+                0.4997758843775979,
+                0.25,
+                0.00022411562240215455,
+            ])),
             meta: SplitMeta::default(),
         },
     });
@@ -217,8 +221,7 @@ fn a_sub_pixel_last_child_reports_a_non_negative_percent() {
     }
     t.nodes.get_mut(&root).unwrap().value = TreeNode::Split {
         layout: Layout::Tabbed,
-        children: vec![split],
-        percents: vec![1.],
+        children: SplitChildren::new([split]),
         meta: SplitMeta::default(),
     };
     t.request_window_sizes();

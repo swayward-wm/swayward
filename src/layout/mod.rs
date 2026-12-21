@@ -33,11 +33,11 @@ use swayward_config::{
 use swayward_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
 use tile::{Tile, TileRenderElement};
 use tiling_tree::NodeId;
-use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
+use workspace::{StickyCarry, StickyRemap, SwayIdentity, WorkspaceAddWindowTarget, WorkspaceId};
 
 use self::monitor::Monitor;
 pub use self::monitor::MonitorRenderElement;
-pub use self::scratchpad::ScratchpadPlace;
+pub use self::scratchpad::{Scratchpad, ScratchpadPlace};
 use self::workspace::Workspace;
 use self::workspace_naming::{
     initial_workspace_names, sway_identity_from_name, sway_workspace_identity, sway_workspace_num,
@@ -115,7 +115,8 @@ swayward_render_elements! {
 pub type LayoutElementRenderSnapshot =
     RenderSnapshot<BakedBuffer<TextureBuffer<GlesTexture>>, BakedBuffer<SolidColorBuffer>>;
 
-pub(crate) type NodeRemap = Vec<(tiling_tree::NodeId, tiling_tree::NodeId)>;
+/// The node IDs a mutation renumbered, old then new, so container marks can follow.
+pub type NodeRemap = Vec<(tiling_tree::NodeId, tiling_tree::NodeId)>;
 
 pub(crate) struct SwapRemap {
     pub(crate) first: NodeRemap,
@@ -222,7 +223,6 @@ pub trait LayoutElement {
     }
 
     /// Renders the background effect behind the main surface of the element.
-    #[allow(clippy::too_many_arguments)]
     fn render_background_effect(
         &self,
         _ctx: RenderCtx<GlesRenderer>,
@@ -404,12 +404,8 @@ pub struct Layout<W: LayoutElement> {
     /// The workspace id does not necessarily point to a valid workspace. If it doesn't, then it is
     /// simply ignored.
     last_active_workspace_id: HashMap<String, WorkspaceId>,
-    /// Windows hidden on sway's synthetic scratchpad workspace.
-    scratchpad: VecDeque<RemovedTile<W>>,
-    /// Floating container roots hidden on sway's synthetic scratchpad workspace.
-    scratchpad_trees: VecDeque<floating_tree::RemovedFloatingTree<W>>,
-    /// All scratchpad windows, including the one currently shown.
-    scratchpad_windows: Vec<W::Id>,
+    /// Sway's synthetic scratchpad workspace.
+    scratchpad: Scratchpad<W>,
     /// Ongoing interactive move.
     interactive_move: Option<InteractiveMoveState<W>>,
     /// Ongoing pointer move of a floating group, started from one of its views.
@@ -835,9 +831,7 @@ impl<W: LayoutElement> Layout<W> {
             monitor_set: MonitorSet::NoOutputs { workspaces: vec![] },
             is_active: true,
             last_active_workspace_id: HashMap::new(),
-            scratchpad: VecDeque::new(),
-            scratchpad_trees: VecDeque::new(),
-            scratchpad_windows: Vec::new(),
+            scratchpad: Scratchpad::default(),
             interactive_move: None,
             floating_group_move: None,
             dnd: None,
@@ -879,9 +873,7 @@ impl<W: LayoutElement> Layout<W> {
             monitor_set: MonitorSet::NoOutputs { workspaces },
             is_active: true,
             last_active_workspace_id: HashMap::new(),
-            scratchpad: VecDeque::new(),
-            scratchpad_trees: VecDeque::new(),
-            scratchpad_windows: Vec::new(),
+            scratchpad: Scratchpad::default(),
             interactive_move: None,
             floating_group_move: None,
             dnd: None,
@@ -913,7 +905,7 @@ impl<W: LayoutElement> Layout<W> {
             .is_none()
             .then(|| {
                 self.next_free_workspace_identity_for_output(Some(&output))
-                    .1
+                    .number
             })
             .flatten();
         let preserve_initial_auto_layout = self.workspaces().next().is_none();
@@ -1010,171 +1002,80 @@ impl<W: LayoutElement> Layout<W> {
     /// workspace and is destroyed. With no output left, the workspaces wait in
     /// `MonitorSet::NoOutputs`, sway's fallback output.
     pub fn remove_output(&mut self, output: &Output) {
-        self.monitor_set = match mem::take(&mut self.monitor_set) {
-            MonitorSet::Normal {
-                mut monitors,
-                mut primary_idx,
-                mut active_monitor_idx,
-            } => {
-                let idx = monitors
-                    .iter()
-                    .position(|mon| &mon.output == output)
-                    .expect("trying to remove non-existing output");
-                let monitor = monitors.remove(idx);
-                let removed_was_active = active_monitor_idx == idx;
-                let removed_active_workspace =
-                    monitor.workspaces[monitor.active_workspace_idx].id();
+        let MonitorSet::Normal {
+            mut monitors,
+            mut primary_idx,
+            mut active_monitor_idx,
+        } = mem::take(&mut self.monitor_set)
+        else {
+            panic!("tried to remove output when there were already none")
+        };
 
-                self.last_active_workspace_id
-                    .insert(monitor.output_name().clone(), removed_active_workspace);
+        let idx = monitors
+            .iter()
+            .position(|mon| &mon.output == output)
+            .expect("trying to remove non-existing output");
+        let monitor = monitors.remove(idx);
+        let removed = RemovedActive {
+            was_active: active_monitor_idx == idx,
+            workspace: monitor.workspaces[monitor.active_workspace_idx].id(),
+        };
+        self.last_active_workspace_id
+            .insert(monitor.output_name().clone(), removed.workspace);
+        let workspaces = monitor.into_workspaces();
 
-                let mut workspaces = monitor.into_workspaces();
+        if monitors.is_empty() {
+            self.monitor_set = self.park_workspaces(workspaces);
+            return;
+        }
 
-                if monitors.is_empty() {
-                    // Removed the last monitor.
+        // Every index above the removed monitor shifts down, and a removed primary or
+        // active monitor falls back to the one that took its place.
+        if primary_idx >= idx {
+            primary_idx = primary_idx.saturating_sub(1);
+        }
+        if active_monitor_idx >= idx {
+            active_monitor_idx = active_monitor_idx.saturating_sub(1);
+        }
 
-                    for ws in &mut workspaces {
-                        // Reset base options to layout ones.
-                        ws.update_config(self.options.clone());
-                        // workspace_output_add_priority with the fallback
-                        // output, whose identifier is all Unknown
-                        // (sway/sway/tree/output.c:240, config/output.c:31-38).
-                        ws.add_output_priority_entry("Unknown Unknown Unknown".into());
-                    }
-
-                    MonitorSet::NoOutputs { workspaces }
-                } else {
-                    if primary_idx >= idx {
-                        // Update primary_idx to either still point at the same monitor, or at some
-                        // other monitor if the primary has been removed.
-                        primary_idx = primary_idx.saturating_sub(1);
-                    }
-                    if active_monitor_idx >= idx {
-                        // Update active_monitor_idx to either still point at the same monitor, or
-                        // at some other monitor if the active monitor has
-                        // been removed.
-                        active_monitor_idx = active_monitor_idx.saturating_sub(1);
-                    }
-
-                    let enabled = monitors
-                        .iter()
-                        .map(|monitor| monitor.output.clone())
-                        .collect::<Vec<_>>();
-                    let mut sticky_refocused = false;
-                    for mut workspace in workspaces {
-                        let target = workspace
-                            .highest_available_output(&enabled)
-                            .and_then(|target| enabled.iter().position(|o| o == target))
-                            .unwrap_or(0);
-                        let monitor = &mut monitors[target];
-                        if !workspace.has_non_sticky_windows() {
-                            // The seat focus stack still leads with a focused sticky
-                            // floater once evacuate_sticky moved it, so destroying the
-                            // workspace refocuses it on the new workspace
-                            // (sway/sway/tree/output.c:188-203, input/seat.c:242-256).
-                            let focused_sticky = (removed_was_active
-                                && workspace.id() == removed_active_workspace)
-                                .then(|| workspace.active_window().map(|w| w.id().clone()))
-                                .flatten()
-                                .filter(|id| workspace.is_window_sticky(id));
-                            let target_workspace = monitor.active_workspace();
-                            for removed in workspace.take_sticky_trees() {
-                                target_workspace.add_floating_tree(removed, true);
-                            }
-                            for mut removed in workspace.take_sticky_tiles() {
-                                target_workspace.remap_floating_position(
-                                    &mut removed.tile,
-                                    removed.floating_working_area,
-                                );
-                                target_workspace.add_tile(
-                                    removed.tile,
-                                    WorkspaceAddWindowTarget::Auto,
-                                    workspace::AddTileOptions {
-                                        activate: ActivateWindow::No,
-                                        is_floating: true,
-                                    },
-                                );
-                            }
-                            if let Some(id) = focused_sticky {
-                                sticky_refocused = true;
-                                if target_workspace.activate_window(&id) {
-                                    active_monitor_idx = target;
-                                }
-                            }
-                            continue;
-                        }
-                        workspace.add_output_priority(&monitor.output);
-                        let id = workspace.id();
-                        let end = monitor.workspaces.len();
-                        monitor.attach_workspace(workspace, end, false);
-                        monitor.sort_sway_workspaces();
-                        // An output's active workspace is its child highest in the seat
-                        // focus stack (output_get_active_workspace,
-                        // sway/sway/desktop/output.c:76-86), so a moved workspace focused
-                        // more recently than the target's active one replaces it. The
-                        // removed output's active workspace keeps the seat focus.
-                        let removed_active = removed_was_active && id == removed_active_workspace;
-                        let recent = monitor.idx_of_ws(id).filter(|&idx| {
-                            removed_active
-                                || monitor.workspaces[idx].focus_seq()
-                                    > monitor.active_workspace_ref().focus_seq()
-                        });
-                        if let Some(idx) = recent {
-                            let seq = monitor.workspaces[idx].focus_seq();
-                            monitor.activate_evacuated_workspace(idx);
-                            if !removed_active {
-                                // Evacuation does not focus it: later evacuees compare
-                                // against its old rank.
-                                monitor.workspaces[idx].set_focus_seq(seq);
-                            }
-                        }
-                        if removed_active {
-                            active_monitor_idx = target;
-                        }
-                        monitor.reap_empty_workspaces();
-                    }
-
-                    // An empty active workspace on the removed output is destroyed, and the
-                    // seat refocuses the head of its focus stack, which can be a workspace
-                    // evacuated to any surviving output (sway/sway/input/seat.c:242-256).
-                    let active_survived = monitors
-                        .iter()
-                        .any(|monitor| monitor.has_ws(removed_active_workspace));
-                    if removed_was_active && !active_survived && !sticky_refocused {
-                        let head = monitors
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(mon_idx, monitor)| {
-                                let active = monitor.active_workspace_ref().id();
-                                monitor.workspaces.iter().enumerate().filter_map(
-                                    move |(ws_idx, workspace)| {
-                                        (workspace.must_be_kept() || workspace.id() == active)
-                                            .then_some((workspace.focus_seq(), mon_idx, ws_idx))
-                                    },
-                                )
-                            })
-                            .max();
-                        if let Some((_, mon_idx, ws_idx)) = head {
-                            let monitor = &mut monitors[mon_idx];
-                            if monitor.active_workspace_idx != ws_idx {
-                                monitor.activate_evacuated_workspace(ws_idx);
-                                monitor.reap_empty_workspaces();
-                            }
-                            active_monitor_idx = mon_idx;
-                        }
-                    }
-
-                    MonitorSet::Normal {
-                        monitors,
-                        primary_idx,
-                        active_monitor_idx,
-                    }
-                }
-            }
-            MonitorSet::NoOutputs { .. } => {
-                panic!("tried to remove output when there were already none")
+        let enabled = monitors
+            .iter()
+            .map(|monitor| monitor.output.clone())
+            .collect::<Vec<_>>();
+        let mut sticky_refocused = false;
+        for workspace in workspaces {
+            let evacuated = evacuate_workspace(&mut monitors, &enabled, workspace, &removed);
+            sticky_refocused |= evacuated.sticky_refocused;
+            if let Some(target) = evacuated.follow {
+                active_monitor_idx = target;
             }
         }
+
+        if removed.was_active && !sticky_refocused {
+            if let Some(mon_idx) = refocus_after_evacuation(&mut monitors, removed.workspace) {
+                active_monitor_idx = mon_idx;
+            }
+        }
+
+        self.monitor_set = MonitorSet::Normal {
+            monitors,
+            primary_idx,
+            active_monitor_idx,
+        };
+    }
+
+    /// Parks `workspaces` on sway's fallback output, which is where they wait while no
+    /// output is enabled.
+    fn park_workspaces(&self, mut workspaces: Vec<Workspace<W>>) -> MonitorSet<W> {
+        for ws in &mut workspaces {
+            // Reset base options to layout ones.
+            ws.update_config(self.options.clone());
+            // workspace_output_add_priority with the fallback output, whose
+            // identifier is all Unknown (sway/sway/tree/output.c:240,
+            // config/output.c:31-38).
+            ws.add_output_priority_entry("Unknown Unknown Unknown".into());
+        }
+        MonitorSet::NoOutputs { workspaces }
     }
 
     pub fn add_tiling_tile_by_idx(
@@ -1203,7 +1104,6 @@ impl<W: LayoutElement> Layout<W> {
     /// Adds a new window to the layout.
     ///
     /// Returns an output that the window was added to, if there were any outputs.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_window(
         &mut self,
         window: W,
@@ -1418,25 +1318,13 @@ impl<W: LayoutElement> Layout<W> {
         transaction: Transaction,
         scratchpad: bool,
     ) -> Option<(RemovedTile<W>, Option<WorkspaceId>)> {
-        if let Some(index) = self
-            .scratchpad
-            .iter()
-            .position(|removed| removed.tile.window().id() == window)
-        {
-            self.scratchpad_windows.retain(|id| id != window);
-            return self.scratchpad.remove(index).map(|removed| (removed, None));
-        }
-        if let Some(index) = self
-            .scratchpad_trees
-            .iter()
-            .position(|removed| removed.contains_window(window))
-        {
-            let removed = self.scratchpad_trees[index].remove_window(window, transaction)?;
-            self.scratchpad_windows.retain(|id| id != window);
-            if self.scratchpad_trees[index].window_ids().is_empty() {
-                self.scratchpad_trees.remove(index);
-            }
-            return Some((removed, None));
+        // A hidden container is in no workspace, so a window the scratchpad holds is
+        // either handed over here or nowhere.
+        if self.scratchpad.hides(window) {
+            return self
+                .scratchpad
+                .take_hidden(window, transaction)
+                .map(|removed| (removed, None));
         }
 
         if self
@@ -1493,7 +1381,7 @@ impl<W: LayoutElement> Layout<W> {
                         .find(|workspace| workspace.has_window(window))
                     {
                         let source_workspace = ws.id();
-                        if !scratchpad && self.scratchpad_windows.contains(window) {
+                        if !scratchpad && self.scratchpad.contains(window) {
                             ws.tiling_mut()
                                 .release_global_fullscreen_before_close(window);
                         }
@@ -1672,11 +1560,10 @@ impl<W: LayoutElement> Layout<W> {
         if self.find_workspace_by_name(workspace_name).is_some() {
             return;
         }
-        let (name, number) = sway_identity_from_name(workspace_name.to_owned());
         // An outputless layout has nowhere to create it; sway would use its
         // fallback output, and the assigned window lands on the active
         // workspace instead.
-        let _ = self.create_sway_workspace(name, number);
+        let _ = self.create_sway_workspace(sway_identity_from_name(workspace_name.to_owned()));
     }
 
     pub fn find_workspace_by_ref(
@@ -1740,13 +1627,7 @@ impl<W: LayoutElement> Layout<W> {
     pub fn find_window_and_output(&self, wl_surface: &WlSurface) -> Option<(&W, Option<&Output>)> {
         if let Some(window) = self
             .scratchpad
-            .iter()
-            .map(|removed| removed.tile.window())
-            .chain(
-                self.scratchpad_trees
-                    .iter()
-                    .flat_map(|removed| removed.tree.windows().map(|(_, window)| window)),
-            )
+            .hidden_windows()
             .find(|window| window.is_wl_surface(wl_surface))
         {
             return Some((window, None));
@@ -1786,13 +1667,7 @@ impl<W: LayoutElement> Layout<W> {
     ) -> Option<(&mut W, Option<&Output>)> {
         if let Some(window) = self
             .scratchpad
-            .iter_mut()
-            .map(|removed| removed.tile.window_mut())
-            .chain(
-                self.scratchpad_trees
-                    .iter_mut()
-                    .flat_map(|removed| removed.tree.tiles_mut().map(|tile| tile.window_mut())),
-            )
+            .hidden_windows_mut()
             .find(|window| window.is_wl_surface(wl_surface))
         {
             return Some((window, None));
@@ -1860,8 +1735,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn scroll_tab_indicator(&mut self, window: &W::Id, steps: i32) -> Option<W::Id> {
-        self.workspaces_mut()
-            .find(|workspace| workspace.has_window(window))?
+        self.workspace_with_window_mut(window)?
             .scroll_tab_indicator(window, steps)
     }
 
@@ -1887,17 +1761,9 @@ impl<W: LayoutElement> Layout<W> {
             return true;
         };
 
-        let (mon, ws_idx) = monitors
-            .iter()
-            .find_map(|mon| {
-                mon.workspaces
-                    .iter()
-                    .position(|ws| ws.has_window(window))
-                    .map(|ws_idx| (mon, ws_idx))
-            })
-            .unwrap();
+        let (mon_idx, ws_idx) = locate_ws(monitors, |ws| ws.has_window(window)).unwrap();
 
-        ws_idx == mon.active_workspace_idx
+        ws_idx == monitors[mon_idx].active_workspace_idx
     }
 
     /// `container_is_transient_for` against the workspace's fullscreen view: only
@@ -2132,7 +1998,7 @@ impl<W: LayoutElement> Layout<W> {
             f(move_.tile.window(), Some(&move_.output), None, layout);
         }
 
-        for removed in &self.scratchpad {
+        for removed in self.scratchpad.hidden_tiles() {
             let layout = removed.tile.ipc_layout_template();
             f(removed.tile.window(), None, None, layout);
         }
@@ -2162,12 +2028,12 @@ impl<W: LayoutElement> Layout<W> {
             f(move_.tile.window_mut(), Some(&move_.output));
         }
 
-        for removed in &mut self.scratchpad {
+        for removed in self.scratchpad.hidden_tiles_mut() {
             f(removed.tile.window_mut(), None);
         }
         // A hidden scratchpad split holds views too; `windows()` lists them,
         // so per-view state such as urgency must reach them as well.
-        for removed in &mut self.scratchpad_trees {
+        for removed in self.scratchpad.hidden_trees_mut() {
             for tile in removed.tree.tiles_mut() {
                 f(tile.window_mut(), None);
             }
@@ -2297,8 +2163,7 @@ impl<W: LayoutElement> Layout<W> {
         direction: tiling_tree::Direction,
         pixels: f64,
     ) -> bool {
-        self.workspaces_mut()
-            .find(|workspace| workspace.has_window(window))
+        self.workspace_with_window_mut(window)
             .is_some_and(|workspace| workspace.move_window_in_direction(window, direction, pixels))
     }
 
@@ -2397,11 +2262,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            Some(self.workspace_with_window_mut(window).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -2423,11 +2284,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            Some(self.workspace_with_window_mut(window).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -2482,19 +2339,17 @@ impl<W: LayoutElement> Layout<W> {
             };
             return workspace.focus_tiling_node(id);
         };
-        for (monitor_idx, mon) in monitors.iter_mut().enumerate() {
-            let Some(workspace_idx) = mon.workspaces.iter().position(|ws| ws.id() == workspace_id)
-            else {
-                continue;
-            };
-            if !mon.workspaces[workspace_idx].focus_tiling_node(id) {
-                return false;
-            }
-            *active_monitor_idx = monitor_idx;
-            mon.switch_workspace(workspace_idx);
-            return true;
+        let Some((monitor_idx, workspace_idx)) = locate_ws(monitors, |ws| ws.id() == workspace_id)
+        else {
+            return false;
+        };
+        let monitor = &mut monitors[monitor_idx];
+        if !monitor.workspaces[workspace_idx].focus_tiling_node(id) {
+            return false;
         }
-        false
+        *active_monitor_idx = monitor_idx;
+        monitor.switch_workspace(workspace_idx);
+        true
     }
 
     pub fn set_tiling_node_layout(&mut self, id: tiling_tree::NodeId, layout: tiling_tree::Layout) {
@@ -2826,7 +2681,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(id) = id {
-            Some(self.workspaces_mut().find(|ws| ws.has_window(id)).unwrap())
+            Some(self.workspace_with_window_mut(id).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -2957,6 +2812,8 @@ impl<W: LayoutElement> Layout<W> {
         use approx::assert_abs_diff_eq;
 
         let zoom = self.overview_zoom();
+
+        self.scratchpad.verify_invariants();
 
         let mut move_win_id = None;
         let mut detached_move_source = None;
@@ -3552,11 +3409,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            Some(self.workspace_with_window_mut(window).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -3578,11 +3431,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            Some(self.workspace_with_window_mut(window).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -3619,11 +3468,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let automatic_maximum = self.output_layout_size();
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            Some(self.workspace_with_window_mut(window).unwrap())
         } else {
             self.active_workspace_mut()
         }?;
@@ -3808,7 +3653,7 @@ impl<W: LayoutElement> Layout<W> {
             return;
         }
         let automatic_maximum = self.output_layout_size();
-        let Some(workspace) = self.workspaces_mut().find(|ws| ws.has_window(window)) else {
+        let Some(workspace) = self.workspace_with_window_mut(window) else {
             return;
         };
         workspace.set_window_size_sway(window, width, height, automatic_maximum);
@@ -3830,11 +3675,7 @@ impl<W: LayoutElement> Layout<W> {
 
         let automatic_maximum = self.output_layout_size();
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            Some(self.workspace_with_window_mut(window).unwrap())
         } else {
             self.active_workspace_mut()
         }?;
@@ -3849,7 +3690,7 @@ impl<W: LayoutElement> Layout<W> {
         change: SizeChange,
     ) -> Option<bool> {
         let workspace = if let Some(window) = window {
-            self.workspaces_mut().find(|ws| ws.has_window(window))
+            self.workspace_with_window_mut(window)
         } else {
             self.active_workspace_mut()
         };
@@ -3867,11 +3708,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            Some(self.workspace_with_window_mut(window).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -3899,7 +3736,7 @@ impl<W: LayoutElement> Layout<W> {
 
                 // When going to floating, restore the floating window size.
                 if move_.is_floating {
-                    let floating_size = move_.tile.floating_window_size;
+                    let floating_size = move_.tile.layers.floating_window_size;
                     let win = move_.tile.window_mut();
                     let mut size = floating_size.unwrap_or_else(|| win.natural_size());
 
@@ -3939,11 +3776,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            Some(self.workspace_with_window_mut(window).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -3974,11 +3807,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            Some(self.workspace_with_window_mut(window).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -4048,7 +3877,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(id) = id {
-            Some(self.workspaces_mut().find(|ws| ws.has_window(id)).unwrap())
+            Some(self.workspace_with_window_mut(id).unwrap())
         } else {
             self.active_workspace_mut()
         };
@@ -4064,10 +3893,10 @@ impl<W: LayoutElement> Layout<W> {
             .active_workspace()
             .is_some_and(|workspace| !workspace.has_sway_identity());
         if active_needs_identity {
-            let (name, number) = self.next_free_workspace_identity();
+            let identity = self.next_free_workspace_identity();
             self.active_workspace_mut()
                 .unwrap()
-                .set_sway_identity(name, number);
+                .set_sway_identity(identity);
         }
         let target_identity = self.next_free_workspace_identity();
         if let MonitorSet::Normal {
@@ -4080,7 +3909,7 @@ impl<W: LayoutElement> Layout<W> {
                 if &mon.output == output {
                     let workspace = mon.active_workspace();
                     if !workspace.has_sway_identity() {
-                        workspace.set_sway_identity(target_identity.0, target_identity.1);
+                        workspace.set_sway_identity(target_identity);
                     }
                     *active_monitor_idx = idx;
                     return;
@@ -4113,12 +3942,7 @@ impl<W: LayoutElement> Layout<W> {
             };
 
             let (mon_idx, ws_idx) = if let Some(window) = window {
-                let Some(location) = monitors.iter().enumerate().find_map(|(mon_idx, mon)| {
-                    mon.workspaces
-                        .iter()
-                        .position(|ws| ws.has_window(window))
-                        .map(|ws_idx| (mon_idx, ws_idx))
-                }) else {
+                let Some(location) = locate_ws(monitors, |ws| ws.has_window(window)) else {
                     return;
                 };
                 location
@@ -4189,9 +4013,7 @@ impl<W: LayoutElement> Layout<W> {
                 if activate.map_smart(|| false) {
                     *active_monitor_idx = new_idx;
                 }
-                if monitors[mon_idx].workspace_switch.is_none() {
-                    monitors[mon_idx].clean_up_workspaces();
-                }
+                monitors[mon_idx].clean_up_workspaces_if_idle();
                 return;
             }
 
@@ -4214,10 +4036,7 @@ impl<W: LayoutElement> Layout<W> {
                 *active_monitor_idx = new_idx;
             }
 
-            let mon = &mut monitors[mon_idx];
-            if mon.workspace_switch.is_none() {
-                monitors[mon_idx].clean_up_workspaces();
-            }
+            monitors[mon_idx].clean_up_workspaces_if_idle();
             // Sway keeps one seat-wide focus stack, so a view focused more recently than the
             // destination's focus-inactive view becomes the destination's focus-inactive view,
             // and a later switch there focuses it (`seat_get_focus_inactive`,
@@ -4373,9 +4192,7 @@ impl<W: LayoutElement> Layout<W> {
         if activate {
             *active_monitor_idx = target_monitor;
         }
-        if monitors[source_monitor].workspace_switch.is_none() {
-            monitors[source_monitor].clean_up_workspaces();
-        }
+        monitors[source_monitor].clean_up_workspaces_if_idle();
     }
 
     pub fn move_workspace_to_output(&mut self, output: &Output) -> bool {
@@ -4883,10 +4700,8 @@ impl<W: LayoutElement> Layout<W> {
                 }
                 .band(sq_dist / INTERACTIVE_MOVE_START_THRESHOLD);
 
-                let Some((is_floating, source_workspace, tile, workspace_config)) = self
-                    .workspaces_mut()
-                    .find(|ws| ws.has_window(&window_id))
-                    .and_then(|ws| {
+                let Some((is_floating, source_workspace, tile, workspace_config)) =
+                    self.workspace_with_window_mut(&window_id).and_then(|ws| {
                         let workspace_config = ws.layout_config().cloned().map(|c| (ws.id(), c));
                         let is_floating = ws.is_floating(&window_id);
                         let workspace_id = ws.id();
@@ -4949,10 +4764,7 @@ impl<W: LayoutElement> Layout<W> {
                 // Unset fullscreen before removing the tile. This will restore its size properly,
                 // and move it to floating if needed, so we don't have to deal with that here.
                 // Keep the emptied source attached until the drop has attached the tile elsewhere.
-                let ws = self
-                    .workspaces_mut()
-                    .find(|ws| ws.has_window(&window_id))
-                    .unwrap();
+                let ws = self.workspace_with_window_mut(&window_id).unwrap();
                 ws.set_fullscreen(window, false);
                 ws.set_maximized(window, false);
 
@@ -5227,9 +5039,9 @@ impl<W: LayoutElement> Layout<W> {
             )
             .then(|| self.next_free_workspace_identity())
         });
-        let new_workspace_layout_config = new_workspace_identity
-            .as_ref()
-            .and_then(|(name, number)| self.workspace_layout_config(name.as_deref(), *number));
+        let new_workspace_layout_config = new_workspace_identity.as_ref().and_then(|identity| {
+            self.workspace_layout_config(identity.name.as_deref(), identity.number)
+        });
 
         match &mut self.monitor_set {
             MonitorSet::Normal {
@@ -5292,11 +5104,9 @@ impl<W: LayoutElement> Layout<W> {
                 let ws_idx = match insert_ws {
                     InsertWorkspace::Existing(ws_id) => mon.idx_of_ws(ws_id).unwrap(),
                     InsertWorkspace::Preview(preview) => {
-                        let (name, number) = new_workspace_identity.unwrap();
                         let id = mon.add_sway_workspace_at(
                             preview.insertion_index,
-                            name,
-                            number,
+                            new_workspace_identity.unwrap(),
                             new_workspace_layout_config,
                         );
                         mon.sort_sway_workspaces();
@@ -5341,7 +5151,7 @@ impl<W: LayoutElement> Layout<W> {
                     }
                     InsertPosition::Floating => {
                         let mut tile = move_.tile;
-                        tile.floating_pos = None;
+                        tile.layers.floating_pos = None;
 
                         match insert_ws {
                             InsertWorkspace::Existing(_) => {
@@ -5349,7 +5159,7 @@ impl<W: LayoutElement> Layout<W> {
                                     let pos = (tile_render_loc - offset).downscale(zoom);
                                     let pos =
                                         mon.workspaces[ws_idx].floating_logical_to_size_frac(pos);
-                                    tile.floating_pos = Some(pos);
+                                    tile.layers.floating_pos = Some(pos);
                                 } else {
                                     error!(
                                         "offset unset for inserting a floating tile \
@@ -5366,7 +5176,7 @@ impl<W: LayoutElement> Layout<W> {
                         // Set the floating size so it takes into account any window resizing that
                         // took place during the move.
                         if let Some(size) = tile.window().expected_size() {
-                            tile.floating_window_size = Some(size);
+                            tile.layers.floating_window_size = Some(size);
                         }
 
                         let ws_id = mon.workspaces[ws_idx].id();
@@ -5424,9 +5234,7 @@ impl<W: LayoutElement> Layout<W> {
                     .iter_mut()
                     .find(|monitor| monitor.has_ws(move_.source_workspace))
                 {
-                    if source.workspace_switch.is_none() {
-                        source.clean_up_workspaces();
-                    }
+                    source.clean_up_workspaces_if_idle();
                 }
             }
             MonitorSet::NoOutputs { workspaces, .. } => {
@@ -5982,9 +5790,8 @@ impl<W: LayoutElement> Layout<W> {
             &self.interactive_move
         {
             let floating = self
-                .workspaces()
-                .find(|(_, _, ws)| ws.has_window(window_id))
-                .map(|(_, _, ws)| ws.is_floating(window_id));
+                .workspace_with_window(window_id)
+                .map(|workspace| workspace.is_floating(window_id));
             if let Some(floating) = floating {
                 ongoing_scrolling_dnd.get_or_insert(!floating);
             } else {
@@ -6124,13 +5931,8 @@ impl<W: LayoutElement> Layout<W> {
 
         let scratchpad = self
             .scratchpad
-            .iter()
-            .map(|removed| (None, removed.tile.window()))
-            .chain(
-                self.scratchpad_trees
-                    .iter()
-                    .flat_map(|removed| removed.windows().map(|window| (None, window))),
-            );
+            .hidden_windows()
+            .map(|window| (None, window));
         let rest = self
             .workspaces()
             .flat_map(|(mon, _, ws)| ws.windows().map(move |win| (mon, win)));
@@ -6162,6 +5964,162 @@ fn compute_overview_zoom(options: &Options, overview_progress: Option<f64>) -> f
     } else {
         1.
     }
+}
+
+/// The removed output's active workspace, which an evacuation's focus decisions turn on.
+struct RemovedActive {
+    /// Whether the removed output held the seat focus.
+    was_active: bool,
+    /// The removed output's active workspace.
+    workspace: WorkspaceId,
+}
+
+/// What an evacuated workspace asks of the seat.
+#[derive(Default)]
+struct Evacuated {
+    /// The monitor the seat should follow.
+    follow: Option<usize>,
+    /// A focused sticky floater was carried to another workspace, so the seat already has
+    /// a focus and the post-evacuation refocus must not override it.
+    sticky_refocused: bool,
+}
+
+/// Moves `workspace` off the removed output onto its highest-priority surviving one, or
+/// else onto the first (`output_evacuate`, sway/sway/tree/output.c:206-249).
+fn evacuate_workspace<W: LayoutElement>(
+    monitors: &mut [Monitor<W>],
+    enabled: &[Output],
+    mut workspace: Workspace<W>,
+    removed: &RemovedActive,
+) -> Evacuated {
+    let target = workspace
+        .highest_available_output(enabled)
+        .and_then(|target| enabled.iter().position(|o| o == target))
+        .unwrap_or(0);
+    let monitor = &mut monitors[target];
+
+    if !workspace.has_non_sticky_windows() {
+        return hand_over_sticky_workspace(monitor, workspace, removed, target);
+    }
+
+    workspace.add_output_priority(&monitor.output);
+    let id = workspace.id();
+    let end = monitor.workspaces.len();
+    monitor.attach_workspace(workspace, end, false);
+    monitor.sort_sway_workspaces();
+    // An output's active workspace is its child highest in the seat focus stack
+    // (output_get_active_workspace, sway/sway/desktop/output.c:76-86), so a moved
+    // workspace focused more recently than the target's active one replaces it. The
+    // removed output's active workspace keeps the seat focus.
+    let removed_active = removed.was_active && id == removed.workspace;
+    let recent = monitor.idx_of_ws(id).filter(|&idx| {
+        removed_active
+            || monitor.workspaces[idx].focus_seq() > monitor.active_workspace_ref().focus_seq()
+    });
+    if let Some(idx) = recent {
+        let seq = monitor.workspaces[idx].focus_seq();
+        monitor.activate_evacuated_workspace(idx);
+        if !removed_active {
+            // Evacuation does not focus it: later evacuees compare against its old rank.
+            monitor.workspaces[idx].set_focus_seq(seq);
+        }
+    }
+    monitor.reap_empty_workspaces();
+
+    Evacuated {
+        follow: removed_active.then_some(target),
+        sticky_refocused: false,
+    }
+}
+
+/// A workspace holding only sticky floaters hands them to `monitor`'s active workspace and
+/// is destroyed with the output (sway/sway/tree/output.c:188-203).
+fn hand_over_sticky_workspace<W: LayoutElement>(
+    monitor: &mut Monitor<W>,
+    mut workspace: Workspace<W>,
+    removed: &RemovedActive,
+    target: usize,
+) -> Evacuated {
+    // The seat focus stack still leads with a focused sticky floater once the carry moved
+    // it, so destroying the workspace refocuses it on the new workspace
+    // (sway/sway/tree/output.c:188-203, input/seat.c:242-256).
+    let focused_sticky = (removed.was_active && workspace.id() == removed.workspace)
+        .then(|| workspace.active_window().map(|w| w.id().clone()))
+        .flatten()
+        .filter(|id| workspace.is_window_sticky(id));
+    let carry = StickyCarry::take_from(&mut workspace);
+    let target_workspace = monitor.active_workspace();
+    // The carry crosses outputs, so the floaters are rescaled into the surviving
+    // output's working area.
+    carry.give_to(
+        target_workspace,
+        StickyRemap::ToWorkingArea,
+        ActivateWindow::No,
+    );
+    let Some(id) = focused_sticky else {
+        return Evacuated::default();
+    };
+    Evacuated {
+        follow: target_workspace.activate_window(&id).then_some(target),
+        sticky_refocused: true,
+    }
+}
+
+/// An empty active workspace on the removed output is destroyed, and the seat refocuses the
+/// head of its focus stack, which can be a workspace evacuated to any surviving output
+/// (sway/sway/input/seat.c:242-256). Returns the monitor the seat followed.
+fn refocus_after_evacuation<W: LayoutElement>(
+    monitors: &mut [Monitor<W>],
+    removed_active_workspace: WorkspaceId,
+) -> Option<usize> {
+    if monitors
+        .iter()
+        .any(|monitor| monitor.has_ws(removed_active_workspace))
+    {
+        return None;
+    }
+    let (_, mon_idx, ws_idx) = monitors
+        .iter()
+        .enumerate()
+        .flat_map(|(mon_idx, monitor)| {
+            let active = monitor.active_workspace_ref().id();
+            monitor
+                .workspaces
+                .iter()
+                .enumerate()
+                .filter_map(move |(ws_idx, workspace)| {
+                    (workspace.must_be_kept() || workspace.id() == active).then_some((
+                        workspace.focus_seq(),
+                        mon_idx,
+                        ws_idx,
+                    ))
+                })
+        })
+        .max()?;
+    let monitor = &mut monitors[mon_idx];
+    if monitor.active_workspace_idx != ws_idx {
+        monitor.activate_evacuated_workspace(ws_idx);
+        monitor.reap_empty_workspaces();
+    }
+    Some(mon_idx)
+}
+
+/// The monitor and workspace indices of the first workspace `predicate` accepts, scanning
+/// monitors in order and each monitor's workspaces in spatial order.
+///
+/// The two indices are what the index-taking monitor APIs need, and reaching for them one
+/// at a time is how a stale monitor index outlives the workspace it was taken for.
+fn locate_ws<W: LayoutElement>(
+    monitors: &[Monitor<W>],
+    mut predicate: impl FnMut(&Workspace<W>) -> bool,
+) -> Option<(usize, usize)> {
+    monitors.iter().enumerate().find_map(|(mon_idx, monitor)| {
+        monitor
+            .workspaces
+            .iter()
+            .position(&mut predicate)
+            .map(|ws_idx| (mon_idx, ws_idx))
+    })
 }
 
 /// Sway maps every view into the tiling layer before floating it, so the

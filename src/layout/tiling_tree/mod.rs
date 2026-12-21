@@ -15,6 +15,7 @@ mod node;
 mod normalize;
 mod rendering;
 mod resize;
+mod split_children;
 mod state;
 mod transfer;
 mod tree_layout;
@@ -31,6 +32,7 @@ pub use node::{NodeId, SplitMeta, TreeNode};
 pub(crate) use rendering::output_box_size;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size};
+pub use split_children::SplitChildren;
 use swayward_config::utils::MergeWith as _;
 use swayward_config::PresetSize;
 use swayward_ipc::command::{LayoutToggle, LayoutToggleEntry};
@@ -78,7 +80,7 @@ pub enum IpcNodeKind {
 #[derive(Debug)]
 pub struct DetachedSubtree<W: LayoutElement> {
     node: DetachedNode<W>,
-    focus_history: Vec<W::Id>,
+    focus_history: Vec<NodeId>,
     root_focused: bool,
     /// The workspace's children, wrapped in a container sway creates for the
     /// move (`workspace_wrap_children`, sway/commands/move.c:476-484). It was
@@ -95,26 +97,18 @@ pub struct DetachedSlot {
     focused: bool,
 }
 
-/// The fields of [`DetachedNode::Split`], passed whole when a split is reattached.
+#[derive(Debug)]
 struct DetachedSplit<W: LayoutElement> {
     old_id: NodeId,
     layout: Layout,
-    children: Vec<DetachedNode<W>>,
-    percents: Vec<f64>,
+    children: SplitChildren<DetachedNode<W>>,
     meta: SplitMeta,
     pending_mode: Option<PendingMode>,
 }
 
 #[derive(Debug)]
 enum DetachedNode<W: LayoutElement> {
-    Split {
-        old_id: NodeId,
-        layout: Layout,
-        children: Vec<DetachedNode<W>>,
-        percents: Vec<f64>,
-        meta: SplitMeta,
-        pending_mode: Option<PendingMode>,
-    },
+    Split(DetachedSplit<W>),
     Leaf {
         old_id: NodeId,
         tile: Box<Tile<W>>,
@@ -124,36 +118,24 @@ enum DetachedNode<W: LayoutElement> {
 }
 
 impl<W: LayoutElement> DetachedNode<W> {
-    fn into_split(self) -> Result<DetachedSplit<W>, Self> {
+    fn old_id(&self) -> NodeId {
         match self {
-            Self::Split {
-                old_id,
-                layout,
-                children,
-                percents,
-                meta,
-                pending_mode,
-            } => Ok(DetachedSplit {
-                old_id,
-                layout,
-                children,
-                percents,
-                meta,
-                pending_mode,
-            }),
-            leaf @ Self::Leaf { .. } => Err(leaf),
+            Self::Split(split) => split.old_id,
+            Self::Leaf { old_id, .. } => *old_id,
         }
     }
 
     fn pending_mode(&self) -> Option<PendingMode> {
         match self {
-            Self::Split { pending_mode, .. } | Self::Leaf { pending_mode, .. } => *pending_mode,
+            Self::Split(split) => split.pending_mode,
+            Self::Leaf { pending_mode, .. } => *pending_mode,
         }
     }
 
     fn pending_mode_mut(&mut self) -> &mut Option<PendingMode> {
         match self {
-            Self::Split { pending_mode, .. } | Self::Leaf { pending_mode, .. } => pending_mode,
+            Self::Split(split) => &mut split.pending_mode,
+            Self::Leaf { pending_mode, .. } => pending_mode,
         }
     }
 
@@ -163,14 +145,14 @@ impl<W: LayoutElement> DetachedNode<W> {
 
     fn has_fullscreen(&self) -> bool {
         self.fullscreen().is_some()
-            || matches!(self, Self::Split { children, .. } if children.iter().any(Self::has_fullscreen))
+            || matches!(self, Self::Split(split) if split.children.iter().any(Self::has_fullscreen))
     }
 
     /// Calls `f` on this node and then on every descendant, depth first.
     fn walk_mut(&mut self, f: &mut impl FnMut(&mut Self)) {
         f(self);
-        if let Self::Split { children, .. } = self {
-            for child in children {
+        if let Self::Split(split) = self {
+            for child in split.children.iter_mut() {
                 child.walk_mut(f);
             }
         }
@@ -178,8 +160,8 @@ impl<W: LayoutElement> DetachedNode<W> {
 
     fn for_each_window(&self, f: &mut impl FnMut(&W)) {
         match self {
-            Self::Split { children, .. } => {
-                for child in children {
+            Self::Split(split) => {
+                for child in &split.children {
                     child.for_each_window(f);
                 }
             }
@@ -205,15 +187,15 @@ impl<I> IpcNode<I> {
 impl<W: LayoutElement> DetachedSubtree<W> {
     /// A lone view, as a floating view is when it swaps into a tiled slot.
     pub fn from_tile(tile: Tile<W>) -> Self {
-        let window = tile.window().id().clone();
+        let old_id = NodeId(NODE_ID_COUNTER.next());
         Self {
             node: DetachedNode::Leaf {
-                old_id: NodeId(NODE_ID_COUNTER.next()),
+                old_id,
                 tile: Box::new(tile),
                 pending_mode: None,
                 mapped_under_fullscreen: false,
             },
-            focus_history: vec![window],
+            focus_history: vec![old_id],
             root_focused: false,
             wrapped_workspace: false,
         }

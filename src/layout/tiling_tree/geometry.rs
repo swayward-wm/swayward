@@ -4,12 +4,13 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 use swayward_config::{HideEdgeBorders, SmartBorders, Struts};
 
 use super::{Layout, Node, NodeId, TreeNode};
-use crate::layout::tile::DecoratedCorners;
+use crate::layout::tile::{DecoratedCorners, Tile};
 use crate::layout::titlebar::{Titlebar, TitlebarState};
 use crate::layout::LayoutElement;
 use crate::utils::ResizeEdge;
 
 pub(crate) struct Geometry<I> {
+    pub visible_leaves: HashSet<NodeId>,
     pub leaf_boxes: HashMap<NodeId, Rectangle<f64, Logical>>,
     pub leaf_contents: HashMap<NodeId, Rectangle<f64, Logical>>,
     pub leaf_ipc_rects: HashMap<NodeId, Rectangle<f64, Logical>>,
@@ -71,7 +72,7 @@ pub(crate) struct GeometryInput<'a, W: LayoutElement> {
     pub stale_fullscreen_rects: &'a HashMap<NodeId, Rectangle<f64, Logical>>,
     pub hide_edge_borders: HideEdgeBorders,
     pub smart_borders: SmartBorders,
-    pub visible_leaves: &'a HashSet<NodeId>,
+    pub visible_leaves: HashSet<NodeId>,
     pub draw_uncovered_top_border: bool,
     /// The tree is a floating group (`TilingTree::resident_root`).
     pub floating_group: bool,
@@ -97,7 +98,10 @@ pub(crate) fn compute<W: LayoutElement>(input: GeometryInput<'_, W>) -> Geometry
         draw_uncovered_top_border: input.draw_uncovered_top_border,
         floating_group_root: input.floating_group.then_some(input.root),
     };
-    let mut result = Geometry::default();
+    let mut result = Geometry {
+        visible_leaves: input.visible_leaves,
+        ..Geometry::default()
+    };
     assign(
         &context,
         Assignment {
@@ -120,16 +124,14 @@ pub(crate) fn compute<W: LayoutElement>(input: GeometryInput<'_, W>) -> Geometry
         apply_fullscreen_pass(&context, fullscreen_root, rect, &mut result);
     }
     result.drop_titlebars(|id| input.mapped_under_fullscreen.contains(&id));
-    result.border_visible.extend(
-        result
-            .leaf_boxes
-            .keys()
-            .filter(|id| input.visible_leaves.contains(id)),
-    );
+    let visible = &result.visible_leaves;
+    result
+        .border_visible
+        .extend(result.leaf_boxes.keys().filter(|id| visible.contains(id)));
     result
         .uncovered_top_borders
-        .retain(|id, _| input.visible_leaves.contains(id));
-    hide_invisible_strips(input.nodes, input.visible_leaves, &mut result);
+        .retain(|id, _| visible.contains(id));
+    hide_invisible_strips(input.nodes, visible, &mut result.titlebars);
     result
 }
 
@@ -182,9 +184,9 @@ fn apply_fullscreen_pass<W: LayoutElement>(
 fn hide_invisible_strips<W: LayoutElement>(
     nodes: &HashMap<NodeId, Node<W>>,
     visible_leaves: &HashSet<NodeId>,
-    result: &mut Geometry<W::Id>,
+    titlebars: &mut HashMap<NodeId, Titlebar<W::Id>>,
 ) {
-    for (id, titlebar) in &mut result.titlebars {
+    for (id, titlebar) in titlebars {
         let owner = if is_strip_entry(nodes, *id) {
             nodes.get(id).and_then(|node| node.parent).unwrap_or(*id)
         } else {
@@ -196,10 +198,30 @@ fn hide_invisible_strips<W: LayoutElement>(
     }
 }
 
+impl<I> Geometry<I> {
+    pub(super) fn apply_tile_decorations<W: LayoutElement>(&self, id: NodeId, tile: &mut Tile<W>) {
+        tile.set_border_edges(
+            self.border_edges
+                .get(&id)
+                .copied()
+                .unwrap_or_else(ResizeEdge::all),
+        );
+        tile.set_decorated_box(
+            self.border_corners
+                .get(&id)
+                .copied()
+                .unwrap_or(DecoratedCorners::NONE),
+            self.titlebar_attached.contains(&id),
+            self.titlebar_owned_by_parent.contains(&id),
+        );
+    }
+}
+
 // Written out because `#[derive(Default)]` would require `I: Default`.
 impl<I> Default for Geometry<I> {
     fn default() -> Self {
         Self {
+            visible_leaves: HashSet::new(),
             leaf_boxes: HashMap::new(),
             leaf_contents: HashMap::new(),
             leaf_ipc_rects: HashMap::new(),
@@ -851,17 +873,14 @@ fn assign<W: LayoutElement>(
     match &node.value {
         TreeNode::Leaf { tile } => assign_leaf(context, tile, assignment, result),
         TreeNode::Split {
-            layout,
-            children,
-            percents,
-            ..
+            layout, children, ..
         } => match layout {
             Layout::SplitH | Layout::SplitV => assign_linear_split(
                 context,
                 LinearSplit {
                     layout: *layout,
                     children,
-                    percents,
+                    percents: children.percents(),
                 },
                 assignment,
                 result,

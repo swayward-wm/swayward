@@ -27,7 +27,7 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     /// Levels of containers at and below `id`, walked iteratively.
-    pub(super) fn subtree_height(&self, id: NodeId) -> usize {
+    pub fn node_height(&self, id: NodeId) -> usize {
         let mut height = 0;
         let mut stack = vec![(id, 1)];
         while let Some((id, level)) = stack.pop() {
@@ -43,19 +43,19 @@ impl<W: LayoutElement> TilingTree<W> {
 
     #[cfg(test)]
     pub(super) fn tree_depth(&self) -> usize {
-        self.subtree_height(self.root).saturating_sub(1)
+        self.node_height(self.root).saturating_sub(1)
     }
 
     /// Whether wrapping `id` in one more container keeps the tree within
     /// [`MAX_TREE_DEPTH`].
     pub(super) fn can_wrap(&self, id: NodeId) -> bool {
-        self.node_depth(id) + self.subtree_height(id) <= MAX_TREE_DEPTH
+        self.node_depth(id) + self.node_height(id) <= MAX_TREE_DEPTH
     }
 
     /// Whether moving the root's children into one new container stays within
     /// [`MAX_TREE_DEPTH`].
     pub(super) fn can_wrap_root_children(&self) -> bool {
-        self.subtree_height(self.root) <= MAX_TREE_DEPTH
+        self.node_height(self.root) <= MAX_TREE_DEPTH
     }
 
     /// Whether a subtree of `height` levels fits below `parent`.
@@ -67,11 +67,6 @@ impl<W: LayoutElement> TilingTree<W> {
     pub fn fits_at(&self, id: NodeId, height: usize) -> bool {
         self.node_depth(id) + height <= MAX_TREE_DEPTH + 1
     }
-
-    /// Levels of containers at and below `id`.
-    pub fn node_height(&self, id: NodeId) -> usize {
-        self.subtree_height(id)
-    }
 }
 
 impl<W: LayoutElement> DetachedNode<W> {
@@ -81,8 +76,8 @@ impl<W: LayoutElement> DetachedNode<W> {
         let mut stack = vec![(self, 1)];
         while let Some((node, level)) = stack.pop() {
             height = height.max(level);
-            if let Self::Split { children, .. } = node {
-                stack.extend(children.iter().map(|child| (child, level + 1)));
+            if let Self::Split(split) = node {
+                stack.extend(split.children.iter().map(|child| (child, level + 1)));
             }
         }
         height

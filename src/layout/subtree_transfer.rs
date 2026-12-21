@@ -13,8 +13,7 @@ impl<W: LayoutElement> Layout<W> {
     pub fn detach_floating_group_child(&mut self, window: &W::Id) -> bool {
         let siblings = self.scratchpad_split_siblings(window);
         let detached = self
-            .workspaces_mut()
-            .find(|workspace| workspace.has_window(window))
+            .workspace_with_window_mut(window)
             .is_some_and(|workspace| workspace.detach_floating_group_child(window));
         if detached {
             self.leave_scratchpad_split(window, &siblings);
@@ -92,7 +91,7 @@ impl<W: LayoutElement> Layout<W> {
         let target = target.output().clone();
         self.move_to_output(Some(window), &target, None, ActivateWindow::Smart);
         let origin = target.current_location().to_f64();
-        let Some(workspace) = self.workspaces_mut().find(|ws| ws.has_window(window)) else {
+        let Some(workspace) = self.workspace_with_window_mut(window) else {
             return;
         };
         let local = global_rect.loc - origin - workspace.working_area().loc;
@@ -213,7 +212,7 @@ impl<W: LayoutElement> Layout<W> {
         workspace: WorkspaceId,
         node: tiling_tree::NodeId,
     ) -> Result<Vec<(tiling_tree::NodeId, tiling_tree::NodeId)>, String> {
-        let scratchpad = self.scratchpad_windows.contains(window);
+        let scratchpad = self.scratchpad.contains(window);
         if scratchpad
             && self
                 .workspace(workspace)
@@ -228,11 +227,7 @@ impl<W: LayoutElement> Layout<W> {
             .and_then(|candidate| candidate.swap_floating_window_with_tiling_node(window, node))
             .ok_or_else(|| "Can only swap with containers and views".to_owned())?;
         if let Some(floated) = floated.filter(|_| scratchpad) {
-            for id in &mut self.scratchpad_windows {
-                if id == window {
-                    *id = floated.clone();
-                }
-            }
+            self.scratchpad.pass_place(window, &floated);
             // The view taking a shown scratchpad view's place is shown in turn,
             // which focuses it (`root_scratchpad_show`, sway/tree/root.c:157-204,
             // from `container_swap`, sway/tree/container.c:1871-1876).
@@ -256,7 +251,7 @@ impl<W: LayoutElement> Layout<W> {
         tiled_workspace: WorkspaceId,
         node: tiling_tree::NodeId,
     ) -> Result<Vec<(tiling_tree::NodeId, tiling_tree::NodeId)>, String> {
-        if self.scratchpad_windows.contains(window) {
+        if self.scratchpad.contains(window) {
             return Err(
                 "swapping a scratchpad window across workspaces is not implemented yet".into(),
             );
@@ -459,9 +454,7 @@ impl<W: LayoutElement> Layout<W> {
                     .mark_moved_under_fullscreen(&window, rect);
             }
             source_ws.tiling_mut().finish_subtree_detach(old_parent);
-            if monitors[source_monitor].workspace_switch.is_none() {
-                monitors[source_monitor].clean_up_workspaces();
-            }
+            monitors[source_monitor].clean_up_workspaces_if_idle();
             Ok(remapped)
         }
     }
@@ -606,18 +599,7 @@ impl<W: LayoutElement> Layout<W> {
         }
         let target =
             self.resolve_move_workspace_target(source_workspace, target, auto_back_and_forth);
-        let (target_output, target_index) = self.resolve_sway_workspace_target(target)?;
-        let target_workspace = match target_output.as_ref() {
-            Some(output) => self
-                .monitor_for_output(output)
-                .and_then(|monitor| monitor.workspaces.get(target_index))
-                .map(Workspace::id),
-            None => self
-                .workspaces()
-                .nth(target_index)
-                .map(|(_, _, workspace)| workspace.id()),
-        }
-        .ok_or_else(|| "target workspace does not exist".to_owned())?;
+        let target_workspace = self.resolve_sway_workspace_target(target)?.workspace;
         if source_workspace == target_workspace {
             // The wrapper survives even when the destination is the same
             // workspace.
@@ -704,9 +686,7 @@ impl<W: LayoutElement> Layout<W> {
             target.attach_tiling_subtree_from_direction(subtree, direction)
         };
         source.tiling_mut().finish_subtree_detach(old_parent);
-        if monitors[source_monitor].workspace_switch.is_none() {
-            monitors[source_monitor].clean_up_workspaces();
-        }
+        monitors[source_monitor].clean_up_workspaces_if_idle();
         Some(DirectionalSubtreeMove {
             workspace: target_workspace,
             node: id,
@@ -737,9 +717,7 @@ impl<W: LayoutElement> Layout<W> {
         auto_back_and_forth: bool,
     ) -> Result<WorkspaceId, String> {
         self.move_window_to_sway_workspace(window, target, auto_back_and_forth)?;
-        self.workspaces()
-            .find(|(_, _, workspace)| workspace.has_window(window))
-            .map(|(_, _, workspace)| workspace.id())
+        self.workspace_id_with_window(window)
             .ok_or_else(|| "No matching node.".to_owned())
     }
 
@@ -774,8 +752,8 @@ impl<W: LayoutElement> Layout<W> {
         source.workspaces[source_idx]
             .tiling_mut()
             .finish_subtree_detach(old_parent);
-        if !preserve_source && source.workspace_switch.is_none() {
-            source.clean_up_workspaces();
+        if !preserve_source {
+            source.clean_up_workspaces_if_idle();
         }
         Ok(remapped)
     }

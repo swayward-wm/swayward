@@ -1,5 +1,36 @@
+use smithay::utils::Coordinate;
+
 use super::*;
 use crate::layout::tiling_tree::Layout as TreeLayout;
+
+#[derive(Clone, Copy)]
+enum Axis {
+    Width,
+    Height,
+}
+
+impl Axis {
+    fn get<N: Coordinate>(self, size: Size<N, Logical>) -> N {
+        match self {
+            Self::Width => size.w,
+            Self::Height => size.h,
+        }
+    }
+
+    fn set<N: Coordinate>(self, size: &mut Size<N, Logical>, value: N) {
+        match self {
+            Self::Width => size.w = value,
+            Self::Height => size.h = value,
+        }
+    }
+
+    fn window_dimension<W: LayoutElement>(self, tile: &Tile<W>, outer: f64) -> f64 {
+        match self {
+            Self::Width => tile.window_width_for_tile_width(outer),
+            Self::Height => tile.window_height_for_tile_height(outer),
+        }
+    }
+}
 
 impl<W: LayoutElement> FloatingLayout<W> {
     pub fn add_tile(&mut self, mut tile: Tile<W>, activate: bool) {
@@ -14,7 +45,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
 
         // Restore the previous floating window size, and in case the tile is fullscreen,
         // unfullscreen it.
-        let floating_size = tile.floating_window_size;
+        let floating_size = tile.layers.floating_window_size;
         let win = tile.window_mut();
         let mut size = if !win.pending_sizing_mode().is_normal() {
             // If the window was fullscreen or maximized without a floating size, ask for (0, 0).
@@ -44,11 +75,11 @@ impl<W: LayoutElement> FloatingLayout<W> {
 
         win.request_size_once(size, true);
 
-        if activate || self.entries.is_empty() {
+        if activate || self.is_empty() {
             self.active_window_id = Some(win.id().clone());
         }
 
-        let pos = if tile.floating_pos.is_some() {
+        let pos = if tile.layers.floating_pos.is_some() {
             self.stored_or_default_tile_pos(&tile).unwrap()
         } else if tile.window().pending_sizing_mode().is_normal() {
             // Sway centres the natural size clamped by `floating_minimum_size` and
@@ -78,14 +109,14 @@ impl<W: LayoutElement> FloatingLayout<W> {
         // takes its place in `workspace->floating` like any other container
         // (`container_set_floating`, sway/tree/container.c:941-954).
         let stamp = self.bump_stamp();
-        self.insert_entry(
+        self.insert_root(
             0,
-            FloatingEntry {
-                tile,
+            FloatingRoot::Window(FloatingEntry {
+                tile: Box::new(tile),
                 data,
                 stamp,
                 titlebar: Box::default(),
-            },
+            }),
         );
     }
 
@@ -119,6 +150,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         id: &W::Id,
         transaction: crate::utils::transaction::Transaction,
     ) -> RemovedTile<W> {
+        self.interactive_resize_end(Some(id));
         if let Some(idx) = self.idx_of(id) {
             return self.remove_tile_by_idx(idx);
         }
@@ -126,19 +158,12 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let (tree_idx, _) = self
             .tree_entry_for_window(id)
             .expect("window must belong to a floating entry");
-        let tile = self.tree_entries[tree_idx]
-            .tree
+        let tree = &mut self.group_mut(tree_idx).tree;
+        let tile = tree
             .remove_tile(id, transaction)
             .expect("floating tree window must remain present until removal");
-        if self
-            .tree_resize
-            .as_ref()
-            .is_some_and(|resize| &resize.window == id)
-        {
-            self.tree_resize = None;
-        }
-        if self.tree_entries[tree_idx].tree.is_empty() {
-            self.tree_entries.remove(tree_idx);
+        if tree.is_empty() {
+            self.remove_root(tree_idx);
         }
         if Some(tile.window().id()) == self.active_window_id.as_ref() {
             self.active_window_id = self.fallback_active_window();
@@ -152,24 +177,17 @@ impl<W: LayoutElement> FloatingLayout<W> {
             data,
             stamp,
             ..
-        } = self.remove_entry(idx);
-        tile.floating_stamp = Some(stamp);
+        } = self.remove_standalone(idx);
+        tile.layers.floating_stamp = Some(stamp);
 
         if Some(tile.window().id()) == self.active_window_id.as_ref() {
             self.active_window_id = self.fallback_active_window();
         }
 
-        // Stop interactive resize.
-        if let Some(resize) = &self.interactive_resize {
-            if tile.window().id() == &resize.window {
-                self.interactive_resize = None;
-            }
-        }
-
         // Store the floating position.
-        tile.floating_pos = Some(data.pos);
+        tile.layers.floating_pos = Some(data.pos);
 
-        removed_floating_tile(tile, self.working_area)
+        removed_floating_tile(*tile, self.working_area)
     }
 
     pub fn start_close_animation_for_window(
@@ -179,7 +197,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         blocker: TransactionBlocker,
     ) {
         if let Some((idx, _)) = self.tree_entry_for_window(id) {
-            let entry = &mut self.tree_entries[idx];
+            let entry = self.group_mut(idx);
             entry
                 .tree
                 .start_close_animation_for_window(renderer, id, blocker);
@@ -189,29 +207,22 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let Some(idx) = self.idx_of(id) else {
             return;
         };
-        let Some((tile, tile_pos)) = self
-            .tiles_with_render_positions_mut(false)
-            .find(|(tile, _)| tile.window().id() == id)
-        else {
+        let slot = self.standalone_slot(idx);
+        let entry = self.standalone_mut(idx);
+        let Some(snapshot) = entry.tile.take_unmap_snapshot() else {
             return;
         };
-
-        let Some(snapshot) = tile.take_unmap_snapshot() else {
-            return;
-        };
-
-        let tile_size = tile.tile_size();
-
-        self.start_close_animation_at(renderer, snapshot, tile_size, tile_pos, blocker, idx);
+        let size = entry.tile.tile_size();
+        let pos = entry.data.logical_pos + entry.tile.render_offset();
+        self.start_close_animation_at(renderer, snapshot, size, pos, blocker, slot);
     }
 
     pub fn activate_window_without_raising(&mut self, id: &W::Id) -> bool {
-        if !self.contains(id) {
+        let Some(target) = self.target_for_window(id) else {
             return false;
-        }
-        if let Some((idx, _)) = self.tree_entry_for_window(id) {
-            let entry = &mut self.tree_entries[idx];
-            entry.tree.activate_window(id);
+        };
+        if !matches!(target, FloatingTarget::Standalone(_)) {
+            self.group_mut(target.root_index()).tree.activate_window(id);
         }
         self.active_window_id = Some(id.clone());
         true
@@ -222,7 +233,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
     /// `seat_set_focus` returns early for the focused node, so its new
     /// ancestors are not raised (sway/input/seat.c:1146-1150).
     pub fn adopt_focused_window(&mut self, id: &W::Id) -> bool {
-        if !self.contains(id) {
+        if !self.has_window(id) {
             return false;
         }
         self.active_window_id = Some(id.clone());
@@ -230,50 +241,54 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn activate_window(&mut self, id: &W::Id) -> bool {
-        if let Some(idx) = self.idx_of(id) {
-            self.raise_window(idx, 0);
-            self.active_window_id = Some(id.clone());
-            return true;
-        }
-        let Some((idx, _)) = self.tree_entry_for_window(id) else {
+        let Some(target) = self.target_for_window(id) else {
             return false;
         };
-        let mut entry = self.tree_entries.remove(idx);
-        entry.tree.activate_window(id);
-        entry.stamp = self.bump_stamp();
-        self.tree_entries.insert(0, entry);
+        let mut root = self.remove_root(target.root_index());
+        if let FloatingRoot::Group(entry) = &mut root {
+            entry.tree.activate_window(id);
+        }
+        root.set_stamp(self.bump_stamp());
+        self.insert_root(0, root);
         self.active_window_id = Some(id.clone());
         true
     }
 
-    fn raise_window(&mut self, from_idx: usize, to_idx: usize) {
-        assert!(to_idx <= from_idx);
+    /// Closing snapshots keep their historic slot among standalone roots, even
+    /// when a group crosses that slot in the live stack.
+    fn standalone_slot(&self, index: usize) -> usize {
+        self.roots[..index]
+            .iter()
+            .filter(|root| matches!(root, FloatingRoot::Window(_)))
+            .count()
+    }
 
-        let mut entry = self.remove_entry(from_idx);
-        entry.stamp = match to_idx
-            .checked_sub(1)
-            .and_then(|above| self.entries.get(above))
+    pub(super) fn insert_root(&mut self, index: usize, root: FloatingRoot<W>) {
+        if matches!(root, FloatingRoot::Window(_)) && !self.closing_windows.is_empty() {
+            let slot = self.standalone_slot(index);
+            for (closing, _) in &mut self.closing_windows {
+                *closing += usize::from(*closing >= slot);
+            }
+        }
+        self.roots.insert(index, root);
+    }
+
+    pub(super) fn remove_root(&mut self, index: usize) -> FloatingRoot<W> {
+        if matches!(self.roots[index], FloatingRoot::Window(_)) && !self.closing_windows.is_empty()
         {
-            Some(above) => above.stamp,
-            None => self.bump_stamp(),
+            let slot = self.standalone_slot(index);
+            for (closing, _) in &mut self.closing_windows {
+                *closing -= usize::from(*closing > slot);
+            }
+        }
+        self.roots.remove(index)
+    }
+
+    pub(super) fn remove_standalone(&mut self, index: usize) -> FloatingEntry<W> {
+        let FloatingRoot::Window(entry) = self.remove_root(index) else {
+            unreachable!()
         };
-        self.insert_entry(to_idx, entry);
-    }
-
-    /// Inserts a live entry, keeping closing snapshots in their stack slots.
-    pub(super) fn insert_entry(&mut self, idx: usize, entry: FloatingEntry<W>) {
-        for (index, _) in &mut self.closing_windows {
-            *index += usize::from(*index >= idx);
-        }
-        self.entries.insert(idx, entry);
-    }
-
-    /// Removes a live entry, keeping closing snapshots in their stack slots.
-    pub(super) fn remove_entry(&mut self, idx: usize) -> FloatingEntry<W> {
-        for (index, _) in &mut self.closing_windows {
-            *index -= usize::from(*index > idx);
-        }
-        self.entries.remove(idx)
+        entry
     }
 
     /// Starts a close animation for a tile that was not in this layout's stack, such as one
@@ -337,8 +352,8 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let available_size = self.working_area.size.w;
 
         let len = self.options.layout.preset_column_widths.len();
-        let tile = &mut self.entries[idx].tile;
-        let preset_idx = if let Some(idx) = tile.floating_preset_width_idx {
+        let tile = &self.standalone(idx).tile;
+        let preset_idx = if let Some(idx) = tile.layers.floating_preset_width_idx {
             (idx + if forwards { 1 } else { len - 1 }) % len
         } else {
             let current_window = tile.window_expected_or_current_size().w;
@@ -380,7 +395,10 @@ impl<W: LayoutElement> FloatingLayout<W> {
             self.view_size.to_i32_round(),
         );
 
-        self.entries[idx].tile.floating_preset_width_idx = Some(preset_idx);
+        self.standalone_mut(idx)
+            .tile
+            .layers
+            .floating_preset_width_idx = Some(preset_idx);
 
         self.interactive_resize_end(Some(&id));
     }
@@ -390,7 +408,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
             return false;
         };
 
-        self.entries[idx].tile.start_open_animation();
+        self.standalone_mut(idx).tile.start_open_animation();
         true
     }
 
@@ -405,8 +423,8 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let available_size = self.working_area.size.h;
 
         let len = self.options.layout.preset_window_heights.len();
-        let tile = &mut self.entries[idx].tile;
-        let preset_idx = if let Some(idx) = tile.floating_preset_height_idx {
+        let tile = &self.standalone(idx).tile;
+        let preset_idx = if let Some(idx) = tile.layers.floating_preset_height_idx {
             (idx + if forwards { 1 } else { len - 1 }) % len
         } else {
             let current_window = tile.window_expected_or_current_size().h;
@@ -448,8 +466,10 @@ impl<W: LayoutElement> FloatingLayout<W> {
             self.view_size.to_i32_round(),
         );
 
-        let tile = &mut self.entries[idx].tile;
-        tile.floating_preset_height_idx = Some(preset_idx);
+        self.standalone_mut(idx)
+            .tile
+            .layers
+            .floating_preset_height_idx = Some(preset_idx);
 
         self.interactive_resize_end(Some(&id));
     }
@@ -488,7 +508,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let Some(index) = self.idx_of(id) else {
             return false;
         };
-        let entry = &mut self.entries[index];
+        let entry = self.standalone_mut(index);
         let content_before = entry.tile.window_loc();
         let changed = change(&mut entry.tile);
         if changed {
@@ -509,79 +529,109 @@ impl<W: LayoutElement> FloatingLayout<W> {
         animate: bool,
         automatic_maximum: Size<i32, Logical>,
     ) -> bool {
+        self.set_window_dimension(id, Axis::Width, change, animate, automatic_maximum)
+    }
+
+    pub fn set_window_height(
+        &mut self,
+        id: Option<&W::Id>,
+        change: SizeChange,
+        animate: bool,
+        automatic_maximum: Size<i32, Logical>,
+    ) -> bool {
+        self.set_window_dimension(id, Axis::Height, change, animate, automatic_maximum)
+    }
+
+    fn set_window_dimension(
+        &mut self,
+        id: Option<&W::Id>,
+        axis: Axis,
+        change: SizeChange,
+        animate: bool,
+        automatic_maximum: Size<i32, Logical>,
+    ) -> bool {
         let Some(id) = id.or(self.active_window_id.as_ref()) else {
             return false;
         };
-        // A floating group's child is not itself floating, so sway resizes
-        // it inside the group like a tiled child (`container_is_floating`,
-        // sway/commands/resize.c:523-550).
-        if let Some((idx, _)) = self.tree_entry_for_window(id) {
-            let id = id.clone();
-            return self.tree_entries[idx]
-                .tree
-                .set_window_width(Some(&id), change);
+        match self.target_for_window(id) {
+            Some(FloatingTarget::Standalone(index)) => {
+                self.resize_standalone(index, axis, change, animate, automatic_maximum)
+            }
+            Some(target) => {
+                // Resident group views are sized by their tree.
+                let id = id.clone();
+                let tree = &mut self.group_mut(target.root_index()).tree;
+                match axis {
+                    Axis::Width => tree.set_window_width(Some(&id), change),
+                    Axis::Height => tree.set_window_height(Some(&id), change),
+                }
+            }
+            None => false,
         }
-        let Some(idx) = self.idx_of(id) else {
-            return false;
-        };
+    }
 
-        let tile = &mut self.entries[idx].tile;
-        tile.floating_preset_width_idx = None;
-
-        let available_size = self.working_area.size.w;
+    fn resize_standalone(
+        &mut self,
+        index: usize,
+        axis: Axis,
+        change: SizeChange,
+        animate: bool,
+        automatic_maximum: Size<i32, Logical>,
+    ) -> bool {
+        let available = axis.get(self.working_area.size);
+        let minimum = self.options.layout.floating_minimum_size;
+        let maximum = self.options.layout.floating_maximum_size;
+        let entry = self.standalone_mut(index);
+        let tile = &mut entry.tile;
+        match axis {
+            Axis::Width => tile.layers.floating_preset_width_idx = None,
+            Axis::Height => tile.layers.floating_preset_height_idx = None,
+        }
         let win = tile.window();
-        let current_window = win.expected_size().unwrap_or_else(|| win.size()).w;
-        let current_tile = tile.tile_expected_or_current_size().w;
+        let current_window = axis.get(win.expected_size().unwrap_or_else(|| win.size()));
+        let current_tile = axis.get(tile.tile_expected_or_current_size());
 
         const MAX_PX: f64 = 100000.;
         const MAX_F: f64 = 10000.;
-
-        let win_width = match change {
-            SizeChange::SetFixed(win_width) => f64::from(win_width),
+        let value = match change {
+            SizeChange::SetFixed(value) => f64::from(value),
             SizeChange::SetProportion(prop) => {
-                let prop = (prop / 100.).clamp(0., MAX_F);
-                let tile_width = available_size * prop;
-                tile.window_width_for_tile_width(tile_width)
+                axis.window_dimension(tile, available * (prop / 100.).clamp(0., MAX_F))
             }
             SizeChange::AdjustFixed(delta) => f64::from(current_window.saturating_add(delta)),
             SizeChange::AdjustProportion(delta) => {
-                let current_prop = current_tile / available_size;
-                let prop = (current_prop + delta / 100.).clamp(0., MAX_F);
-                let tile_width = available_size * prop;
-                tile.window_width_for_tile_width(tile_width)
+                let prop = (current_tile / available + delta / 100.).clamp(0., MAX_F);
+                axis.window_dimension(tile, available * prop)
             }
         };
-        let win_width = win_width.round().clamp(1., MAX_PX) as i32;
-
+        let value = value.round().clamp(1., MAX_PX) as i32;
         let win = tile.window_mut();
-        let min_size = win.min_size();
-        let max_size = win.max_size();
-
-        let win_height = win.expected_size().unwrap_or_default().h;
-        let win_size = constrain_floating_size(
-            Size::from((win_width, win_height)),
-            self.options.layout.floating_minimum_size,
-            self.options.layout.floating_maximum_size,
+        let mut requested = win.expected_size().unwrap_or_default();
+        axis.set(&mut requested, value);
+        let size = constrain_floating_size(
+            requested,
+            minimum,
+            maximum,
             automatic_maximum.to_f64(),
-            min_size,
-            max_size,
+            win.min_size(),
+            win.max_size(),
         );
-        win.request_size_once(win_size, animate);
-        let held = f64::from(
-            constrain_floating_size(
-                Size::from((win_width, win_width)),
-                self.options.layout.floating_minimum_size,
-                self.options.layout.floating_maximum_size,
-                automatic_maximum.to_f64(),
-                Size::default(),
-                Size::default(),
-            )
-            .w,
-        );
-        tile.resize_floating_content(Some(held), None);
-        let entry = &mut self.entries[idx];
-        entry.data.update(&entry.tile);
-        current_window != win_size.w
+        win.request_size_once(size, animate);
+
+        let held = f64::from(axis.get(constrain_floating_size(
+            Size::from((value, value)),
+            minimum,
+            maximum,
+            automatic_maximum.to_f64(),
+            Size::default(),
+            Size::default(),
+        )));
+        match axis {
+            Axis::Width => tile.resize_floating_content(Some(held), None),
+            Axis::Height => tile.resize_floating_content(None, Some(held)),
+        }
+        entry.data.update(tile);
+        current_window != axis.get(size)
     }
 
     pub fn set_window_outer_width(
@@ -590,25 +640,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         change: SizeChange,
         automatic_maximum: Size<i32, Logical>,
     ) {
-        let Some(idx) = self.idx_of(id) else { return };
-        let change = match change {
-            SizeChange::SetFixed(value) => SizeChange::SetFixed(
-                self.entries[idx]
-                    .tile
-                    .window_width_for_tile_width(f64::from(value))
-                    .round() as i32,
-            ),
-            SizeChange::SetProportion(value) => SizeChange::SetFixed(
-                self.entries[idx]
-                    .tile
-                    .window_width_for_tile_width((self.working_area.size.w * value / 100.).trunc())
-                    .round() as i32,
-            ),
-            change => change,
-        };
-        let before = self.entries[idx].tile.tile_expected_or_current_size();
-        self.set_window_width(Some(id), change, true, automatic_maximum);
-        self.recenter_after_resize_set(idx, before);
+        self.set_window_outer_dimension(id, Axis::Width, change, automatic_maximum);
     }
 
     pub fn set_window_outer_height(
@@ -617,34 +649,37 @@ impl<W: LayoutElement> FloatingLayout<W> {
         change: SizeChange,
         automatic_maximum: Size<i32, Logical>,
     ) {
-        let Some(idx) = self.idx_of(id) else { return };
+        self.set_window_outer_dimension(id, Axis::Height, change, automatic_maximum);
+    }
+
+    fn set_window_outer_dimension(
+        &mut self,
+        id: &W::Id,
+        axis: Axis,
+        change: SizeChange,
+        automatic_maximum: Size<i32, Logical>,
+    ) {
+        let Some(index) = self.idx_of(id) else { return };
+        let tile = &self.standalone(index).tile;
+        let to_window =
+            |value| SizeChange::SetFixed(axis.window_dimension(tile, value).round() as i32);
         let change = match change {
-            SizeChange::SetFixed(value) => SizeChange::SetFixed(
-                self.entries[idx]
-                    .tile
-                    .window_height_for_tile_height(f64::from(value))
-                    .round() as i32,
-            ),
-            SizeChange::SetProportion(value) => SizeChange::SetFixed(
-                self.entries[idx]
-                    .tile
-                    .window_height_for_tile_height(
-                        (self.working_area.size.h * value / 100.).trunc(),
-                    )
-                    .round() as i32,
-            ),
+            SizeChange::SetFixed(value) => to_window(f64::from(value)),
+            SizeChange::SetProportion(value) => {
+                to_window((axis.get(self.working_area.size) * value / 100.).trunc())
+            }
             change => change,
         };
-        let before = self.entries[idx].tile.tile_expected_or_current_size();
-        self.set_window_height(Some(id), change, true, automatic_maximum);
-        self.recenter_after_resize_set(idx, before);
+        let before = tile.tile_expected_or_current_size();
+        self.resize_standalone(index, axis, change, true, automatic_maximum);
+        self.recenter_after_resize_set(index, before);
     }
 
     /// Sway's `resize set` on a floating view moves the container by half the growth, so
     /// the box keeps its centre (`con->pending.x -= grow_width / 2`, integer division,
     /// sway/commands/resize.c:360-362 and :381-383).
     fn recenter_after_resize_set(&mut self, idx: usize, before: Size<f64, Logical>) {
-        let entry = &mut self.entries[idx];
+        let entry = self.standalone_mut(idx);
         if !entry.tile.sizing_mode().is_normal() {
             return;
         }
@@ -675,7 +710,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let Some((idx, _)) = self.tree_entry_for_window(window) else {
             return false;
         };
-        self.tree_entries[idx]
+        self.group_mut(idx)
             .tree
             .set_window_size_sway(window, width, height);
         true
@@ -694,19 +729,20 @@ impl<W: LayoutElement> FloatingLayout<W> {
         // inside the group like a tiled child (`container_is_floating`,
         // sway/commands/resize.c:523-550).
         if let Some((idx, _)) = self.tree_entry_for_window(&id) {
-            let entry = &mut self.tree_entries[idx];
+            let entry = self.group_mut(idx);
             return entry.tree.resize_window_edge(Some(&id), edge, change);
         }
         let Some(idx) = self.idx_of(&id) else {
             return false;
         };
-        let old_size = self.entries[idx].tile.tile_expected_or_current_size();
-        if edge.intersects(ResizeEdge::LEFT_RIGHT) {
-            self.set_window_width(Some(&id), change, true, self.view_size.to_i32_round());
+        let old_size = self.standalone(idx).tile.tile_expected_or_current_size();
+        let axis = if edge.intersects(ResizeEdge::LEFT_RIGHT) {
+            Axis::Width
         } else {
-            self.set_window_height(Some(&id), change, true, self.view_size.to_i32_round());
-        }
-        let new_size = self.entries[idx].tile.tile_expected_or_current_size();
+            Axis::Height
+        };
+        self.resize_standalone(idx, axis, change, true, self.view_size.to_i32_round());
+        let new_size = self.standalone(idx).tile.tile_expected_or_current_size();
         if old_size == new_size {
             return false;
         }
@@ -717,91 +753,9 @@ impl<W: LayoutElement> FloatingLayout<W> {
         if edge.contains(ResizeEdge::TOP) {
             offset.y = old_size.h - new_size.h;
         }
-        let pos = self.entries[idx].data.logical_pos + offset;
-        self.entries[idx].data.set_logical_pos(pos);
+        let pos = self.standalone(idx).data.logical_pos + offset;
+        self.standalone_mut(idx).data.set_logical_pos(pos);
         true
-    }
-
-    pub fn set_window_height(
-        &mut self,
-        id: Option<&W::Id>,
-        change: SizeChange,
-        animate: bool,
-        automatic_maximum: Size<i32, Logical>,
-    ) -> bool {
-        let Some(id) = id.or(self.active_window_id.as_ref()) else {
-            return false;
-        };
-        // A floating group's child is not itself floating, so sway resizes
-        // it inside the group like a tiled child (`container_is_floating`,
-        // sway/commands/resize.c:523-550).
-        if let Some((idx, _)) = self.tree_entry_for_window(id) {
-            let id = id.clone();
-            return self.tree_entries[idx]
-                .tree
-                .set_window_height(Some(&id), change);
-        }
-        let Some(idx) = self.idx_of(id) else {
-            return false;
-        };
-
-        let tile = &mut self.entries[idx].tile;
-        tile.floating_preset_height_idx = None;
-
-        let available_size = self.working_area.size.h;
-        let win = tile.window();
-        let current_window = win.expected_size().unwrap_or_else(|| win.size()).h;
-        let current_tile = tile.tile_expected_or_current_size().h;
-
-        const MAX_PX: f64 = 100000.;
-        const MAX_F: f64 = 10000.;
-
-        let win_height = match change {
-            SizeChange::SetFixed(win_height) => f64::from(win_height),
-            SizeChange::SetProportion(prop) => {
-                let prop = (prop / 100.).clamp(0., MAX_F);
-                let tile_height = available_size * prop;
-                tile.window_height_for_tile_height(tile_height)
-            }
-            SizeChange::AdjustFixed(delta) => f64::from(current_window.saturating_add(delta)),
-            SizeChange::AdjustProportion(delta) => {
-                let current_prop = current_tile / available_size;
-                let prop = (current_prop + delta / 100.).clamp(0., MAX_F);
-                let tile_height = available_size * prop;
-                tile.window_height_for_tile_height(tile_height)
-            }
-        };
-        let win_height = win_height.round().clamp(1., MAX_PX) as i32;
-
-        let win = tile.window_mut();
-        let min_size = win.min_size();
-        let max_size = win.max_size();
-
-        let win_width = win.expected_size().unwrap_or_default().w;
-        let win_size = constrain_floating_size(
-            Size::from((win_width, win_height)),
-            self.options.layout.floating_minimum_size,
-            self.options.layout.floating_maximum_size,
-            automatic_maximum.to_f64(),
-            min_size,
-            max_size,
-        );
-        win.request_size_once(win_size, animate);
-        let held = f64::from(
-            constrain_floating_size(
-                Size::from((win_height, win_height)),
-                self.options.layout.floating_minimum_size,
-                self.options.layout.floating_maximum_size,
-                automatic_maximum.to_f64(),
-                Size::default(),
-                Size::default(),
-            )
-            .h,
-        );
-        tile.resize_floating_content(None, Some(held));
-        let entry = &mut self.entries[idx];
-        entry.data.update(&entry.tile);
-        current_window != win_size.h
     }
 
     fn focus_directional(
@@ -810,94 +764,79 @@ impl<W: LayoutElement> FloatingLayout<W> {
         distance: impl Fn(Point<f64, Logical>, Point<f64, Logical>) -> f64,
         wrap: bool,
     ) -> bool {
-        let Some(active_id) = &self.active_window_id else {
+        let Some(target) = self.active_target() else {
             return false;
         };
-        if let Some((idx, _)) = self.tree_entry_for_window(active_id) {
-            let entry = &mut self.tree_entries[idx];
-            let moved = entry.tree.focus_direction(direction);
-            self.active_window_id = entry.tree.active_window().map(|window| window.id().clone());
-            return moved;
-        }
-        let Some(active_idx) = self.idx_of(active_id) else {
-            return false;
+        let center = match target {
+            FloatingTarget::GroupChild { group, .. } => {
+                let entry = self.group_mut(group);
+                let moved = entry.tree.focus_direction(direction);
+                self.active_window_id =
+                    entry.tree.active_window().map(|window| window.id().clone());
+                return moved;
+            }
+            FloatingTarget::GroupRoot(group) => self.group(group).center(),
+            FloatingTarget::Standalone(index) => self.standalone(index).data.center(),
         };
-        let center = self.entries[active_idx].data.center();
-
         let candidates = || {
-            self.entries
-                .iter()
-                .map(|entry| (entry.tile.window().id(), entry.data.center()))
-                .chain(self.tree_entries.iter().filter_map(|entry| {
-                    entry.tree.active_window().map(|window| {
-                        (
-                            window.id(),
-                            entry.rect.loc + entry.rect.size.to_point().downscale(2.),
-                        )
-                    })
-                }))
-                .filter(|(id, _)| *id != active_id)
-                .map(|(id, other)| (id, distance(center, other)))
+            self.stacked_roots().filter_map(|(index, root)| {
+                if index == target.root_index() {
+                    return None;
+                }
+                let (id, other, group) = match root {
+                    FloatingRoot::Window(entry) => {
+                        (entry.tile.window().id(), entry.data.center(), false)
+                    }
+                    FloatingRoot::Group(entry) => {
+                        (entry.tree.active_window()?.id(), entry.center(), true)
+                    }
+                };
+                Some((id, distance(center, other), group))
+            })
         };
-        // Without wrap this is sway's node_get_in_direction_floating: skip only `distance < 0`
-        // and leave focus alone when nothing lies that way (sway/commands/focus.c:243-258).
-        if !wrap {
-            let result = candidates()
-                .filter(|(_, dist)| *dist >= 0.)
-                .min_by(|(_, dist_a), (_, dist_b)| f64::total_cmp(dist_a, dist_b));
-            let Some((id, _)) = result else {
-                return false;
-            };
-            let id = id.clone();
-            self.activate_window(&id);
-            return true;
-        }
-        let result = candidates()
-            .filter(|(_, dist)| *dist > 0.)
-            .min_by(|(_, dist_a), (_, dist_b)| f64::total_cmp(dist_a, dist_b))
-            .or_else(|| {
-                candidates()
-                    .filter(|(_, dist)| *dist <= 0.)
-                    .min_by(|(_, dist_a), (_, dist_b)| f64::total_cmp(dist_a, dist_b))
-            });
-        if let Some((id, _)) = result {
-            let id = id.clone();
-            self.activate_window(&id);
-            true
+        // Break equal distances in favor of standalone windows, as before the stacks merged.
+        let compare = |a: &(&W::Id, f64, bool), b: &(&W::Id, f64, bool)| {
+            a.1.total_cmp(&b.1).then(a.2.cmp(&b.2))
+        };
+        // Without wrap sway skips only negative distances (sway/commands/focus.c:243-258).
+        let nearest = if wrap {
+            candidates()
+                .filter(|(_, dist, _)| *dist > 0.)
+                .min_by(compare)
+                .or_else(|| {
+                    candidates()
+                        .filter(|(_, dist, _)| *dist <= 0.)
+                        .min_by(compare)
+                })
         } else {
-            false
-        }
+            candidates()
+                .filter(|(_, dist, _)| *dist >= 0.)
+                .min_by(compare)
+        };
+        let Some((id, _, _)) = nearest else {
+            return false;
+        };
+        let id = id.clone();
+        self.activate_window(&id)
     }
 
-    /// `focus next|prev` on a floating window. A floating root has no parent, so sway takes the
-    /// axis from the workspace layout (`container_parent_layout`, sway/tree/container.c:1353-1361);
-    /// a window inside a floating split uses that split
-    /// (`get_direction_from_next_prev`, sway/commands/focus.c:17-58).
+    /// A floating root takes its axis from the workspace layout; a group child
+    /// uses its split's layout (sway/commands/focus.c:17-58).
     pub fn focus_next_or_prev(&mut self, next: bool, workspace_layout: TreeLayout) -> bool {
-        let Some(active_id) = &self.active_window_id else {
-            return false;
-        };
-        if let Some((idx, _)) = self.tree_entry_for_window(active_id) {
-            let entry = &mut self.tree_entries[idx];
+        if let Some(FloatingTarget::GroupChild { group, .. }) = self.active_target() {
+            let entry = self.group_mut(group);
             let moved = entry.tree.focus_next_or_prev(next);
             self.active_window_id = entry.tree.active_window().map(|window| window.id().clone());
             return moved;
         }
         // Sway moves among floaters without wrapping (sway/commands/focus.c:458-460).
-        match (next, workspace_layout) {
-            (false, TreeLayout::SplitH | TreeLayout::Tabbed) => {
-                self.focus_directional(Direction::Left, |focus, other| focus.x - other.x, false)
-            }
-            (true, TreeLayout::SplitH | TreeLayout::Tabbed) => {
-                self.focus_directional(Direction::Right, |focus, other| other.x - focus.x, false)
-            }
-            (false, TreeLayout::SplitV | TreeLayout::Stacked) => {
-                self.focus_directional(Direction::Up, |focus, other| focus.y - other.y, false)
-            }
-            (true, TreeLayout::SplitV | TreeLayout::Stacked) => {
-                self.focus_directional(Direction::Down, |focus, other| other.y - focus.y, false)
-            }
-        }
+        let direction = match (next, workspace_layout) {
+            (false, TreeLayout::SplitH | TreeLayout::Tabbed) => Direction::Left,
+            (true, TreeLayout::SplitH | TreeLayout::Tabbed) => Direction::Right,
+            (false, TreeLayout::SplitV | TreeLayout::Stacked) => Direction::Up,
+            (true, TreeLayout::SplitV | TreeLayout::Stacked) => Direction::Down,
+        };
+        self.focus_direction_without_wrap(direction)
     }
 
     pub fn focus_left(&mut self) -> bool {
@@ -979,7 +918,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         if animate {
             self.move_and_animate(idx, new_pos);
         } else {
-            self.entries[idx].data.set_logical_pos(new_pos);
+            self.standalone_mut(idx).data.set_logical_pos(new_pos);
         }
 
         self.interactive_resize_end(None);
@@ -990,27 +929,13 @@ impl<W: LayoutElement> FloatingLayout<W> {
             return;
         };
         if let Some((idx, _)) = self.tree_entry_for_window(active_id) {
-            let entry = &mut self.tree_entries[idx];
-            entry.rect.loc += amount;
-            // container_floating_translate moves the children along
-            // (sway/sway/tree/container.c:1062-1077).
-            if let Some(anchor) = &mut entry.ipc_anchor {
-                *anchor += amount;
-            }
-            entry.pos =
-                Data::logical_to_size_frac_in_working_area(self.working_area, entry.rect.loc);
-            entry.tree.update_config(
-                self.view_size,
-                entry.rect,
-                false,
-                self.scale,
-                self.options.clone(),
-            );
+            let entry = self.group_mut(idx);
+            entry.translate(entry.rect.loc + amount);
             return;
         }
         let idx = self.idx_of(active_id).unwrap();
 
-        let new_pos = self.entries[idx].data.logical_pos + amount;
+        let new_pos = self.standalone(idx).data.logical_pos + amount;
         self.move_to(idx, new_pos, true)
     }
 
@@ -1041,29 +966,18 @@ impl<W: LayoutElement> FloatingLayout<W> {
             return;
         };
         if let Some((idx, _)) = self.tree_entry_for_window(id) {
-            let entry = &mut self.tree_entries[idx];
-            let mut pos = entry.rect.loc;
-            pos.x =
-                apply_position_change(pos.x, x, self.working_area.size.w, self.working_area.loc.x);
-            pos.y =
-                apply_position_change(pos.y, y, self.working_area.size.h, self.working_area.loc.y);
-            if let Some(anchor) = &mut entry.ipc_anchor {
-                *anchor += pos - entry.rect.loc;
-            }
-            entry.rect.loc = pos;
-            entry.pos = Data::logical_to_size_frac_in_working_area(self.working_area, pos);
-            entry.tree.update_config(
-                self.view_size,
-                entry.rect,
-                false,
-                self.scale,
-                self.options.clone(),
-            );
+            let area = self.working_area;
+            let entry = self.group_mut(idx);
+            let pos = Point::from((
+                apply_position_change(entry.rect.loc.x, x, area.size.w, area.loc.x),
+                apply_position_change(entry.rect.loc.y, y, area.size.h, area.loc.y),
+            ));
+            entry.translate(pos);
             return;
         }
         let idx = self.idx_of(id).unwrap();
 
-        let mut pos = self.entries[idx].data.logical_pos;
+        let mut pos = self.standalone(idx).data.logical_pos;
 
         let available_width = self.working_area.size.w;
         let available_height = self.working_area.size.h;
@@ -1080,21 +994,9 @@ impl<W: LayoutElement> FloatingLayout<W> {
             return;
         };
         if let Some((idx, _)) = self.tree_entry_for_window(&id) {
-            let entry = &mut self.tree_entries[idx];
-            let center = center_preferring_top_left_in_area(self.working_area, entry.rect.size);
-            if let Some(anchor) = &mut entry.ipc_anchor {
-                *anchor += center - entry.rect.loc;
-            }
-            entry.rect.loc = center;
-            entry.pos =
-                Data::logical_to_size_frac_in_working_area(self.working_area, entry.rect.loc);
-            entry.tree.update_config(
-                self.view_size,
-                entry.rect,
-                false,
-                self.scale,
-                self.options.clone(),
-            );
+            let area = self.working_area;
+            let entry = self.group_mut(idx);
+            entry.translate(center_preferring_top_left_in_area(area, entry.rect.size));
             return;
         }
         let Some(idx) = self.idx_of(&id) else {
@@ -1102,20 +1004,20 @@ impl<W: LayoutElement> FloatingLayout<W> {
         };
 
         let new_pos =
-            center_preferring_top_left_in_area(self.working_area, self.entries[idx].data.size);
+            center_preferring_top_left_in_area(self.working_area, self.standalone(idx).data.size);
         self.move_to(idx, new_pos, true);
     }
 
     pub fn update_window(&mut self, id: &W::Id, serial: Option<Serial>) -> bool {
         if let Some((idx, _)) = self.tree_entry_for_window(id) {
-            let entry = &mut self.tree_entries[idx];
+            let entry = self.group_mut(idx);
             return entry.tree.update_window(id, serial);
         }
         let Some(tile_idx) = self.idx_of(id) else {
             return false;
         };
 
-        let entry = &mut self.entries[tile_idx];
+        let entry = self.standalone_mut(tile_idx);
         let tile = &mut entry.tile;
         let data = &mut entry.data;
 
@@ -1153,62 +1055,28 @@ impl<W: LayoutElement> FloatingLayout<W> {
     /// `workspace->floating` right after the view (`container_add_sibling`,
     /// sway/tree/container.c:1410-1423), and that list is the stacking order.
     pub fn restack_above(&mut self, moved: &StackSlot<W::Id>, anchor: &StackSlot<W::Id>) {
-        let mut order = self.stacking();
-        if moved == anchor || !order.contains(anchor) {
+        if moved == anchor {
             return;
         }
-        let Some(from) = order.iter().position(|slot| slot == moved) else {
+        let Some((from, _)) = self
+            .stacked_roots()
+            .find(|(_, root)| root.matches_slot(moved))
+        else {
             return;
         };
-        let slot = order.remove(from);
-        let Some(at) = order.iter().position(|slot| slot == anchor) else {
+        let Some((to, _)) = self
+            .stacked_roots()
+            .find(|(_, root)| root.matches_slot(anchor))
+        else {
             return;
         };
-        order.insert(at, slot);
+        let root = self.remove_root(from);
+        self.insert_root(to - usize::from(from < to), root);
 
-        // Renumber every root bottom to top, which keeps the merged order.
-        let base = self.next_stamp;
-        for (offset, slot) in order.iter().rev().enumerate() {
-            let stamp = base + 1 + offset as u64;
-            match slot {
-                StackSlot::Window(id) => {
-                    if let Some(entry) = self
-                        .entries
-                        .iter_mut()
-                        .find(|entry| entry.tile.window().id() == id)
-                    {
-                        entry.stamp = stamp;
-                    }
-                }
-                StackSlot::Tree(root) => {
-                    if let Some(entry) = self
-                        .tree_entries
-                        .iter_mut()
-                        .find(|entry| entry.root == *root)
-                    {
-                        entry.stamp = stamp;
-                    }
-                }
-            }
-        }
-        self.next_stamp = base + order.len() as u64;
-
-        // Each vector stays sorted top first; only the moved root changed place.
-        match moved {
-            StackSlot::Window(id) => {
-                if let Some(idx) = self.idx_of(id) {
-                    let entry = self.remove_entry(idx);
-                    let idx = self
-                        .entries
-                        .iter()
-                        .position(|other| other.stamp < entry.stamp)
-                        .unwrap_or(self.entries.len());
-                    self.insert_entry(idx, entry);
-                }
-            }
-            StackSlot::Tree(_) => self
-                .tree_entries
-                .sort_by_key(|entry| std::cmp::Reverse(entry.stamp)),
+        // Preserve the IPC stamp sequence: restacking renumbers every live root bottom to top.
+        self.next_stamp += self.roots.len() as u64;
+        for (index, root) in self.roots.iter_mut().enumerate() {
+            root.set_stamp(self.next_stamp - index as u64);
         }
     }
 }

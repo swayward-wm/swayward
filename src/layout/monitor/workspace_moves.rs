@@ -8,16 +8,16 @@ impl<W: LayoutElement> Monitor<W> {
     pub(in crate::layout) fn ensure_replacement_workspace(
         &mut self,
         moving: WorkspaceId,
-        (name, number): (Option<String>, Option<i32>),
+        identity: SwayIdentity,
         layout_config: Option<LayoutPart>,
     ) -> WorkspaceId {
         let id = if let Some(workspace) = self.workspaces.iter_mut().find(|workspace| {
             workspace.id() != moving && !workspace.has_sway_identity() && !workspace.has_windows()
         }) {
-            workspace.set_sway_identity(name, number);
+            workspace.set_sway_identity(identity);
             workspace.id()
         } else {
-            self.add_sway_workspace_at(1, name, number, layout_config)
+            self.add_sway_workspace_at(1, identity, layout_config)
         };
         // Sway raw-focuses the replacement (`workspace_move_to_output`,
         // sway/sway/tree/workspace.c:1146-1154), raising it in the seat focus stack.
@@ -42,32 +42,26 @@ impl<W: LayoutElement> Monitor<W> {
         target_idx: usize,
     ) -> bool {
         let source_id = self.workspaces[source_idx].id();
-        let tree_root = window
-            .and_then(|window| self.workspaces[source_idx].floating_tree_root_for_window(window))
-            .or_else(|| {
-                window
-                    .is_none()
-                    .then(|| {
-                        self.workspaces[source_idx]
-                            .active_window()
-                            .and_then(|window| {
-                                self.workspaces[source_idx]
-                                    .floating_tree_root_for_window(window.id())
-                            })
-                    })
-                    .flatten()
-            });
-        let Some(root) = tree_root else {
+        let Some((source, target)) = self.workspaces_pair_mut(source_idx, target_idx) else {
             return false;
         };
-        let Some(removed) = self.workspaces[source_idx].remove_floating_tree(root) else {
+        let named = window.and_then(|window| source.floating_tree_root_for_window(window));
+        let active = window
+            .is_none()
+            .then(|| {
+                let active = source.active_window()?.id().clone();
+                source.floating_tree_root_for_window(&active)
+            })
+            .flatten();
+        let Some(root) = named.or(active) else {
+            return false;
+        };
+        let Some(removed) = source.remove_floating_tree(root) else {
             warn!("move_to_workspace: floating tree root reported for the window is gone");
             return true;
         };
-        self.workspaces[target_idx].add_floating_tree(removed, false);
-        if self.workspace_switch.is_none() {
-            self.consider_destroy_workspace(source_id);
-        }
+        target.add_floating_tree(removed, false);
+        self.consider_destroy_workspace_if_idle(source_id);
         true
     }
 

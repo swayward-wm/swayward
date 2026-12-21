@@ -20,24 +20,20 @@ impl<W: LayoutElement> TilingTree<W> {
         };
         let old = self.compute_geometry();
         let raise_after_swap = self.raise_after_swap(first, first_parent, second, second_parent);
-        // Both parents and indices were resolved above and nothing has mutated the arena since.
-        // Writing each slot works for a shared parent too: the two indices simply trade nodes.
-        self.replace_child(first_parent, first_index, second);
-        self.replace_child(second_parent, second_index, first);
-        // Sway's `swap_places` trades both fractions, so each keeps its slot's
-        // (sway/tree/container.c:1719-1743).
-        for parent in [first_parent, second_parent] {
-            if let Some(meta) = self.split_meta_mut(parent) {
-                for (id, _) in meta.latent_shares.iter_mut() {
-                    if *id == first {
-                        *id = second;
-                    } else if *id == second {
-                        *id = first;
-                    }
-                }
+        // Swap places, not fractions: each child takes both of the slot's
+        // fractions (sway/tree/container.c:1719-1743).
+        if first_parent == second_parent {
+            if let Some(children) = self.split_children_mut(first_parent) {
+                children.swap_places(first_index, second_index);
             }
-            if first_parent == second_parent {
-                break;
+        } else {
+            for (parent, from, to) in [
+                (first_parent, first, second),
+                (second_parent, second, first),
+            ] {
+                if let Some(children) = self.split_children_mut(parent) {
+                    children.replace(from, to);
+                }
             }
         }
         for (id, parent) in [(first, second_parent), (second, first_parent)] {
@@ -135,8 +131,8 @@ impl<W: LayoutElement> TilingTree<W> {
         if self.contains_node(first, second) || self.contains_node(second, first) {
             return Err("Cannot swap ancestor and descendant");
         }
-        if !self.fits_at(first, self.subtree_height(second))
-            || !self.fits_at(second, self.subtree_height(first))
+        if !self.fits_at(first, self.node_height(second))
+            || !self.fits_at(second, self.node_height(first))
         {
             return Err(TOO_DEEP);
         }
@@ -173,16 +169,6 @@ impl<W: LayoutElement> TilingTree<W> {
         }
     }
 
-    fn replace_child(&mut self, parent: NodeId, index: usize, child: NodeId) {
-        if let Some(TreeNode::Split { children, .. }) =
-            self.nodes.get_mut(&parent).map(|node| &mut node.value)
-        {
-            if let Some(slot) = children.get_mut(index) {
-                *slot = child;
-            }
-        }
-    }
-
     fn swap_fullscreen_modes(&mut self, first: NodeId, second: NodeId) {
         let first_fullscreen = self
             .pending_modes
@@ -206,11 +192,7 @@ impl<W: LayoutElement> TilingTree<W> {
         {
             return false;
         }
-        let moved = self
-            .leaf_ids_in(id)
-            .into_iter()
-            .filter_map(|leaf| self.tile(leaf).map(|tile| tile.window().id().clone()))
-            .collect::<Vec<_>>();
+        let moved: Vec<_> = self.leaf_ids_in(id).collect();
         let (parent, after) = match self.nodes.get(&destination) {
             Some(Node {
                 parent: Some(parent),
@@ -222,7 +204,7 @@ impl<W: LayoutElement> TilingTree<W> {
             }) => (destination, None),
             _ => return false,
         };
-        if !self.fits_below(parent, self.subtree_height(id)) {
+        if !self.fits_below(parent, self.node_height(id)) {
             return false;
         }
         let already_there = self.nodes.get(&id).and_then(|node| node.parent) == Some(parent)
@@ -274,7 +256,7 @@ impl<W: LayoutElement> TilingTree<W> {
         } else {
             self.reap_empty_from(old_parent);
             self.compact_tree();
-            self.reinsert_focus_history(moved, usize::from(self.focus.is_some()));
+            self.reinsert_focus_history(&moved, usize::from(self.focus.is_some()));
         }
         self.animate_geometry_changes(old, None);
         self.request_window_sizes();
@@ -321,7 +303,12 @@ impl<W: LayoutElement> TilingTree<W> {
 
     pub fn move_node_direction(&mut self, id: NodeId, direction: Direction) -> bool {
         let focus = self.focus;
-        let focus_history = self.window_focus_history();
+        let focus_history: Vec<_> = self
+            .focus_history
+            .iter()
+            .copied()
+            .filter(|id| self.tile(*id).is_some())
+            .collect();
         let moved_focus = focus.is_some_and(|focus| self.contains_node(id, focus));
         let containers_before = self
             .focus_history
@@ -331,12 +318,15 @@ impl<W: LayoutElement> TilingTree<W> {
             .collect::<Vec<_>>();
         let changed = self.move_direction(id, direction);
         if changed {
-            self.restore_window_focus_history(focus_history);
+            self.focus_history = focus_history
+                .into_iter()
+                .filter(|id| self.tile(*id).is_some())
+                .collect();
             // Sway's seat focus stack also holds containers; keep the surviving ones after the
             // windows so `seat_get_focus_inactive` can still find a container that was focused
             // on its own.
             for node in containers_before {
-                if self.nodes.contains_key(&node) && !self.focus_history.contains(&node) {
+                if self.nodes.contains_key(&node) {
                     self.focus_history.push(node);
                 }
             }
@@ -486,13 +476,14 @@ impl<W: LayoutElement> TilingTree<W> {
         self.insert_existing_child(boundary_root, id, insert_index, boundary);
         if let Some(share) = cross_share {
             if let Some(Node {
-                value: TreeNode::Split { layout, meta, .. },
+                value: TreeNode::Split {
+                    layout, children, ..
+                },
                 ..
             }) = self.nodes.get_mut(&boundary_root)
             {
                 if *layout == wanted_layout {
-                    meta.latent_shares.retain(|(child, _)| *child != id);
-                    meta.latent_shares.push((id, share));
+                    children.set_latent_share(id, share);
                 }
             }
         }
@@ -513,13 +504,9 @@ impl<W: LayoutElement> TilingTree<W> {
     /// current parent, each `None` when sway would hold it unset.
     fn promoted_shares(&self, id: NodeId, axis: Layout) -> (Option<f64>, Option<f64>) {
         let Some(Node {
-            value:
-                TreeNode::Split {
-                    layout,
-                    children,
-                    percents,
-                    meta,
-                },
+            value: TreeNode::Split {
+                layout, children, ..
+            },
             ..
         }) = self
             .nodes
@@ -529,29 +516,20 @@ impl<W: LayoutElement> TilingTree<W> {
         else {
             return (None, None);
         };
-        let latent = meta
-            .latent_shares
-            .iter()
-            .find(|(child, _)| *child == id)
-            .map(|(_, share)| *share);
+        let latent = children.latent_share(id);
         // A tabbed or stacked parent holds its latent shares on the axis other
         // than the one its percents were last arranged on.
         let latent_axis = match *layout {
             Layout::SplitH => Some(Layout::SplitV),
             Layout::SplitV => Some(Layout::SplitH),
-            Layout::Tabbed | Layout::Stacked => meta.fraction_axis.map(|axis| match axis {
+            Layout::Tabbed | Layout::Stacked => children.fraction_axis().map(|axis| match axis {
                 Layout::SplitV => Layout::SplitH,
                 _ => Layout::SplitV,
             }),
         };
         let latent_on = |wanted: Layout| latent.filter(|_| latent_axis == Some(wanted));
         let own = matches!(*layout, Layout::SplitH | Layout::SplitV)
-            .then(|| {
-                children
-                    .iter()
-                    .position(|child| *child == id)
-                    .and_then(|index| percents.get(index).copied())
-            })
+            .then(|| children.percent(id))
             .flatten();
         let other = match axis {
             Layout::SplitH => Layout::SplitV,
@@ -873,26 +851,17 @@ impl<W: LayoutElement> TilingTree<W> {
         let Some(parent) = self.nodes.get(&id).and_then(|node| node.parent) else {
             return false;
         };
-        let Some(Node {
-            value: TreeNode::Split {
-                children, percents, ..
-            },
-            ..
-        }) = self.nodes.get_mut(&parent)
-        else {
+        let Some(children) = self.split_children_mut(parent) else {
             return false;
         };
-        let Some(old_index) = children.iter().position(|child| *child == id) else {
+        let Some(old_index) = children.index(id) else {
             return false;
         };
         let new_index = index.min(children.len() - 1);
         if old_index == new_index {
             return false;
         }
-        let child = children.remove(old_index);
-        let percent = percents.remove(old_index);
-        children.insert(new_index, child);
-        percents.insert(new_index, percent);
+        children.move_to(old_index, new_index);
         self.finish_directional_move(id);
         true
     }
@@ -997,45 +966,21 @@ impl<W: LayoutElement> TilingTree<W> {
     /// Replaces `sibling` in `parent` with a new SplitV holding `sibling` and the detached `id`,
     /// `id` after the sibling when `right`. The wrapper takes the sibling's share.
     fn wrap_pair(&mut self, parent: NodeId, sibling: NodeId, id: NodeId, right: bool) -> bool {
-        let Some(sibling_percent) = self
-            .child_index(parent, sibling)
-            .and_then(|index| match &self.nodes.get(&parent)?.value {
-                TreeNode::Split { percents, .. } => percents.get(index).copied(),
-                TreeNode::Leaf { .. } => None,
-            })
-        else {
+        if self.child_index(parent, sibling).is_none() {
             return false;
-        };
+        }
+        let pair = if right { [sibling, id] } else { [id, sibling] };
         let wrapper = self.alloc(Node {
             parent: Some(parent),
             value: TreeNode::Split {
                 layout: Layout::SplitV,
-                children: if right {
-                    vec![sibling, id]
-                } else {
-                    vec![id, sibling]
-                },
-                percents: vec![0.5, 0.5],
+                children: SplitChildren::from_shares(pair.map(|child| (child, 0.5))),
                 meta: SplitMeta::default(),
             },
         });
-        if let Some(Node {
-            value: TreeNode::Split {
-                children, percents, ..
-            },
-            ..
-        }) = self.nodes.get_mut(&parent)
-        {
-            if let Some(index) = children.iter().position(|child| *child == sibling) {
-                if let (Some(child), Some(percent)) =
-                    (children.get_mut(index), percents.get_mut(index))
-                {
-                    *child = wrapper;
-                    *percent = sibling_percent;
-                }
-            }
+        if let Some(children) = self.split_children_mut(parent) {
+            children.replace(sibling, wrapper);
         }
-        self.rename_latent_share(parent, sibling, wrapper);
         self.nodes
             .get_mut(&sibling)
             .expect("invariant: a sibling child remains in the arena while it is wrapped")
@@ -1070,80 +1015,23 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub(super) fn wrap_root_for_direction(&mut self, id: NodeId, direction: Direction) {
-        let layout = direction.axis();
-        let mut old_value = std::mem::replace(
-            &mut self
-                .nodes
-                .get_mut(&self.root)
-                .expect("invariant: the root is always present in the arena")
-                .value,
-            TreeNode::Split {
-                layout,
-                children: Vec::new(),
-                percents: Vec::new(),
-                meta: SplitMeta::default(),
-            },
-        );
-        // The root's metadata belongs to the workspace and stays with it; the container that
-        // takes over the root's children starts fresh.
-        let mut root_meta = match &mut old_value {
-            TreeNode::Split { meta, .. } => std::mem::take(meta),
-            TreeNode::Leaf { .. } => SplitMeta::default(),
-        };
-        // The children keep both fractions in the new container.
-        if let TreeNode::Split {
-            layout: old_layout,
-            meta,
-            ..
-        } = &mut old_value
-        {
-            meta.fraction_axis = root_meta.fraction_axis.take().or(Some(*old_layout));
-            meta.latent_shares = std::mem::take(&mut root_meta.latent_shares);
-        }
-        let old = self.alloc(Node {
-            parent: Some(self.root),
-            value: old_value,
-        });
-        // `workspace_wrap_children` creates this container without focusing
-        // it, and a new node joins the tail of the seat focus stack
-        // (`handle_new_node`/`seat_node_from_node`, sway/input/seat.c:327-357),
-        // so it is the least recent focus entry.
-        self.ipc_stale_nodes.insert(old);
-        if let TreeNode::Split { children, .. } = &self
-            .nodes
-            .get(&old)
-            .expect("invariant: the freshly allocated old root remains in the arena")
-            .value
-        {
-            for child in children.clone() {
-                self.nodes
-                    .get_mut(&child)
-                    .expect("invariant: every split child is present in the arena")
-                    .parent = Some(old);
-            }
-        }
-        self.nodes
-            .get_mut(&old)
-            .expect("invariant: the freshly allocated old root remains in the arena")
-            .parent = Some(self.root);
-        let moving_first = direction.is_backwards();
-        let (children, percents) = if moving_first {
-            (vec![id, old], vec![0.5, 0.5])
+        let old = self.take_root_children_as_split(false);
+        let pair = if direction.is_backwards() {
+            [id, old]
         } else {
-            (vec![old, id], vec![0.5, 0.5])
+            [old, id]
         };
         self.nodes
             .get_mut(&id)
             .expect("invariant: a node detached for a root wrap remains in the arena")
             .parent = Some(self.root);
-        self.nodes
-            .get_mut(&self.root)
-            .expect("invariant: the root is always present in the arena")
-            .value = TreeNode::Split {
-            layout,
-            children,
-            percents,
-            meta: root_meta,
+        let Some(TreeNode::Split {
+            layout, children, ..
+        }) = self.nodes.get_mut(&self.root).map(|node| &mut node.value)
+        else {
+            unreachable!("invariant: the workspace root is a split");
         };
+        *layout = direction.axis();
+        *children = SplitChildren::from_shares(pair.map(|child| (child, 0.5)));
     }
 }

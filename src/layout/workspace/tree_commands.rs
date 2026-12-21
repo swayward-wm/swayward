@@ -4,7 +4,25 @@ use super::*;
 
 /// The view a floating/tiled swap floated, when the tiled side was a view,
 /// and the node IDs the floated container was renumbered with.
-pub type FloatingTiledSwap<Id> = (Option<Id>, Vec<(NodeId, NodeId)>);
+pub type FloatingTiledSwap<Id> = (Option<Id>, NodeRemap);
+
+/// What floating a detached subtree produced.
+enum Floated<Id> {
+    /// A lone view, restored to its stored floating position and size.
+    View(Id),
+    /// A floating group, rooted at this node.
+    Group(NodeId),
+}
+
+impl<Id> Floated<Id> {
+    /// The view, for the callers that report only a floated lone view.
+    fn view(self) -> Option<Id> {
+        match self {
+            Floated::View(id) => Some(id),
+            Floated::Group(_) => None,
+        }
+    }
+}
 
 /// A floating view's stored position, stored size and current box.
 pub type FloatingSwapPlacement = (
@@ -31,7 +49,7 @@ impl<W: LayoutElement> Workspace<W> {
         self.enter_output_for_window(tile.window());
         self.tiling.add_tile_at_drop(tile, target, edge, activate);
         if activate {
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         }
     }
 
@@ -40,7 +58,7 @@ impl<W: LayoutElement> Workspace<W> {
         self.tiling
             .add_tile_with_activation(tile, InsertTarget::Focused, activate);
         if activate {
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         }
     }
 
@@ -49,11 +67,7 @@ impl<W: LayoutElement> Workspace<W> {
         id: NodeId,
     ) -> Option<(DetachedSubtree<W>, Option<NodeId>)> {
         let detached = self.tiling.detach_subtree(id)?;
-        if let Some(output) = &self.output {
-            detached
-                .0
-                .for_each_window(|window| window.output_leave(output));
-        }
+        self.subtree_output_leave(&detached.0);
         self.update_focus_floating_tiling_after_removing(false);
         Some(detached)
     }
@@ -63,10 +77,7 @@ impl<W: LayoutElement> Workspace<W> {
     /// the moved container goes after it when it is a view, or last inside it
     /// when it is a split, else onto the workspace
     /// (sway/commands/move.c:516-517, 241-262).
-    pub fn attach_tiling_subtree(
-        &mut self,
-        subtree: DetachedSubtree<W>,
-    ) -> (NodeId, Vec<(NodeId, NodeId)>) {
+    pub fn attach_tiling_subtree(&mut self, subtree: DetachedSubtree<W>) -> (NodeId, NodeRemap) {
         let target = self.tiling.focus_inactive_tiling();
         let mut arrived = Vec::new();
         subtree.for_each_window(|window| arrived.push(window.id().clone()));
@@ -90,11 +101,9 @@ impl<W: LayoutElement> Workspace<W> {
         &mut self,
         subtree: DetachedSubtree<W>,
         direction: crate::layout::tiling_tree::Direction,
-    ) -> (NodeId, Vec<(NodeId, NodeId)>) {
-        if let Some(output) = &self.output {
-            subtree.for_each_window(|window| window.output_enter(output));
-        }
-        self.floating_is_active = FloatingActive::No;
+    ) -> (NodeId, NodeRemap) {
+        self.subtree_output_enter(&subtree);
+        self.layer_focus.select_tiling();
         self.tiling
             .attach_subtree_from_direction(subtree, direction)
     }
@@ -105,14 +114,12 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn attach_tiling_subtree_at_workspace_end(
         &mut self,
         subtree: DetachedSubtree<W>,
-    ) -> (NodeId, Vec<(NodeId, NodeId)>) {
-        if let Some(output) = &self.output {
-            subtree.for_each_window(|window| window.output_enter(output));
-        }
+    ) -> (NodeId, NodeRemap) {
+        self.subtree_output_enter(&subtree);
         // `container_handle_fullscreen_reparent` ends the destination's
         // fullscreen (sway/tree/container.c:1380-1391).
         self.disable_fullscreen();
-        self.floating_is_active = FloatingActive::No;
+        self.layer_focus.select_tiling();
         self.tiling.attach_subtree_at_workspace_end(subtree)
     }
 
@@ -153,7 +160,7 @@ impl<W: LayoutElement> Workspace<W> {
         {
             return Err(crate::layout::tiling_tree::TOO_DEEP);
         }
-        let tiled_focus = (!self.floating_is_active.get())
+        let tiled_focus = (!self.floating_is_active())
             .then(|| self.tiling.active_window())
             .flatten()
             .filter(|_| {
@@ -162,7 +169,7 @@ impl<W: LayoutElement> Workspace<W> {
                     .is_some_and(|focus| self.tiling.contains_node(tiled, focus))
             })
             .map(|window| window.id().clone());
-        let child_focus = (self.floating_is_active.get())
+        let child_focus = (self.floating_is_active())
             .then(|| self.floating.active_window())
             .flatten()
             .filter(|window| {
@@ -208,12 +215,12 @@ impl<W: LayoutElement> Workspace<W> {
         if let Some(focus) = tiled_focus {
             self.tiling.focus_inactive_view_keeping_history();
             self.floating.adopt_focused_window(&focus);
-            self.floating_is_active = FloatingActive::Yes;
+            self.layer_focus.select_floating();
         } else if let Some(focus) = child_focus {
             tree.focus_inactive_view_keeping_history();
             self.tiling.activate_window(&focus);
             self.floating.focus_tree_view(root);
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         } else {
             tree.focus_inactive_view_keeping_history();
             if self.floating.active_window().is_none() {
@@ -244,12 +251,12 @@ impl<W: LayoutElement> Workspace<W> {
             .tiles_with_offsets()
             .find(|(tile, _)| tile.window().id() == window)
             .map(|(tile, pos)| Rectangle::new(pos, tile.tile_size()))?;
-        let floater_focused = self.floating_is_active.get()
+        let floater_focused = self.floating_is_active()
             && self
                 .floating
                 .active_window()
                 .is_some_and(|active| active.id() == window);
-        let tiled_focused = !self.floating_is_active.get()
+        let tiled_focused = !self.floating_is_active()
             && self
                 .tiling
                 .focus()
@@ -259,10 +266,12 @@ impl<W: LayoutElement> Workspace<W> {
         let tiled_is_focus = tiled_focused && self.tiling.focus() == Some(node);
         let (mut subtree, slot) = self.detach_tiling_subtree_for_swap(node)?;
         let RemovedTile { mut tile, .. } = self.floating.remove_tile(window, Transaction::new());
-        let (floating_pos, floating_size) = (tile.floating_pos, tile.floating_window_size);
-        tile.tiling_parent = None;
-        tile.tiling_focus_rank = None;
-        tile.stop_move_animations();
+        let placement = (
+            tile.layers.floating_pos,
+            tile.layers.floating_window_size,
+            floater_rect,
+        );
+        tile.clear_tree_placement();
         let mut leaf = DetachedSubtree::from_tile(tile);
         leaf.swap_fullscreen_position(&mut subtree);
         self.tiling.attach_subtree_for_swap(leaf, slot);
@@ -270,22 +279,9 @@ impl<W: LayoutElement> Workspace<W> {
         // swap_places leaves the seat focus stack alone, so the view keeps
         // its own focus rank rather than the departed node's.
         self.tiling.rank_arrived_window_by_focus_timestamp(window);
-        if let Some(output) = &self.output {
-            subtree.for_each_window(|window| window.output_enter(output));
-        }
-        let floated = match subtree.into_tile() {
-            Ok(mut tile) => {
-                tile.floating_pos = floating_pos;
-                tile.floating_window_size = floating_size;
-                tile.tiling_parent = None;
-                tile.tiling_focus_rank = None;
-                tile.stop_move_animations();
-                let id = tile.window().id().clone();
-                self.floating.add_tile(tile, tiled_focused);
-                (Some(id), Vec::new())
-            }
-            Err(subtree) => (None, self.floating.add_tree(*subtree, floater_rect).1),
-        };
+        self.subtree_output_enter(&subtree);
+        let (floated, remapped) = self.float_subtree(subtree, placement, tiled_focused);
+        let floated = (floated.view(), remapped);
         if floater_focused {
             self.tiling.activate_window(window);
             // `swap_focus` refocuses the floater, which already has focus, so
@@ -293,21 +289,21 @@ impl<W: LayoutElement> Workspace<W> {
             // new ancestors: a wrapper never raised stays at the tail
             // (sway/tree/container.c:1786-1788, sway/input/seat.c:1131-1134).
             self.tiling.keep_ipc_stale(stale_ancestors);
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         } else if tiled_is_focus && self.tiling.window_parent_is_tabbed_or_stacked(window) {
             // The focused container left a tabbed or stacked parent, so sway
             // focuses the arrived view, raising it as the shown tab, then
             // refocuses the floated container (`swap_focus`,
             // sway/tree/container.c:1772-1777).
             self.tiling.activate_window(window);
-            self.floating_is_active = FloatingActive::Yes;
+            self.layer_focus.select_floating();
         } else if tiled_focused {
             // The floated container keeps focus, so the next view maps
             // beside the most recently focused tiled view, not the view that
             // arrived (`seat_get_focus_inactive_tiling`,
             // `seat_get_focus_inactive_view`, sway/tree/view.c:851-866).
             self.tiling.focus_inactive_view_keeping_history();
-            self.floating_is_active = FloatingActive::Yes;
+            self.layer_focus.select_floating();
         }
         // The arrival does not raise the splits above its new slot: swap_places leaves the
         // seat stack alone, and `swap_focus` refocusing the focused floater returns early
@@ -332,19 +328,19 @@ impl<W: LayoutElement> Workspace<W> {
             .tiles_with_offsets()
             .find(|(tile, _)| tile.window().id() == window)
             .map(|(tile, pos)| Rectangle::new(pos, tile.tile_size()))?;
-        let focused = self.floating_is_active.get()
+        let focused = self.floating_is_active()
             && self
                 .floating
                 .active_window()
                 .is_some_and(|active| active.id() == window);
         let RemovedTile { mut tile, .. } = self.floating.remove_tile(window, Transaction::new());
-        if let Some(output) = &self.output {
-            tile.window().output_leave(output);
-        }
-        let placement = (tile.floating_pos, tile.floating_window_size, rect);
-        tile.tiling_parent = None;
-        tile.tiling_focus_rank = None;
-        tile.stop_move_animations();
+        self.window_output_leave(tile.window());
+        let placement = (
+            tile.layers.floating_pos,
+            tile.layers.floating_window_size,
+            rect,
+        );
+        tile.clear_tree_placement();
         Some(FloatingSwapSource {
             leaf: DetachedSubtree::from_tile(tile),
             placement,
@@ -358,35 +354,45 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn float_swapped_subtree(
         &mut self,
         subtree: DetachedSubtree<W>,
-        (floating_pos, floating_size, rect): FloatingSwapPlacement,
+        placement: FloatingSwapPlacement,
         focus: bool,
     ) -> FloatingTiledSwap<W::Id> {
-        if let Some(output) = &self.output {
-            subtree.for_each_window(|window| window.output_enter(output));
+        self.subtree_output_enter(&subtree);
+        let (floated, remapped) = self.float_subtree(subtree, placement, focus);
+        if let Floated::Group(root) = &floated {
+            if focus {
+                self.floating.focus_tree_view(*root);
+            }
         }
-        let floated = match subtree.into_tile() {
+        if focus || self.tiling.is_empty() {
+            self.layer_focus.select_floating();
+        }
+        (floated.view(), remapped)
+    }
+
+    /// Puts `subtree` into the floating layer: a lone view at its stored floating position
+    /// and size, a container in `rect`. The caller announces the output and settles focus,
+    /// which differs between a swap within a workspace and one across two.
+    fn float_subtree(
+        &mut self,
+        subtree: DetachedSubtree<W>,
+        (floating_pos, floating_size, rect): FloatingSwapPlacement,
+        focus: bool,
+    ) -> (Floated<W::Id>, NodeRemap) {
+        match subtree.into_tile() {
             Ok(mut tile) => {
-                tile.floating_pos = floating_pos;
-                tile.floating_window_size = floating_size;
-                tile.tiling_parent = None;
-                tile.tiling_focus_rank = None;
-                tile.stop_move_animations();
+                tile.layers.floating_pos = floating_pos;
+                tile.layers.floating_window_size = floating_size;
+                tile.clear_tree_placement();
                 let id = tile.window().id().clone();
                 self.floating.add_tile(tile, focus);
-                (Some(id), Vec::new())
+                (Floated::View(id), Vec::new())
             }
             Err(subtree) => {
                 let (root, remapped) = self.floating.add_tree(*subtree, rect);
-                if focus {
-                    self.floating.focus_tree_view(root);
-                }
-                (None, remapped)
+                (Floated::Group(root), remapped)
             }
-        };
-        if focus || self.tiling.is_empty() {
-            self.floating_is_active = FloatingActive::Yes;
         }
-        floated
     }
 
     /// Puts a swapped-in view into the tiled slot a swapped-out container left,
@@ -403,7 +409,7 @@ impl<W: LayoutElement> Workspace<W> {
         self.tiling.rank_arrived_window_by_focus_timestamp(window);
         if focus {
             self.tiling.activate_window(window);
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         }
     }
 
@@ -412,11 +418,7 @@ impl<W: LayoutElement> Workspace<W> {
         id: NodeId,
     ) -> Option<(DetachedSubtree<W>, crate::layout::tiling_tree::DetachedSlot)> {
         let detached = self.tiling.detach_subtree_for_swap(id)?;
-        if let Some(output) = &self.output {
-            detached
-                .0
-                .for_each_window(|window| window.output_leave(output));
-        }
+        self.subtree_output_leave(&detached.0);
         Some(detached)
     }
 
@@ -424,10 +426,8 @@ impl<W: LayoutElement> Workspace<W> {
         &mut self,
         subtree: DetachedSubtree<W>,
         slot: crate::layout::tiling_tree::DetachedSlot,
-    ) -> (NodeId, Vec<(NodeId, NodeId)>) {
-        if let Some(output) = &self.output {
-            subtree.for_each_window(|window| window.output_enter(output));
-        }
+    ) -> (NodeId, NodeRemap) {
+        self.subtree_output_enter(&subtree);
         let mut arrival = None;
         subtree.for_each_window(|window| arrival = arrival.max(window.focus_timestamp()));
         let attached = self.tiling.attach_subtree_for_swap(subtree, slot);
@@ -439,9 +439,8 @@ impl<W: LayoutElement> Workspace<W> {
             .floating
             .active_window()
             .and_then(|window| window.focus_timestamp());
-        if self.floating_is_active == FloatingActive::Yes && arrival.is_some() && arrival > floater
-        {
-            self.floating_is_active = FloatingActive::No;
+        if self.floating_is_active() && arrival.is_some() && arrival > floater {
+            self.layer_focus.select_tiling();
         }
         attached
     }
@@ -450,10 +449,8 @@ impl<W: LayoutElement> Workspace<W> {
         &mut self,
         subtree: DetachedSubtree<W>,
         target: Option<NodeId>,
-    ) -> (NodeId, Vec<(NodeId, NodeId)>) {
-        if let Some(output) = &self.output {
-            subtree.for_each_window(|window| window.output_enter(output));
-        }
+    ) -> (NodeId, NodeRemap) {
+        self.subtree_output_enter(&subtree);
         let fullscreen = subtree.has_fullscreen();
         if fullscreen {
             self.disable_fullscreen();
@@ -464,11 +461,11 @@ impl<W: LayoutElement> Workspace<W> {
             // (`seat_node_from_node`, sway/input/seat.c:327-350); an existing
             // container keeps its rank.
             if !subtree.is_wrapped_workspace() {
-                self.floating_is_active = FloatingActive::No;
+                self.layer_focus.select_tiling();
             }
             return self.tiling.attach_subtree_at_wrapped(subtree, target);
         }
-        self.floating_is_active = FloatingActive::No;
+        self.layer_focus.select_tiling();
         self.tiling.attach_subtree_at(subtree, target)
     }
 
@@ -507,14 +504,14 @@ impl<W: LayoutElement> Workspace<W> {
         }
         let (root, remapped) = self.floating.add_removed_tree(removed, remap_position);
         debug_assert!(remapped.is_empty());
-        self.floating_is_active = FloatingActive::Yes;
+        self.layer_focus.select_floating();
         root
     }
 
     /// See [`Layout::pre_map_focus`].
     pub fn pre_map_focus(&self) -> Option<crate::layout::container_commands::PreMapFocus<W::Id>> {
         use crate::layout::container_commands::PreMapFocus;
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             let window = self.floating.active_window()?.id().clone();
             let node = self.floating.focused_tree_node();
             Some(PreMapFocus::Floating(window, node))
@@ -531,7 +528,7 @@ impl<W: LayoutElement> Workspace<W> {
         use crate::layout::container_commands::PreMapFocus;
         match focus {
             PreMapFocus::Tiling(node) => {
-                if !self.floating_is_active.get()
+                if !self.floating_is_active()
                     && self.tiling.contains(node)
                     && self.tiling.focus() != Some(node)
                 {
@@ -540,7 +537,7 @@ impl<W: LayoutElement> Workspace<W> {
             }
             PreMapFocus::Floating(window, node) => {
                 if self.floating.restore_tree_focus(&window, node) {
-                    self.floating_is_active = FloatingActive::Yes;
+                    self.layer_focus.select_floating();
                 }
             }
         }
@@ -559,19 +556,17 @@ impl<W: LayoutElement> Workspace<W> {
     /// Hands focus to the floating layer's active window, if any.
     pub fn activate_floating_layer(&mut self) {
         if self.floating.active_window().is_some() {
-            self.floating_is_active = FloatingActive::Yes;
+            self.layer_focus.select_floating();
         }
     }
 
     pub fn remove_active_tiling_tile(&mut self) -> Option<Tile<W>> {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return None;
         }
         let id = self.tiling.active_window()?.id().clone();
         let tile = self.tiling.remove_tile(&id, Transaction::new())?;
-        if let Some(output) = &self.output {
-            tile.window().output_leave(output);
-        }
+        self.window_output_leave(tile.window());
         self.update_focus_floating_tiling_after_removing(false);
         Some(tile)
     }
@@ -585,7 +580,7 @@ impl<W: LayoutElement> Workspace<W> {
     /// (sway/input/seat.c:1178-1190). A wrapper a move created around that view was never
     /// focused, so the switch is what lifts it above its siblings.
     pub fn raise_tiling_focus_on_switch(&mut self) {
-        if self.is_workspace_focused() || self.floating_is_active.get() {
+        if self.is_workspace_focused() || self.floating_is_active() {
             return;
         }
         if let Some(focus) = self.tiling.focus() {
@@ -606,7 +601,7 @@ impl<W: LayoutElement> Workspace<W> {
         if floating.is_some() && floating > newest(&mut self.tiling.tiles()) {
             self.focus_floating();
         } else if self.tiling.focus_inactive_below_root() {
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         }
     }
 
@@ -616,15 +611,14 @@ impl<W: LayoutElement> Workspace<W> {
         if self.focused_container_fullscreen_mode().is_some() {
             return false;
         }
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             if self.floating.focus_parent() {
                 return true;
             }
             // A floating root's parent is the workspace (`focus_parent`,
-            // sway/commands/focus.c:339-351), even when nothing is tiled. An empty tiling tree
-            // keeps no focus of its own, so the raised-but-inactive floating state alone stands
-            // for the focused workspace there.
-            self.floating_is_active = FloatingActive::NoButRaised;
+            // sway/commands/focus.c:339-351), even when nothing is tiled. Keep the
+            // floaters visible while the seat focuses the workspace.
+            self.layer_focus.select_tiling_with_floaters_raised();
             if !self.tiling.is_empty() {
                 self.tiling.focus_root();
             }
@@ -632,20 +626,20 @@ impl<W: LayoutElement> Workspace<W> {
         } else {
             let changed = self.tiling.focus_parent();
             if self.tiling.root_is_focused() {
-                self.floating_is_active = FloatingActive::No;
+                self.layer_focus.select_tiling();
             }
             changed
         }
     }
 
     pub fn scroll_tab_indicator(&mut self, window: &W::Id, steps: i32) -> Option<W::Id> {
-        (!self.floating_is_active.get())
+        (!self.floating_is_active())
             .then(|| self.tiling.scroll_tab_indicator(window, steps))
             .flatten()
     }
 
     pub fn focus_next_prev_sibling(&mut self, next: bool, allow_wrap: bool) -> bool {
-        !self.floating_is_active.get() && self.tiling.focus_next_prev_sibling(next, allow_wrap)
+        !self.floating_is_active() && self.tiling.focus_next_prev_sibling(next, allow_wrap)
     }
 
     /// The tiling direction of `focus next|prev`; `None` on the floating layer, which never
@@ -654,13 +648,13 @@ impl<W: LayoutElement> Workspace<W> {
         &self,
         next: bool,
     ) -> Option<crate::layout::tiling_tree::Direction> {
-        (!self.floating_is_active.get())
+        (!self.floating_is_active())
             .then(|| self.tiling.next_prev_direction(next))
             .flatten()
     }
 
     pub fn focus_child(&mut self) -> bool {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.focus_child()
         } else {
             // From the workspace only tiling children are candidates, so a
@@ -675,7 +669,7 @@ impl<W: LayoutElement> Workspace<W> {
             .tiling_node_windows(id)
             .is_some_and(|windows| !windows.is_empty())
         {
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
             self.tiling.set_focus(id);
             true
         } else {
@@ -684,7 +678,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn focused_tiling_node(&self) -> Option<crate::layout::tiling_tree::NodeId> {
-        (!self.floating_is_active.get())
+        (!self.floating_is_active())
             .then(|| self.tiling.focus())
             .flatten()
     }
@@ -693,7 +687,7 @@ impl<W: LayoutElement> Workspace<W> {
         // A raised but inactive floating space leaves the tiling focus in charge, so a
         // focused split stays the seat's focused container (seat_get_focused_container,
         // sway/input/seat.c:1470-1476).
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.focused_container_node()
         } else {
             self.focused_tiling_node()
@@ -720,27 +714,21 @@ impl<W: LayoutElement> Workspace<W> {
             .filter(|tile| tile.window().id() != window)
             .any(|tile| stamp_of(tile) >= Some(stamp));
         if !newer && self.floating.activate_window_without_raising(window) {
-            self.floating_is_active = FloatingActive::Yes;
+            self.layer_focus.select_floating();
         }
     }
 
     /// `focus <direction>` from a focused floating root (sway/commands/focus.c:457-460).
     pub fn focus_floating_direction(&mut self, direction: Direction) -> bool {
-        self.floating_is_active.get() && self.floating.focus_direction_without_wrap(direction)
+        self.floating_is_active() && self.floating.focus_direction_without_wrap(direction)
     }
 
     pub fn focused_floating_tree_child(&self) -> bool {
-        self.floating_is_active.get() && self.floating.focused_tree_child()
+        self.floating_is_active() && self.floating.focused_tree_child()
     }
 
     pub fn focused_floating_tree_root_is_fullscreen(&self) -> bool {
-        self.floating_is_active.get() && self.floating.focused_tree_root_is_fullscreen()
-    }
-
-    pub fn is_workspace_focused(&self) -> bool {
-        !self.floating_is_active.get()
-            && (self.tiling.root_is_focused()
-                || self.tiling.is_empty() && self.floating_is_active == FloatingActive::NoButRaised)
+        self.floating_is_active() && self.floating.focused_tree_root_is_fullscreen()
     }
 
     pub fn toggle_tiling_target_layout(
@@ -748,7 +736,7 @@ impl<W: LayoutElement> Workspace<W> {
         id: crate::layout::tiling_tree::NodeId,
         toggle: &swayward_ipc::command::LayoutToggle,
         container: bool,
-    ) -> Option<Vec<(NodeId, NodeId)>> {
+    ) -> Option<NodeRemap> {
         if container {
             self.tiling.toggle_node_layout(id, toggle).then(Vec::new)
         } else {
@@ -760,7 +748,7 @@ impl<W: LayoutElement> Workspace<W> {
         &mut self,
         id: crate::layout::tiling_tree::NodeId,
         container: bool,
-    ) -> Option<(bool, Vec<(NodeId, NodeId)>)> {
+    ) -> Option<(bool, NodeRemap)> {
         if container {
             self.tiling
                 .restore_node_layout(id)
@@ -791,17 +779,17 @@ impl<W: LayoutElement> Workspace<W> {
             // With nothing tiled, sway focuses the workspace itself, never a floating view
             // (`get_node_in_output_direction`, sway/commands/focus.c:93-135).
             if !self.floating.is_empty() {
-                self.floating_is_active = FloatingActive::NoButRaised;
+                self.layer_focus.select_tiling_with_floaters_raised();
                 return true;
             }
             return false;
         }
-        self.floating_is_active = FloatingActive::No;
+        self.layer_focus.select_tiling();
         self.tiling.focus_from_output_direction(direction)
     }
 
     pub fn focus_next_or_prev(&mut self, next: bool) -> bool {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             let layout = self.tiling.representation_layout();
             self.floating.focus_next_or_prev(next, layout)
         } else {
@@ -810,7 +798,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn focus_left_without_wrap(&mut self) -> bool {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.focus_left()
         } else {
             self.tiling.focus_direction_without_wrap(Direction::Left)
@@ -818,7 +806,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn focus_right_without_wrap(&mut self) -> bool {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.focus_right()
         } else {
             self.tiling.focus_direction_without_wrap(Direction::Right)
@@ -826,7 +814,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn focus_first_root_child(&mut self) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.focus_leftmost();
         } else {
             self.tiling.focus_first_root_child();
@@ -834,7 +822,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn focus_last_root_child(&mut self) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.focus_rightmost();
         } else {
             self.tiling.focus_last_root_child();
@@ -854,21 +842,21 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn focus_root_child(&mut self, index: usize) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.focus_tiling();
         }
         self.tiling.focus_root_child(index);
     }
 
     pub fn focus_window_in_parent(&mut self, index: u8) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         self.tiling.focus_window_in_parent(index);
     }
 
     pub fn focus_down_without_wrap(&mut self) -> bool {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.focus_down()
         } else {
             self.tiling.focus_direction_without_wrap(Direction::Down)
@@ -876,7 +864,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn focus_up_without_wrap(&mut self) -> bool {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.focus_up()
         } else {
             self.tiling.focus_direction_without_wrap(Direction::Up)
@@ -918,60 +906,56 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn move_focused_root_child_to_first(&mut self) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         self.tiling.move_focused_to_first();
     }
 
     pub fn move_focused_root_child_to_last(&mut self) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         self.tiling.move_focused_to_last();
     }
 
     pub fn move_focused_root_child_to_index(&mut self, index: usize) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         self.tiling.move_focused_to_index(index.saturating_sub(1));
     }
 
     pub fn nest_or_unnest_window_left(&mut self, window: Option<&W::Id>) {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
+        if self.targets_floating(window) {
             return;
         }
         self.tiling.expel_or_consume(window, false);
     }
 
     pub fn nest_or_unnest_window_right(&mut self, window: Option<&W::Id>) {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
+        if self.targets_floating(window) {
             return;
         }
         self.tiling.expel_or_consume(window, true);
     }
 
     pub fn nest_focused_window(&mut self) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         self.tiling.consume_focused();
     }
 
     pub fn unnest_focused_window(&mut self) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         self.tiling.expel_focused();
     }
 
     pub fn swap_window_horizontal(&mut self, right: bool) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         if right {
@@ -982,17 +966,14 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn toggle_focused_tabbed_display(&mut self) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         self.tiling.toggle_focused_tabbed();
     }
 
-    pub fn set_focused_layout(
-        &mut self,
-        layout: crate::layout::tiling_tree::Layout,
-    ) -> Vec<(NodeId, NodeId)> {
-        if self.floating_is_active.get() {
+    pub fn set_focused_layout(&mut self, layout: crate::layout::tiling_tree::Layout) -> NodeRemap {
+        if self.floating_is_active() {
             self.in_floating_tree_refreshing_representation(|tree| tree.set_focused_layout(layout))
                 .unwrap_or_default()
         } else {
@@ -1004,23 +985,21 @@ impl<W: LayoutElement> Workspace<W> {
         if self.split_fullscreen_floating(layout) {
             return;
         }
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.split_active_floating(layout);
         } else {
             self.tiling.split_focused(layout);
             // `workspace_split` moves seat focus from the workspace to the new
-            // container (sway/sway/tree/workspace.c:1071-1076), so the
-            // workspace-focused floating state no longer applies.
-            if self.floating_is_active == FloatingActive::NoButRaised
-                && !self.tiling.root_is_focused()
-            {
-                self.floating_is_active = FloatingActive::No;
+            // container (sway/sway/tree/workspace.c:1071-1076), so stop
+            // keeping floaters raised when focus leaves the workspace.
+            if !self.tiling.root_is_focused() {
+                self.layer_focus.select_tiling();
             }
         }
     }
 
-    pub fn flatten_focused_parent(&mut self) -> Option<Vec<(NodeId, NodeId)>> {
-        if self.floating_is_active.get() {
+    pub fn flatten_focused_parent(&mut self) -> Option<NodeRemap> {
+        if self.floating_is_active() {
             return self.floating.flatten_focused_tree_node();
         }
         self.tiling
@@ -1031,8 +1010,8 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn toggle_focused_layout(
         &mut self,
         toggle: &swayward_ipc::command::LayoutToggle,
-    ) -> Vec<(NodeId, NodeId)> {
-        if self.floating_is_active.get() {
+    ) -> NodeRemap {
+        if self.floating_is_active() {
             self.in_floating_tree_refreshing_representation(|tree| {
                 tree.toggle_focused_layout(toggle)
             })
@@ -1042,8 +1021,8 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
-    pub fn restore_focused_split_layout(&mut self) -> Option<Vec<(NodeId, NodeId)>> {
-        if self.floating_is_active.get() {
+    pub fn restore_focused_split_layout(&mut self) -> Option<NodeRemap> {
+        if self.floating_is_active() {
             self.in_floating_tree_refreshing_representation(
                 crate::layout::tiling_tree::TilingTree::restore_focused_split_layout,
             )
@@ -1053,8 +1032,8 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
-    pub fn toggle_focused_layout_split(&mut self) -> Vec<(NodeId, NodeId)> {
-        if self.floating_is_active.get() {
+    pub fn toggle_focused_layout_split(&mut self) -> NodeRemap {
+        if self.floating_is_active() {
             self.in_floating_tree_refreshing_representation(
                 crate::layout::tiling_tree::TilingTree::toggle_focused_layout_split,
             )
@@ -1070,7 +1049,7 @@ impl<W: LayoutElement> Workspace<W> {
     /// view leaves fullscreen back into the floating layer, is wrapped there, and the new
     /// floating root takes the mode. Returns false when the focus is not such a view.
     fn split_fullscreen_floating(&mut self, layout: crate::layout::tiling_tree::Layout) -> bool {
-        if self.floating_is_active.get() || !self.active_floating_is_fullscreen() {
+        if self.floating_is_active() || !self.active_floating_is_fullscreen() {
             return false;
         }
         let Some(window) = self.tiling.active_window().map(|w| w.id().clone()) else {
@@ -1086,7 +1065,7 @@ impl<W: LayoutElement> Workspace<W> {
             return true;
         }
         self.tiling.keep_unarranged_for_floating_fullscreen(hidden);
-        self.floating_is_active = FloatingActive::Yes;
+        self.layer_focus.select_floating();
         self.split_active_floating(layout);
         if let Some(root) = self.floating.tree_root_for_window(&window) {
             if let Some(tree) = self.floating.tree_mut(root) {
@@ -1100,7 +1079,7 @@ impl<W: LayoutElement> Workspace<W> {
     /// the workspace layout (sway/tree/container.c:1353-1361, sway/commands/split.c:64-71).
     pub fn toggle_focused_split(&mut self) {
         use crate::layout::tiling_tree::Layout;
-        if self.active_floating_is_fullscreen() && !self.floating_is_active.get() {
+        if self.active_floating_is_fullscreen() && !self.floating_is_active() {
             let layout = if self.tiling.root_layout() == Some(Layout::SplitV) {
                 Layout::SplitH
             } else {
@@ -1109,7 +1088,7 @@ impl<W: LayoutElement> Workspace<W> {
             self.split_fullscreen_floating(layout);
             return;
         }
-        if !self.floating_is_active.get() {
+        if !self.floating_is_active() {
             self.tiling.toggle_focused_split();
             return;
         }
@@ -1175,7 +1154,7 @@ impl<W: LayoutElement> Workspace<W> {
         &mut self,
         window: Option<&W::Id>,
         node: Option<NodeId>,
-    ) -> Option<Vec<(NodeId, NodeId)>> {
+    ) -> Option<NodeRemap> {
         let node = match (node, window) {
             (Some(node), _) => node,
             (None, Some(window)) => {
@@ -1209,7 +1188,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn set_focused_display(&mut self, display: ColumnDisplay) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         // niri's column display maps onto the parent split: tabbed, or a vertical stack.
@@ -1222,7 +1201,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn set_focused_width(&mut self, change: SizeChange) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating
                 .set_window_width(None, change, true, self.view_size.to_i32_round());
         } else {
@@ -1260,17 +1239,15 @@ impl<W: LayoutElement> Workspace<W> {
         edge: ResizeEdge,
         change: SizeChange,
     ) -> Option<bool> {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
-            Some(self.floating.resize_window_edge(window, edge, change))
+        Some(if self.targets_floating(window) {
+            self.floating.resize_window_edge(window, edge, change)
         } else {
-            Some(self.tiling.resize_window_edge(window, edge, change))
-        }
+            self.tiling.resize_window_edge(window, edge, change)
+        })
     }
 
     pub fn expand_focused_to_available_width(&mut self) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             return;
         }
         self.tiling.toggle_full_width();
@@ -1283,15 +1260,13 @@ impl<W: LayoutElement> Workspace<W> {
     /// (`seat_set_workspace_focus`, sway/sway/input/seat.c:1209-1221), whether the floater
     /// sits in the floating space or, fullscreen, in the tiling tree.
     pub(in crate::layout) fn focus_workspace_itself(&mut self) {
-        if self.tiling.is_empty() {
-            self.floating_is_active = if self.floating.is_empty() {
-                FloatingActive::No
-            } else {
-                FloatingActive::NoButRaised
-            };
-        } else {
-            self.floating_is_active = FloatingActive::No;
+        if !self.tiling.is_empty() {
+            self.layer_focus.select_tiling();
             self.tiling.focus_root_keeping_history();
+        } else if !self.floating.is_empty() {
+            self.layer_focus.select_tiling_with_floaters_raised();
+        } else {
+            self.layer_focus.select_tiling();
         }
     }
 
@@ -1310,7 +1285,7 @@ impl<W: LayoutElement> Workspace<W> {
         }
         // Only the focused child takes the tiling focus with it; a criteria
         // match elsewhere leaves the seat focus alone.
-        let focused = self.floating_is_active.get()
+        let focused = self.floating_is_active()
             && self.floating.active_window().map(|active| active.id()) == Some(window);
         let stamp = self
             .floating
@@ -1327,7 +1302,7 @@ impl<W: LayoutElement> Workspace<W> {
         self.tiling
             .add_tile_with_activation(tile, InsertTarget::Focused, focused);
         if focused {
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         }
         true
     }
@@ -1349,13 +1324,13 @@ impl<W: LayoutElement> Workspace<W> {
         if !self.tiling.contains(node) {
             return None;
         }
-        let floating_was_active = self.floating_is_active;
+        let previous_focus = self.layer_focus;
         let floating_focus = self
             .floating
             .active_window()
             .map(|window| window.id().clone());
         let tiling_focus = self.tiling.focus();
-        let focus = (!floating_was_active.get())
+        let focus = (!previous_focus.is_floating())
             .then_some(tiling_focus)
             .flatten();
         let focus_in_moved = focus.is_some_and(|focus| self.tiling.contains_node(node, focus));
@@ -1381,12 +1356,12 @@ impl<W: LayoutElement> Workspace<W> {
 
         if let Some(sibling) = sibling_focus {
             self.tiling.set_focus(sibling);
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         } else if focus_in_moved {
             if let StackSlot::Window(window) = &moved {
                 self.floating.activate_window_without_raising(window);
             }
-            self.floating_is_active = FloatingActive::Yes;
+            self.layer_focus.select_floating();
         } else {
             if let Some(focus) = tiling_focus.filter(|focus| self.tiling.contains(*focus)) {
                 self.tiling.set_focus(focus);
@@ -1394,11 +1369,11 @@ impl<W: LayoutElement> Workspace<W> {
             if let Some(window) = floating_focus {
                 self.floating.activate_window_without_raising(&window);
             }
-            self.floating_is_active = if self.tiling.is_empty() {
-                FloatingActive::Yes
+            if self.tiling.is_empty() {
+                self.layer_focus.select_floating();
             } else {
-                floating_was_active
-            };
+                self.layer_focus.restore(previous_focus);
+            }
         }
         Some(moved)
     }
@@ -1471,58 +1446,65 @@ impl<W: LayoutElement> Workspace<W> {
         }
         let wrapper = self.tiling.wrap_workspace_children_for_floating()?;
         self.tiling.set_focus(wrapper);
-        self.floating_is_active = FloatingActive::No;
+        self.layer_focus.select_tiling();
         Some(wrapper)
     }
 
     pub fn set_container_floating(&mut self, node: NodeId, floating: bool) -> Option<NodeId> {
+        // `cmd_floating` walks up to the floating root, so a command aimed at a container
+        // inside a floating group acts on the group (sway/commands/floating.c:40-46).
         if let Some(root) = self.floating.tree_root_for_node(node) {
             if floating {
                 return Some(root);
             }
-            // Returning a focused container to tiling leaves the seat focus on it
-            // (`container_set_floating`, sway/tree/container.c:976-1011).
-            // That holds for a focused container or view below the root too, such as the
-            // group a `split` wrapped in a new floating container: `cmd_floating` walks up
-            // to the root (sway/commands/floating.c:40-46) and `set_focus` is false, so the
-            // seat focus stays where it was.
-            let focused_container = self
-                .floating
-                .focused_tree_node()
-                .filter(|_| self.floating_is_active.get())
-                .filter(|focused| self.floating.tree_root_for_node(*focused) == Some(root));
-            let subtree = self.floating.remove_tree(root)?;
-            if let Some(output) = &self.output {
-                subtree.for_each_window(|window| window.output_enter(output));
-            }
-            let hidden = if subtree.has_fullscreen() {
-                self.disable_fullscreen();
-                self.tiling.take_floating_fullscreen()
-            } else {
-                None
-            };
-            self.floating_is_active = FloatingActive::No;
-            let (root, remapped) = self.tiling.attach_unfloated_subtree(subtree);
-            if let Some(hidden) = hidden {
-                self.tiling.restore_hidden_under_fullscreen(hidden);
-            }
-            if let Some(focused) = focused_container {
-                let focused = remapped
-                    .iter()
-                    .find_map(|(old, new)| (*old == focused).then_some(*new))
-                    .unwrap_or(focused);
-                self.tiling.set_focus(focused);
-            }
-            if self.floating.is_empty() {
-                self.floating_is_active = FloatingActive::No;
-            }
-            return Some(root);
+            return self.unfloat_tree(root);
         }
         if !floating {
             return self.tiling.contains(node).then_some(node);
         }
+        self.float_tiling_subtree(node)
+    }
+
+    /// Returns the floating group rooted at `root` to the tiling tree.
+    fn unfloat_tree(&mut self, root: NodeId) -> Option<NodeId> {
+        // Returning a focused container to tiling leaves the seat focus on it
+        // (`container_set_floating`, sway/tree/container.c:976-1011).
+        // That holds for a focused container or view below the root too, such as the
+        // group a `split` wrapped in a new floating container: `set_focus` is false, so
+        // the seat focus stays where it was.
+        let focused_container = self
+            .floating
+            .focused_tree_node()
+            .filter(|_| self.floating_is_active())
+            .filter(|focused| self.floating.tree_root_for_node(*focused) == Some(root));
+        let subtree = self.floating.remove_tree(root)?;
+        self.subtree_output_enter(&subtree);
+        let hidden = if subtree.has_fullscreen() {
+            self.disable_fullscreen();
+            self.tiling.take_floating_fullscreen()
+        } else {
+            None
+        };
+        self.layer_focus.select_tiling();
+        let (root, remapped) = self.tiling.attach_unfloated_subtree(subtree);
+        if let Some(hidden) = hidden {
+            self.tiling.restore_hidden_under_fullscreen(hidden);
+        }
+        if let Some(focused) = focused_container {
+            let focused = remapped
+                .iter()
+                .find_map(|(old, new)| (*old == focused).then_some(*new))
+                .unwrap_or(focused);
+            self.tiling.set_focus(focused);
+        }
+        Some(root)
+    }
+
+    /// Floats the tiled container at `node`, as a new floating group centred in the
+    /// working area.
+    fn float_tiling_subtree(&mut self, node: NodeId) -> Option<NodeId> {
         let whole_workspace = self.tiling.is_root(node);
-        let focused = !self.floating_is_active.get() && self.tiling.focus() == Some(node);
+        let focused = !self.floating_is_active() && self.tiling.focus() == Some(node);
         let (subtree, old_parent) = self.detach_tiling_subtree(node)?;
         self.tiling.finish_subtree_detach(old_parent);
         // Floating the focused container raises its old parent to the tiling
@@ -1539,22 +1521,29 @@ impl<W: LayoutElement> Workspace<W> {
             self.tiling
                 .set_empty_layout(crate::layout::tiling_tree::Layout::SplitH);
         }
-        let size = Size::from((
-            self.working_area.size.w * 0.5,
-            self.working_area.size.h * 0.75,
-        ));
-        let rect = Rectangle::new(
-            self.working_area.loc
-                + (self.working_area.size.to_point() - size.to_point()).downscale(2.),
-            size,
-        );
-        let (root, remapped) = self.floating.add_tree(subtree, rect);
+        let (root, remapped) = self
+            .floating
+            .add_tree(subtree, self.default_floating_rect());
         debug_assert!(remapped.is_empty());
         // Floating a container detaches it, which clears
         // `root->fullscreen_global` for good (sway/tree/container.c:941-975
         // and 1440-1446).
         self.floating.orphan_tree_global_fullscreen(root);
-        self.floating_is_active = FloatingActive::Yes;
+        self.layer_focus.select_floating();
         Some(root)
+    }
+
+    /// The box a newly floated container gets: half the working area wide, three quarters
+    /// of it tall, centred in it.
+    fn default_floating_rect(&self) -> Rectangle<f64, Logical> {
+        let size = Size::from((
+            self.working_area.size.w * 0.5,
+            self.working_area.size.h * 0.75,
+        ));
+        Rectangle::new(
+            self.working_area.loc
+                + (self.working_area.size.to_point() - size.to_point()).downscale(2.),
+            size,
+        )
     }
 }

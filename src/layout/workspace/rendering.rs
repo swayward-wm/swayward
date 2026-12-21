@@ -71,9 +71,6 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn is_floating_visible(&self) -> bool {
         // If focus is on a fullscreen tiled window, hide the floating windows.
-        matches!(
-            self.floating_is_active,
-            FloatingActive::Yes | FloatingActive::NoButRaised
-        ) || !self.render_above_top_layer()
+        self.layer_focus.floaters_are_raised() || !self.render_above_top_layer()
     }
 }

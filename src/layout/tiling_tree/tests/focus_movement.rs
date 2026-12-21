@@ -51,8 +51,7 @@ fn directional_focus_defers_the_innermost_wrap_while_walking_ancestors() {
             parent: Some(tree.root),
             value: TreeNode::Split {
                 layout: Layout::SplitH,
-                children: vec![first, focused],
-                percents: vec![0.5, 0.5],
+                children: SplitChildren::from_shares([(first, 0.5), (focused, 0.5)]),
                 meta: SplitMeta::default(),
             },
         });
@@ -61,12 +60,14 @@ fn directional_focus_defers_the_innermost_wrap_while_walking_ancestors() {
         tree.nodes.get_mut(&outer).unwrap().parent = Some(tree.root);
         tree.nodes.get_mut(&tree.root).unwrap().value = TreeNode::Split {
             layout: Layout::SplitH,
-            children: if inner_first {
-                vec![inner, outer]
-            } else {
-                vec![outer, inner]
-            },
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares(
+                (if inner_first {
+                    [inner, outer]
+                } else {
+                    [outer, inner]
+                })
+                .map(|child| (child, 0.5)),
+            ),
             meta: SplitMeta::default(),
         };
         tree.set_focus(focused);
@@ -147,7 +148,7 @@ fn parent_and_child_focus_walk_the_tree_and_layout_the_selected_parent() {
             layout: Layout::Tabbed,
             children,
             ..
-        } if children == &[first, nested]
+        } if children.as_slice() == [first, nested]
     ));
     assert!(matches!(
         t.nodes[&nested].value,
@@ -234,7 +235,7 @@ fn layout_toggle_with_a_workspace_parent_wraps_the_children() {
             layout: Layout::SplitV,
             children,
             ..
-        } if children == &[first, second]
+        } if children.as_slice() == [first, second]
     ));
     assert_eq!(t.focus(), Some(second));
     t.check_invariants();
@@ -329,8 +330,7 @@ fn layout_toggle_targets_the_parent_and_flattens_one_singleton_ancestor() {
         parent: None,
         value: TreeNode::Split {
             layout: Layout::SplitV,
-            children: vec![first, second],
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares([(first, 0.5), (second, 0.5)]),
             meta: SplitMeta::default(),
         },
     });
@@ -338,8 +338,7 @@ fn layout_toggle_targets_the_parent_and_flattens_one_singleton_ancestor() {
         parent: None,
         value: TreeNode::Split {
             layout: Layout::Stacked,
-            children: vec![focused],
-            percents: vec![1.],
+            children: SplitChildren::new([focused]),
             meta: SplitMeta::default(),
         },
     });
@@ -347,8 +346,7 @@ fn layout_toggle_targets_the_parent_and_flattens_one_singleton_ancestor() {
         parent: Some(t.root),
         value: TreeNode::Split {
             layout: Layout::SplitV,
-            children: vec![parent],
-            percents: vec![1.],
+            children: SplitChildren::new([parent]),
             meta: SplitMeta::default(),
         },
     });
@@ -358,8 +356,7 @@ fn layout_toggle_targets_the_parent_and_flattens_one_singleton_ancestor() {
     t.nodes.get_mut(&parent).unwrap().parent = Some(grandparent);
     t.nodes.get_mut(&t.root).unwrap().value = TreeNode::Split {
         layout: Layout::SplitV,
-        children: vec![grandparent],
-        percents: vec![1.],
+        children: SplitChildren::new([grandparent]),
         meta: SplitMeta::default(),
     };
     t.set_focus(focused);
@@ -436,8 +433,7 @@ fn collapse_squashes_redundant_perpendicular_singleton_pairs() {
             parent: None,
             value: TreeNode::Split {
                 layout: child_layout,
-                children: vec![first, second],
-                percents: vec![0.5, 0.5],
+                children: SplitChildren::from_shares([(first, 0.5), (second, 0.5)]),
                 meta: SplitMeta::default(),
             },
         });
@@ -445,8 +441,7 @@ fn collapse_squashes_redundant_perpendicular_singleton_pairs() {
             parent: Some(t.root),
             value: TreeNode::Split {
                 layout: container_layout,
-                children: vec![child],
-                percents: vec![1.],
+                children: SplitChildren::new([child]),
                 meta: SplitMeta::default(),
             },
         });
@@ -455,8 +450,7 @@ fn collapse_squashes_redundant_perpendicular_singleton_pairs() {
         t.nodes.get_mut(&child).unwrap().parent = Some(container);
         t.nodes.get_mut(&t.root).unwrap().value = TreeNode::Split {
             layout: grandparent_layout,
-            children: vec![container],
-            percents: vec![1.],
+            children: SplitChildren::new([container]),
             meta: SplitMeta::default(),
         };
 
@@ -546,8 +540,7 @@ fn split_descendant_of_stacked_container_has_no_inner_gap() {
         parent: Some(t.root),
         value: TreeNode::Split {
             layout: Layout::SplitH,
-            children: vec![first, second],
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares([(first, 0.5), (second, 0.5)]),
             meta: SplitMeta::default(),
         },
     });
@@ -555,8 +548,7 @@ fn split_descendant_of_stacked_container_has_no_inner_gap() {
     t.nodes.get_mut(&second).unwrap().parent = Some(split);
     t.nodes.get_mut(&t.root).unwrap().value = TreeNode::Split {
         layout: Layout::Stacked,
-        children: vec![split],
-        percents: vec![1.],
+        children: SplitChildren::new([split]),
         meta: SplitMeta::default(),
     };
 
@@ -573,8 +565,7 @@ fn deeply_nested_split_descendant_of_stacked_container_has_no_inner_gap() {
         parent: None,
         value: TreeNode::Split {
             layout: Layout::SplitH,
-            children: vec![first, second],
-            percents: vec![0.5, 0.5],
+            children: SplitChildren::from_shares([(first, 0.5), (second, 0.5)]),
             meta: SplitMeta::default(),
         },
     });
@@ -582,8 +573,7 @@ fn deeply_nested_split_descendant_of_stacked_container_has_no_inner_gap() {
         parent: Some(t.root),
         value: TreeNode::Split {
             layout: Layout::SplitV,
-            children: vec![split],
-            percents: vec![1.],
+            children: SplitChildren::new([split]),
             meta: SplitMeta::default(),
         },
     });
@@ -592,8 +582,7 @@ fn deeply_nested_split_descendant_of_stacked_container_has_no_inner_gap() {
     t.nodes.get_mut(&split).unwrap().parent = Some(middle);
     t.nodes.get_mut(&t.root).unwrap().value = TreeNode::Split {
         layout: Layout::Stacked,
-        children: vec![middle],
-        percents: vec![1.],
+        children: SplitChildren::new([middle]),
         meta: SplitMeta::default(),
     };
 
@@ -617,8 +606,7 @@ fn inner_gaps_shrink_and_floor_on_both_split_axes() {
     let second = vertical.add_tile(tile(2, vertical.view_size()), InsertTarget::Focused);
     vertical.nodes.get_mut(&vertical.root).unwrap().value = TreeNode::Split {
         layout: Layout::SplitV,
-        children: vec![first, second],
-        percents: vec![0.5, 0.5],
+        children: SplitChildren::from_shares([(first, 0.5), (second, 0.5)]),
         meta: SplitMeta::default(),
     };
     let geometry = vertical.compute_geometry();
@@ -679,7 +667,7 @@ fn layout_on_a_focused_stacked_workspace_sets_its_layout() {
             layout: Layout::SplitH,
             children,
             ..
-        } if children == &[only]
+        } if children.as_slice() == [only]
     ));
     t.check_invariants();
 }

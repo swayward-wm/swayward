@@ -2,42 +2,33 @@ use super::*;
 
 impl<W: LayoutElement> FloatingLayout<W> {
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
-        if let Some((idx, node)) = self.tree_entry_for_window(&window) {
-            // A view inside a group is not floating, so its border drag is a tiled resize
-            // among its siblings (sway/input/seatop_default.c:396-411,
-            // sway/input/seatop_resize_tiling.c:106-149). A view that is itself the group
-            // root is the floating container; `Layout::interactive_resize_begin` sends it to
-            // `tree_root_resize_begin` with the output layout box.
-            if self.tree_entries[idx].root == node {
-                return false;
-            }
-            return self.tree_entries[idx]
-                .tree
-                .interactive_resize_begin(window, edges);
-        }
-
         if self.interactive_resize.is_some() {
             return false;
         }
-
-        let Some(tile) = self
-            .entries
-            .iter_mut()
-            .map(|entry| &mut entry.tile)
-            .find(|tile| tile.window().id() == &window)
-        else {
-            return false;
-        };
-
-        let original_window_size = tile.window_size();
-
-        let resize = InteractiveResize {
-            window,
-            original_window_size,
-            data: InteractiveResizeData { edges },
+        let resize = match self.target_for_window(&window) {
+            Some(FloatingTarget::Standalone(index)) => {
+                let original_window_size = self.standalone(index).tile.window_size();
+                FloatingResize::Standalone(InteractiveResize {
+                    window,
+                    original_window_size,
+                    data: InteractiveResizeData { edges },
+                })
+            }
+            Some(FloatingTarget::GroupChild { group, .. }) => {
+                // A child resizes against siblings like a tiled view.
+                if !self
+                    .group_mut(group)
+                    .tree
+                    .interactive_resize_begin(window.clone(), edges)
+                {
+                    return false;
+                }
+                FloatingResize::GroupChild(window)
+            }
+            // A view that is itself a group root uses tree_root_resize_begin.
+            Some(FloatingTarget::GroupRoot(_)) | None => return false,
         };
         self.interactive_resize = Some(resize);
-
         true
     }
 
@@ -63,13 +54,14 @@ impl<W: LayoutElement> FloatingLayout<W> {
         } else {
             edges
         };
-        self.tree_resize = Some(TreeResize {
+        self.interactive_resize_end(None);
+        self.interactive_resize = Some(FloatingResize::GroupRoot(TreeResize {
             window,
             root,
             edges,
             original,
             automatic_maximum,
-        });
+        }));
         true
     }
 
@@ -79,11 +71,11 @@ impl<W: LayoutElement> FloatingLayout<W> {
     /// it. The resident tree then rearranges the children at their split ratios, as
     /// `arrange_container` does (sway/tree/arrange.c:249-262).
     fn tree_root_resize_update(&mut self, delta: Point<f64, Logical>) -> bool {
-        let Some(resize) = &self.tree_resize else {
+        let Some(FloatingResize::GroupRoot(resize)) = &self.interactive_resize else {
             return false;
         };
         let Some(current) = self.tree_rect(resize.root) else {
-            self.tree_resize = None;
+            self.interactive_resize_end(None);
             return false;
         };
         let edges = resize.edges;
@@ -142,7 +134,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
             Size::from((step(width, current.size.w), step(height, current.size.h))),
         );
         if rect != current {
-            self.move_tree(root, rect);
+            self.resize_tree(root, rect);
         }
         true
     }
@@ -152,24 +144,22 @@ impl<W: LayoutElement> FloatingLayout<W> {
         window: &W::Id,
         delta: Point<f64, Logical>,
     ) -> bool {
-        if self
-            .tree_resize
+        let Some(resize) = self
+            .interactive_resize
             .as_ref()
-            .is_some_and(|resize| &resize.window == window)
-        {
-            return self.tree_root_resize_update(delta);
-        }
-        if let Some(entry) = self.tree_entry_with_window_mut(window) {
-            return entry.tree.interactive_resize_update(window, delta);
-        }
-
-        let Some(resize) = &self.interactive_resize else {
+            .filter(|resize| resize.window() == window)
+        else {
             return false;
         };
-
-        if window != &resize.window {
-            return false;
-        }
+        let resize = match resize {
+            FloatingResize::GroupRoot(_) => return self.tree_root_resize_update(delta),
+            FloatingResize::GroupChild(_) => {
+                return self
+                    .tree_entry_with_window_mut(window)
+                    .is_some_and(|entry| entry.tree.interactive_resize_update(window, delta));
+            }
+            FloatingResize::Standalone(resize) => resize,
+        };
 
         let original_window_size = resize.original_window_size;
         let edges = resize.data.edges;
@@ -210,38 +200,30 @@ impl<W: LayoutElement> FloatingLayout<W> {
     pub fn interactive_resize_end(&mut self, window: Option<&W::Id>) {
         if let Some(window) = window {
             if self
-                .tree_resize
+                .interactive_resize
                 .as_ref()
-                .is_some_and(|resize| &resize.window == window)
+                .is_none_or(|resize| resize.window() != window)
             {
-                self.tree_resize = None;
-                return;
-            }
-            if let Some(entry) = self.tree_entry_with_window_mut(window) {
-                entry.tree.interactive_resize_end(Some(window));
                 return;
             }
         }
-
-        let Some(resize) = &self.interactive_resize else {
-            return;
-        };
-
-        if let Some(window) = window {
-            if window != &resize.window {
-                return;
+        if let Some(FloatingResize::GroupChild(window)) = self.interactive_resize.take() {
+            if let Some(entry) = self.tree_entry_with_window_mut(&window) {
+                entry.tree.interactive_resize_end(Some(&window));
             }
         }
-
-        self.interactive_resize = None;
     }
 
     pub fn refresh(&mut self, is_active: bool, is_focused: bool) {
-        for entry in &mut self.tree_entries {
+        for entry in self.groups_mut() {
             entry.tree.refresh_floating(is_active, is_focused);
         }
         let active = self.active_window_id.clone();
-        for entry in &mut self.entries {
+        for entry in self
+            .roots
+            .iter_mut()
+            .filter_map(FloatingRoot::as_window_mut)
+        {
             let win = entry.tile.window_mut();
 
             win.set_active_in_column(true);
@@ -257,8 +239,12 @@ impl<W: LayoutElement> FloatingLayout<W> {
             let resize_data = self
                 .interactive_resize
                 .as_ref()
-                .filter(|resize| &resize.window == win.id())
-                .map(|resize| resize.data);
+                .and_then(|resize| match resize {
+                    FloatingResize::Standalone(resize) if &resize.window == win.id() => {
+                        Some(resize.data)
+                    }
+                    _ => None,
+                });
             win.set_interactive_resize(resize_data);
 
             // Sway never sends configure bounds (sway/sway/desktop/xdg_shell.c:305), so a
@@ -308,7 +294,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         // Moves up to this logical pixel distance are not animated.
         const ANIMATION_THRESHOLD_SQ: f64 = 10. * 10.;
 
-        let entry = &mut self.entries[idx];
+        let entry = self.standalone_mut(idx);
         let tile = &mut entry.tile;
         let data = &mut entry.data;
 
@@ -360,19 +346,22 @@ impl<W: LayoutElement> FloatingLayout<W> {
         old_area: Option<Rectangle<f64, Logical>>,
     ) {
         let Some(old_area) = old_area.filter(|area| area.size.w > 0. && area.size.h > 0.) else {
-            tile.floating_pos = None;
+            tile.layers.floating_pos = None;
             return;
         };
-        let Some(pos) = tile.floating_pos else {
+        let Some(pos) = tile.layers.floating_pos else {
             return;
         };
         let old_rect = Rectangle::new(Data::scale_by_working_area(old_area, pos), tile.tile_size());
         let new_rect = remap_rect_center(old_rect, old_area, self.working_area);
-        tile.floating_pos = Some(self.logical_to_size_frac(new_rect.loc));
+        tile.layers.floating_pos = Some(self.logical_to_size_frac(new_rect.loc));
     }
 
     pub fn stored_or_default_tile_pos(&self, tile: &Tile<W>) -> Option<Point<f64, Logical>> {
-        let pos = tile.floating_pos.map(|pos| self.scale_by_working_area(pos));
+        let pos = tile
+            .layers
+            .floating_pos
+            .map(|pos| self.scale_by_working_area(pos));
         pos.or_else(|| {
             tile.window().rules().default_floating_position.map(|pos| {
                 let relative_to = pos.relative_to;
@@ -432,17 +421,17 @@ impl<W: LayoutElement> FloatingLayout<W> {
     pub fn verify_invariants(&self) {
         assert!(self.scale > 0.);
         assert!(self.scale.is_finite());
-        for entry in &self.tree_entries {
+        for entry in self.groups() {
             assert_eq!(entry.tree.parent_area(), entry.rect);
             assert!(
                 !entry.tree.is_empty(),
                 "floating tree entry must not be empty"
             );
-            assert!(entry.tree.contains(entry.root));
+            assert_eq!(entry.tree.resident_root(), Some(entry.root));
             entry.tree.check_invariants();
         }
         let mut node_ids = std::collections::HashSet::new();
-        for entry in &self.tree_entries {
+        for entry in self.groups() {
             for (id, _) in entry.tree.iter_depth_first() {
                 assert!(
                     node_ids.insert(id),
@@ -451,12 +440,19 @@ impl<W: LayoutElement> FloatingLayout<W> {
             }
         }
 
-        for (i, (tile, data)) in self
-            .entries
-            .iter()
-            .map(|entry| (&entry.tile, &entry.data))
-            .enumerate()
-        {
+        assert!(self
+            .roots
+            .windows(2)
+            .all(|pair| pair[0].stamp() > pair[1].stamp()));
+        let mut window_ids = Vec::new();
+        for tile in self.tiles() {
+            assert!(
+                !window_ids.contains(&tile.window().id()),
+                "a window must belong to just one root"
+            );
+            window_ids.push(tile.window().id());
+        }
+        for (tile, data) in self.standalones().map(|entry| (&entry.tile, &entry.data)) {
             use crate::layout::SizingMode;
 
             assert!(Rc::ptr_eq(&self.options, &tile.options));
@@ -465,10 +461,10 @@ impl<W: LayoutElement> FloatingLayout<W> {
             assert_eq!(self.scale, tile.scale());
             tile.verify_invariants();
 
-            if let Some(idx) = tile.floating_preset_width_idx {
+            if let Some(idx) = tile.layers.floating_preset_width_idx {
                 assert!(idx < self.options.layout.preset_column_widths.len());
             }
-            if let Some(idx) = tile.floating_preset_height_idx {
+            if let Some(idx) = tile.layers.floating_preset_height_idx {
                 assert!(idx < self.options.layout.preset_window_heights.len());
             }
 
@@ -484,26 +480,21 @@ impl<W: LayoutElement> FloatingLayout<W> {
             data2.update(tile);
             data2.update_config(self.view_size, self.working_area, data.logical_pos);
             assert_eq!(data, &data2, "tile data must be up to date");
-
-            for entry_below in &self.entries[i + 1..] {
-                assert_ne!(
-                    entry_below.tile.window().id(),
-                    tile.window().id(),
-                    "a window must belong to exactly one floating entry"
-                );
-            }
         }
 
         if let Some(id) = &self.active_window_id {
             assert!(!self.is_empty());
-            assert!(self.contains(id), "active window must be present in tiles");
+            assert!(
+                self.has_window(id),
+                "active window must be present in tiles"
+            );
         } else {
             assert!(self.is_empty());
         }
 
         if let Some(resize) = &self.interactive_resize {
             assert!(
-                self.contains(&resize.window),
+                self.has_window(resize.window()),
                 "interactive resize window must be present in tiles"
             );
         }

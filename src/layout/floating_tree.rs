@@ -60,7 +60,7 @@ fn removed_floating_tile<W: LayoutElement>(
     working_area: Rectangle<f64, Logical>,
 ) -> RemovedTile<W> {
     if let Some(size) = tile.window().expected_size() {
-        tile.floating_window_size = Some(size);
+        tile.layers.floating_window_size = Some(size);
     }
     RemovedTile {
         tile,
@@ -94,20 +94,10 @@ pub(super) fn apply_position_change(
 /// The floating layer: single-window roots and nested container roots.
 #[derive(Debug)]
 pub struct FloatingLayout<W: LayoutElement> {
-    /// Single-window root entries in top-to-bottom order.
-    entries: Vec<FloatingEntry<W>>,
+    /// Floating roots in physical stacking order, front to back.
+    roots: Vec<FloatingRoot<W>>,
 
-    /// Nested container roots, created by `floating enable` on a container.
-    tree_entries: Vec<FloatingTreeEntry<W>>,
-
-    /// Source of [`FloatingEntry::stamp`] and [`FloatingTreeEntry::stamp`].
-    ///
-    /// Sway keeps one list of floating containers whichever kind they are
-    /// (`workspace->floating`): a new one is appended and a raised one moves
-    /// to the end (sway/tree/workspace.c:961-971, container.c:1625-1637). Each
-    /// root records when it last reached the top, and [`Self::stacking`]
-    /// merges the two vectors by it, so a single window and a group stack
-    /// against each other while each vector keeps its own order.
+    /// Monotonic source of stamps exposed to IPC, including parked fullscreen views.
     next_stamp: u64,
 
     /// Id of the active window.
@@ -116,19 +106,17 @@ pub struct FloatingLayout<W: LayoutElement> {
     /// activate a window, but not bring it to the top, because that's very annoying.
     ///
     /// Removing the active window hands activation to another floating window, so this is
-    /// `Some()` while `entries` or `tree_entries` holds a window.
+    /// `Some()` while any floating root holds a window.
     active_window_id: Option<W::Id>,
 
     /// Ongoing interactive resize.
-    interactive_resize: Option<InteractiveResize<W>>,
+    interactive_resize: Option<FloatingResize<W>>,
 
-    /// Ongoing pointer resize of a floating group root.
-    tree_resize: Option<TreeResize<W>>,
-
-    /// Windows in the closing animation, each with the front-to-back index in `entries` it
-    /// closed at. Sway keeps a destroying view's saved buffer in its own scene tree, so the
-    /// closing window stays in its stack slot (`view_save_buffer`, sway/tree/view.c:1268-1287,
-    /// called from sway/desktop/transaction.c:843-846).
+    /// Windows in the closing animation, each with the front-to-back standalone slot it
+    /// closed at (group roots do not count toward that slot). Sway keeps a destroying view's saved
+    /// buffer in its own scene tree, so the closing window stays in its stack slot
+    /// (`view_save_buffer`, sway/tree/view.c:1268-1287, called from
+    /// sway/desktop/transaction.c:843-846).
     closing_windows: Vec<(usize, ClosingWindow)>,
 
     /// View size for this space.
@@ -174,16 +162,107 @@ pub enum StackSlot<I> {
     Tree(NodeId),
 }
 
+/// A root's position in the shared stack, and (for a group child) its node.
+#[derive(Debug, Clone, Copy)]
+enum FloatingTarget {
+    Standalone(usize),
+    GroupRoot(usize),
+    GroupChild { group: usize, node: NodeId },
+}
+
+impl FloatingTarget {
+    fn root_index(self) -> usize {
+        match self {
+            Self::Standalone(index) | Self::GroupRoot(index) => index,
+            Self::GroupChild { group, .. } => group,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FloatingRoot<W: LayoutElement> {
+    Window(FloatingEntry<W>),
+    Group(Box<FloatingTreeEntry<W>>),
+}
+
+impl<W: LayoutElement> FloatingRoot<W> {
+    fn as_window(&self) -> Option<&FloatingEntry<W>> {
+        match self {
+            Self::Window(entry) => Some(entry),
+            Self::Group(_) => None,
+        }
+    }
+
+    fn as_window_mut(&mut self) -> Option<&mut FloatingEntry<W>> {
+        match self {
+            Self::Window(entry) => Some(entry),
+            Self::Group(_) => None,
+        }
+    }
+
+    fn as_group(&self) -> Option<&FloatingTreeEntry<W>> {
+        match self {
+            Self::Group(entry) => Some(entry),
+            Self::Window(_) => None,
+        }
+    }
+
+    fn as_group_mut(&mut self) -> Option<&mut FloatingTreeEntry<W>> {
+        match self {
+            Self::Group(entry) => Some(entry),
+            Self::Window(_) => None,
+        }
+    }
+
+    fn stamp(&self) -> u64 {
+        match self {
+            Self::Window(entry) => entry.stamp,
+            Self::Group(entry) => entry.stamp,
+        }
+    }
+
+    fn set_stamp(&mut self, stamp: u64) {
+        match self {
+            Self::Window(entry) => entry.stamp = stamp,
+            Self::Group(entry) => entry.stamp = stamp,
+        }
+    }
+
+    fn slot(&self) -> StackSlot<W::Id> {
+        match self {
+            Self::Window(entry) => StackSlot::Window(entry.tile.window().id().clone()),
+            Self::Group(entry) => StackSlot::Tree(entry.root),
+        }
+    }
+
+    fn matches_slot(&self, slot: &StackSlot<W::Id>) -> bool {
+        match (self, slot) {
+            (Self::Window(entry), StackSlot::Window(id)) => entry.tile.window().id() == id,
+            (Self::Group(entry), StackSlot::Tree(root)) => entry.root == *root,
+            _ => false,
+        }
+    }
+}
+
 /// A single-window floating root.
 #[derive(Debug)]
 struct FloatingEntry<W: LayoutElement> {
-    tile: Tile<W>,
+    // Keep live stack slots compact; group roots should not carry space for a Tile.
+    tile: Box<Tile<W>>,
     data: Data,
     /// When this root last reached the top; see [`FloatingLayout::next_stamp`].
     stamp: u64,
     /// Lives with the entry, so raising a window keeps its titlebar buffer.
     /// Boxed so the cache keeps one address as the entry moves in the stack.
     titlebar: Box<TitlebarSlot>,
+}
+
+impl<W: LayoutElement> FloatingEntry<W> {
+    fn render_position(&self, scale: f64) -> Point<f64, Logical> {
+        (self.data.logical_pos + self.tile.render_offset())
+            .to_physical_precise_round(scale)
+            .to_logical(scale)
+    }
 }
 
 /// A nested container root resident in the floating layer.
@@ -194,7 +273,6 @@ struct FloatingTreeEntry<W: LayoutElement> {
     tree: TilingTree<W>,
     root: NodeId,
     rect: Rectangle<f64, Logical>,
-    pos: Point<f64, SizeFrac>,
     sticky: bool,
     /// Global position of the root when sway last arranged the children.
     ///
@@ -209,6 +287,58 @@ struct FloatingTreeEntry<W: LayoutElement> {
     /// (`seat_set_raw_focus`, sway/input/seat.c), and it keeps that place after the view
     /// leaves.
     entered_by_departed: Option<std::time::Duration>,
+}
+
+impl<W: LayoutElement> FloatingTreeEntry<W> {
+    fn center(&self) -> Point<f64, Logical> {
+        self.rect.loc + self.rect.size.downscale(2.)
+    }
+
+    fn translate(&mut self, position: Point<f64, Logical>) {
+        // container_floating_translate moves the children along (sway/tree/container.c:1062-1077).
+        if let Some(anchor) = &mut self.ipc_anchor {
+            *anchor += position - self.rect.loc;
+        }
+        self.rect.loc = position;
+        self.tree.set_floating_rect(self.rect);
+    }
+
+    fn resize(&mut self, rect: Rectangle<f64, Logical>) {
+        self.rect = rect;
+        // A resize arranges the container (sway/commands/resize.c:229).
+        self.ipc_anchor = None;
+        self.tree.set_floating_rect(rect);
+    }
+
+    fn replace_root(&mut self, root: NodeId) {
+        debug_assert_eq!(self.tree.resident_root(), Some(root));
+        let previous = std::mem::replace(&mut self.root, root);
+        if self.tree.contains_node(root, previous) {
+            // A split wraps the old root, leaving its sticky flag on the child.
+            self.tree.set_split_sticky(previous, self.sticky);
+            self.sticky = false;
+        } else {
+            // Flattening promotes a surviving child with its own sticky flag.
+            self.sticky = self.tree.is_split_sticky(root);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FloatingResize<W: LayoutElement> {
+    Standalone(InteractiveResize<W>),
+    GroupRoot(TreeResize<W>),
+    GroupChild(W::Id),
+}
+
+impl<W: LayoutElement> FloatingResize<W> {
+    fn window(&self) -> &W::Id {
+        match self {
+            Self::Standalone(resize) => &resize.window,
+            Self::GroupRoot(resize) => &resize.window,
+            Self::GroupChild(window) => window,
+        }
+    }
 }
 
 /// A pointer resize of a floating group root, sway's `seatop_resize_floating_event`
@@ -504,12 +634,10 @@ impl<W: LayoutElement> FloatingLayout<W> {
         options: Rc<Options>,
     ) -> Self {
         Self {
-            entries: Vec::new(),
-            tree_entries: Vec::new(),
+            roots: Vec::new(),
             next_stamp: 0,
             active_window_id: None,
             interactive_resize: None,
-            tree_resize: None,
             closing_windows: Vec::new(),
             view_size,
             working_area,
@@ -560,18 +688,17 @@ impl<W: LayoutElement> FloatingLayout<W> {
             None => rect.loc,
         };
         for (tile, data) in self
-            .entries
-            .iter_mut()
-            .map(|entry| (&mut entry.tile, &mut entry.data))
+            .standalones_mut()
+            .map(|entry| (entry.tile.as_mut(), &mut entry.data))
         {
             tile.update_config(view_size, scale, options.clone());
             data.update(tile);
             let pos = place(Rectangle::new(data.logical_pos, data.size));
             data.update_config(view_size, working_area, pos);
         }
-        for entry in &mut self.tree_entries {
+        for entry in self.groups_mut() {
+            // An output/workspace remap leaves any frozen children at their old global anchor.
             entry.rect.loc = place(entry.rect);
-            entry.pos = Data::logical_to_size_frac_in_working_area(working_area, entry.rect.loc);
             entry
                 .tree
                 .update_config(view_size, entry.rect, false, scale, options.clone());
@@ -588,19 +715,19 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn update_shaders(&mut self) {
-        for entry in &mut self.entries {
+        for entry in self.standalones_mut() {
             entry.tile.update_shaders();
         }
-        for entry in &mut self.tree_entries {
+        for entry in self.groups_mut() {
             entry.tree.update_shaders();
         }
     }
 
     pub fn advance_animations(&mut self) {
-        for entry in &mut self.entries {
+        for entry in self.standalones_mut() {
             entry.tile.advance_animations();
         }
-        for entry in &mut self.tree_entries {
+        for entry in self.groups_mut() {
             entry.tree.advance_animations();
         }
 
@@ -611,23 +738,19 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn are_animations_ongoing(&self) -> bool {
-        self.entries
-            .iter()
+        self.standalones()
             .any(|entry| entry.tile.are_animations_ongoing())
             || self
-                .tree_entries
-                .iter()
+                .groups()
                 .any(|entry| entry.tree.are_animations_ongoing())
             || !self.closing_windows.is_empty()
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
-        self.entries
-            .iter()
+        self.standalones()
             .any(|entry| entry.tile.are_transitions_ongoing())
             || self
-                .tree_entries
-                .iter()
+                .groups()
                 .any(|entry| entry.tree.are_transitions_ongoing())
             || !self.closing_windows.is_empty()
     }
@@ -641,7 +764,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
     ) {
         let active = self.active_window_id.clone();
         let active_root = self.active_tree_entry().map(|entry| entry.root);
-        for entry in &mut self.tree_entries {
+        for entry in self.groups_mut() {
             entry.tree.set_all_focused(workspace_focused);
             let entry_active = is_active && (workspace_focused || Some(entry.root) == active_root);
             entry.tree.update_render_elements(entry_active, layer);
@@ -669,55 +792,53 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn tiles(&self) -> impl Iterator<Item = &Tile<W>> + '_ {
-        self.entries.iter().map(|entry| &entry.tile).chain(
-            self.tree_entries
-                .iter()
-                .flat_map(|entry| entry.tree.tiles()),
-        )
+        self.roots.iter().flat_map(|root| {
+            let (tile, tree) = match root {
+                FloatingRoot::Window(entry) => (Some(entry.tile.as_ref()), None),
+                FloatingRoot::Group(entry) => (None, Some(&entry.tree)),
+            };
+            tile.into_iter()
+                .chain(tree.into_iter().flat_map(TilingTree::tiles))
+        })
     }
 
     pub fn tiles_mut(&mut self) -> impl Iterator<Item = &mut Tile<W>> + '_ {
-        self.entries.iter_mut().map(|entry| &mut entry.tile).chain(
-            self.tree_entries
-                .iter_mut()
-                .flat_map(|entry| entry.tree.tiles_mut()),
-        )
+        self.roots.iter_mut().flat_map(|root| {
+            let (tile, tree) = match root {
+                FloatingRoot::Window(entry) => (Some(entry.tile.as_mut()), None),
+                FloatingRoot::Group(entry) => (None, Some(&mut entry.tree)),
+            };
+            tile.into_iter()
+                .chain(tree.into_iter().flat_map(TilingTree::tiles_mut))
+        })
     }
 
     /// Each single-window entry's window and the address of its titlebar
     /// cache, in stacking order.
     #[cfg(test)]
     pub(super) fn titlebar_slots(&self) -> Vec<(W::Id, *const TitlebarSlot)> {
-        self.entries
-            .iter()
+        self.standalones()
             .map(|entry| (entry.tile.window().id().clone(), &raw const *entry.titlebar))
             .collect()
     }
 
     pub fn tiles_with_offsets(&self) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>)> + '_ {
-        self.entries
-            .iter()
-            .map(|entry| (&entry.tile, entry.data.logical_pos))
+        self.standalones()
+            .map(|entry| (entry.tile.as_ref(), entry.data.logical_pos))
     }
 
     pub fn tiles_with_offsets_mut(
         &mut self,
     ) -> impl Iterator<Item = (&mut Tile<W>, Point<f64, Logical>)> + '_ {
-        self.entries
-            .iter_mut()
-            .map(|entry| (&mut entry.tile, entry.data.logical_pos))
+        self.standalones_mut()
+            .map(|entry| (entry.tile.as_mut(), entry.data.logical_pos))
     }
 
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>)> {
-        let scale = self.scale;
-        self.tiles_with_offsets().map(move |(tile, offset)| {
-            let pos = offset + tile.render_offset();
-            // Round to physical pixels.
-            let pos = pos.to_physical_precise_round(scale).to_logical(scale);
-            (tile, pos)
-        })
+        self.standalones()
+            .map(move |entry| (entry.tile.as_ref(), entry.render_position(self.scale)))
     }
 
     pub fn tiles_with_render_positions_mut(
@@ -806,30 +927,18 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, super::HitType)> {
-        let positions = self.tiles_with_render_positions().collect::<Vec<_>>();
-        for slot in self.stacking() {
-            let (tile, tile_pos) = match slot {
-                StackSlot::Tree(root) => {
-                    let hit = self
-                        .tree_entries
-                        .iter()
-                        .find(|entry| entry.root == root)
-                        .and_then(|entry| entry.tree.window_under(pos));
-                    if hit.is_some() {
-                        return hit;
+        for (_, root) in self.stacked_roots() {
+            let entry = match root {
+                FloatingRoot::Group(entry) => {
+                    if let Some(hit) = entry.tree.window_under(pos) {
+                        return Some(hit);
                     }
                     continue;
                 }
-                StackSlot::Window(window) => {
-                    let Some(&(tile, tile_pos)) = positions
-                        .iter()
-                        .find(|(tile, _)| tile.window().id() == &window)
-                    else {
-                        continue;
-                    };
-                    (tile, tile_pos)
-                }
+                FloatingRoot::Window(entry) => entry,
             };
+            let tile = &entry.tile;
+            let tile_pos = entry.render_position(self.scale);
             if self
                 .titlebar_rect(tile, tile_pos, tile.animated_tile_size().w)
                 .is_some_and(|rect| rect.contains(pos))
@@ -850,8 +959,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
 
     pub fn popup_target_rect(&self, id: &W::Id) -> Option<Rectangle<f64, Logical>> {
         if let Some(rect) = self
-            .tree_entries
-            .iter()
+            .groups()
             .find_map(|entry| entry.tree.popup_target_rect(id))
         {
             return Some(rect);
@@ -870,33 +978,106 @@ impl<W: LayoutElement> FloatingLayout<W> {
         None
     }
 
+    fn stacked_roots(&self) -> impl DoubleEndedIterator<Item = (usize, &FloatingRoot<W>)> {
+        self.roots.iter().enumerate()
+    }
+
+    fn standalones(&self) -> impl Iterator<Item = &FloatingEntry<W>> {
+        self.roots.iter().filter_map(FloatingRoot::as_window)
+    }
+
+    fn standalones_mut(&mut self) -> impl Iterator<Item = &mut FloatingEntry<W>> {
+        self.roots
+            .iter_mut()
+            .filter_map(FloatingRoot::as_window_mut)
+    }
+
+    fn groups(&self) -> impl Iterator<Item = &FloatingTreeEntry<W>> {
+        self.roots.iter().filter_map(FloatingRoot::as_group)
+    }
+
+    fn groups_mut(&mut self) -> impl Iterator<Item = &mut FloatingTreeEntry<W>> {
+        self.roots.iter_mut().filter_map(FloatingRoot::as_group_mut)
+    }
+
+    fn standalone(&self, index: usize) -> &FloatingEntry<W> {
+        self.roots[index].as_window().unwrap()
+    }
+
+    fn standalone_mut(&mut self, index: usize) -> &mut FloatingEntry<W> {
+        self.roots[index].as_window_mut().unwrap()
+    }
+
+    fn group(&self, index: usize) -> &FloatingTreeEntry<W> {
+        self.roots[index].as_group().unwrap()
+    }
+
+    fn group_mut(&mut self, index: usize) -> &mut FloatingTreeEntry<W> {
+        self.roots[index].as_group_mut().unwrap()
+    }
+
+    fn group_index(&self, root: NodeId) -> Option<usize> {
+        self.roots
+            .iter()
+            .position(|entry| entry.as_group().is_some_and(|entry| entry.root == root))
+    }
+
     fn idx_of(&self, id: &W::Id) -> Option<usize> {
-        self.entries
-            .iter()
-            .map(|entry| &entry.tile)
-            .position(|tile| tile.window().id() == id)
+        self.roots.iter().position(|root| {
+            root.as_window()
+                .is_some_and(|entry| entry.tile.window().id() == id)
+        })
     }
 
-    fn contains(&self, id: &W::Id) -> bool {
-        self.has_window(id)
+    fn target_for_window(&self, id: &W::Id) -> Option<FloatingTarget> {
+        self.stacked_roots().find_map(|(index, root)| match root {
+            FloatingRoot::Window(entry) if entry.tile.window().id() == id => {
+                Some(FloatingTarget::Standalone(index))
+            }
+            FloatingRoot::Window(_) => None,
+            FloatingRoot::Group(entry) => {
+                let node = entry.tree.node_for_window(id)?;
+                Some(if node == entry.root {
+                    FloatingTarget::GroupRoot(index)
+                } else {
+                    FloatingTarget::GroupChild { group: index, node }
+                })
+            }
+        })
     }
 
-    /// The index of the nested tree holding `window`, and the window's leaf node there.
+    /// Focus may be on a container even though the active view is one of its descendants.
+    fn active_target(&self) -> Option<FloatingTarget> {
+        let target = self.target_for_window(self.active_window_id.as_ref()?)?;
+        let FloatingTarget::GroupChild { group, node } = target else {
+            return Some(target);
+        };
+        let entry = self.group(group);
+        let focus = entry.tree.focus().unwrap_or(node);
+        Some(if focus == entry.root {
+            FloatingTarget::GroupRoot(group)
+        } else {
+            FloatingTarget::GroupChild { group, node: focus }
+        })
+    }
+
+    /// The stack index of the nested tree holding `window`, and its leaf there.
     fn tree_entry_for_window(&self, window: &W::Id) -> Option<(usize, NodeId)> {
-        self.tree_entries
-            .iter()
-            .enumerate()
-            .find_map(|(idx, entry)| entry.tree.node_for_window(window).map(|node| (idx, node)))
+        match self.target_for_window(window)? {
+            FloatingTarget::Standalone(_) => None,
+            FloatingTarget::GroupRoot(index) => Some((index, self.group(index).root)),
+            FloatingTarget::GroupChild { group, node } => Some((group, node)),
+        }
     }
 
     fn tree_entry_with_window(&self, window: &W::Id) -> Option<&FloatingTreeEntry<W>> {
-        let (idx, _) = self.tree_entry_for_window(window)?;
-        self.tree_entries.get(idx)
+        let (index, _) = self.tree_entry_for_window(window)?;
+        Some(self.group(index))
     }
 
     fn tree_entry_with_window_mut(&mut self, window: &W::Id) -> Option<&mut FloatingTreeEntry<W>> {
-        let (idx, _) = self.tree_entry_for_window(window)?;
-        self.tree_entries.get_mut(idx)
+        let (index, _) = self.tree_entry_for_window(window)?;
+        Some(self.group_mut(index))
     }
 
     /// The nested tree holding the active window.
@@ -906,81 +1087,64 @@ impl<W: LayoutElement> FloatingLayout<W> {
 
     fn active_tree_entry_mut(&mut self) -> Option<&mut FloatingTreeEntry<W>> {
         let (idx, _) = self.tree_entry_for_window(self.active_window_id.as_ref()?)?;
-        self.tree_entries.get_mut(idx)
+        Some(self.group_mut(idx))
     }
 
-    /// Pick the next floating focus when the active entry disappears.
-    ///
-    /// Sway asks the seat focus stack for the inactive container
-    /// (`seat_get_focus_inactive`, sway/sway/input/seat.c). Swayward stores
-    /// recursive floating roots and standalone windows separately; use one
-    /// fallback order everywhere so removal API choice cannot change focus.
+    /// Keep the historical fallback priority: the frontmost standalone view,
+    /// then the frontmost group with a remembered view.
     fn fallback_active_window(&self) -> Option<W::Id> {
-        self.entries
-            .first()
+        self.standalones()
+            .next()
             .map(|entry| entry.tile.window().id().clone())
             .or_else(|| {
-                self.tree_entries
-                    .iter()
+                self.groups()
                     .find_map(|entry| entry.tree.active_window().map(|window| window.id().clone()))
             })
     }
 
     pub fn active_window(&self) -> Option<&W> {
         let id = self.active_window_id.as_ref()?;
-        self.entries
-            .iter()
-            .map(|entry| &entry.tile)
-            .find(|tile| tile.window().id() == id)
-            .map(Tile::window)
-            .or_else(|| {
-                self.tree_entries
-                    .iter()
-                    .find_map(|entry| entry.tree.windows().find(|(_, window)| window.id() == id))
-                    .map(|(_, window)| window)
-            })
+        let target = self.target_for_window(id)?;
+        match &self.roots[target.root_index()] {
+            FloatingRoot::Window(entry) => Some(entry.tile.window()),
+            FloatingRoot::Group(entry) => entry
+                .tree
+                .windows()
+                .find(|(_, window)| window.id() == id)
+                .map(|(_, window)| window),
+        }
     }
 
     pub fn active_window_mut(&mut self) -> Option<&mut W> {
         let id = self.active_window_id.as_ref()?;
-        if let Some(tile) = self
-            .entries
-            .iter_mut()
-            .map(|entry| &mut entry.tile)
-            .find(|tile| tile.window().id() == id)
-        {
-            return Some(tile.window_mut());
-        }
-        self.tree_entries.iter_mut().find_map(|entry| {
-            entry
+        let target = self.target_for_window(id)?;
+        match &mut self.roots[target.root_index()] {
+            FloatingRoot::Window(entry) => Some(entry.tile.window_mut()),
+            FloatingRoot::Group(entry) => entry
                 .tree
                 .tiles_mut()
                 .find(|tile| tile.window().id() == id)
-                .map(Tile::window_mut)
-        })
+                .map(Tile::window_mut),
+        }
     }
 
     pub fn has_window(&self, id: &W::Id) -> bool {
-        self.entries
-            .iter()
-            .map(|entry| &entry.tile)
-            .any(|tile| tile.window().id() == id)
-            || self.tree_entry_for_window(id).is_some()
+        self.target_for_window(id).is_some()
     }
 
     pub fn window_is_floating_root(&self, id: &W::Id) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.tile.window().id() == id)
+        self.idx_of(id).is_some()
     }
 
     pub fn window_is_tree_root(&self, window: &W::Id) -> bool {
-        self.tree_entry_for_window(window)
-            .is_some_and(|(idx, node)| self.tree_entries[idx].root == node)
+        matches!(
+            self.target_for_window(window),
+            Some(FloatingTarget::GroupRoot(_))
+        )
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.tree_entries.is_empty()
+        self.roots.is_empty()
     }
 
     /// Apply a split command to the active floating container. Sway wraps a
@@ -988,29 +1152,22 @@ impl<W: LayoutElement> FloatingLayout<W> {
     /// sway/tree/container.c:1565-1620), so a lone leaf is promoted into a
     /// resident floating tree with its geometry kept.
     pub fn split_active(&mut self, layout: super::tiling_tree::Layout) {
-        self.interactive_resize = None;
-        let Some(active) = self.active_window_id.clone() else {
-            return;
-        };
-        if let Some((idx, _)) = self.tree_entry_for_window(&active) {
-            if let Some(entry) = self.tree_entries.get_mut(idx) {
+        self.interactive_resize_end(None);
+        match self.active_target() {
+            Some(FloatingTarget::Standalone(index)) => self.split_standalone(index, layout),
+            Some(target) => {
+                let entry = self.group_mut(target.root_index());
                 entry.tree.split_focused(layout);
-                // Splitting the group root wraps it in a new floating container that takes
-                // its place, and its sticky flag stays on the now-tiled child
-                // (`container_split`, sway/tree/container.c:1542-1552).
                 if let Some(root) = entry
                     .tree
                     .resident_root()
                     .filter(|root| *root != entry.root)
                 {
-                    let old_root = std::mem::replace(&mut entry.root, root);
-                    entry.tree.set_split_sticky(old_root, entry.sticky);
-                    entry.sticky = false;
+                    entry.replace_root(root);
                 }
             }
-            return;
+            None => {}
         }
-        self.split_standalone(&active, layout);
     }
 
     /// `container_split` on a named container in a floating group, as a criteria
@@ -1023,12 +1180,8 @@ impl<W: LayoutElement> FloatingLayout<W> {
         layout: super::tiling_tree::Layout,
         toggle: bool,
     ) -> bool {
-        self.interactive_resize = None;
-        let Some(entry) = self
-            .tree_entries
-            .iter_mut()
-            .find(|entry| entry.tree.contains(node))
-        else {
+        self.interactive_resize_end(None);
+        let Some(entry) = self.groups_mut().find(|entry| entry.tree.contains(node)) else {
             return false;
         };
         if toggle && node != entry.root {
@@ -1041,9 +1194,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
             .resident_root()
             .filter(|root| *root != entry.root)
         {
-            let old_root = std::mem::replace(&mut entry.root, root);
-            entry.tree.set_split_sticky(old_root, entry.sticky);
-            entry.sticky = false;
+            entry.replace_root(root);
         }
         true
     }
@@ -1055,11 +1206,12 @@ impl<W: LayoutElement> FloatingLayout<W> {
     /// standalone floater in the root's stack slot and box. `None` when sway refuses, because
     /// `node` is a floating root or has siblings.
     pub fn flatten_tree_node(&mut self, node: NodeId) -> Option<Vec<(NodeId, NodeId)>> {
-        let idx = self
-            .tree_entries
-            .iter()
-            .position(|entry| entry.tree.contains(node))?;
-        let entry = self.tree_entries.get_mut(idx)?;
+        let index = self.stacked_roots().find_map(|(index, root)| {
+            root.as_group()
+                .filter(|entry| entry.tree.contains(node))
+                .map(|_| index)
+        })?;
+        let entry = self.group(index);
         if node == entry.root {
             return None;
         }
@@ -1072,7 +1224,8 @@ impl<W: LayoutElement> FloatingLayout<W> {
         {
             return None;
         }
-        self.interactive_resize = None;
+        self.interactive_resize_end(None);
+        let entry = self.group_mut(index);
         let remapped = entry.tree.flatten_ancestors(node)?;
         let Some(root) = entry.tree.resident_root() else {
             return Some(remapped);
@@ -1081,11 +1234,12 @@ impl<W: LayoutElement> FloatingLayout<W> {
             return Some(remapped);
         }
         if entry.tree.is_split(root) {
-            entry.sticky = entry.tree.is_split_sticky(root);
-            entry.root = root;
+            entry.replace_root(root);
             return Some(remapped);
         }
-        let entry = self.tree_entries.remove(idx);
+        let FloatingRoot::Group(entry) = self.remove_root(index) else {
+            unreachable!()
+        };
         let mut tree = entry.tree;
         let Some(mut tile) = tree.remove_tile_node(root) else {
             return Some(remapped);
@@ -1098,19 +1252,14 @@ impl<W: LayoutElement> FloatingLayout<W> {
             false,
         );
         let data = Data::new(self.view_size, self.working_area, &tile, entry.rect.loc);
-        let index = self
-            .entries
-            .iter()
-            .position(|other| other.stamp < entry.stamp)
-            .unwrap_or(self.entries.len());
-        self.insert_entry(
+        self.insert_root(
             index,
-            FloatingEntry {
-                tile,
+            FloatingRoot::Window(FloatingEntry {
+                tile: Box::new(tile),
                 data,
                 stamp: entry.stamp,
                 titlebar: Box::default(),
-            },
+            }),
         );
         Some(remapped)
     }
@@ -1129,68 +1278,58 @@ impl<W: LayoutElement> FloatingLayout<W> {
         layout: super::tiling_tree::Layout,
         toggle: bool,
     ) -> bool {
-        if let Some((_, node)) = self.tree_entry_for_window(id) {
-            return self.split_tree_node(node, layout, toggle);
+        match self.target_for_window(id) {
+            Some(FloatingTarget::Standalone(index)) => {
+                self.interactive_resize_end(None);
+                self.split_standalone(index, layout);
+                true
+            }
+            Some(FloatingTarget::GroupRoot(index)) => {
+                self.split_tree_node(self.group(index).root, layout, toggle)
+            }
+            Some(FloatingTarget::GroupChild { node, .. }) => {
+                self.split_tree_node(node, layout, toggle)
+            }
+            None => false,
         }
-        self.interactive_resize = None;
-        self.split_standalone(id, layout)
     }
 
-    fn split_standalone(&mut self, id: &W::Id, layout: super::tiling_tree::Layout) -> bool {
-        let Some(index) = self.idx_of(id) else {
-            return false;
-        };
-        let previous_active = self.active_window_id.clone();
-        let active = id.clone();
+    fn split_standalone(&mut self, index: usize, layout: super::tiling_tree::Layout) {
         let FloatingEntry {
             tile, data, stamp, ..
-        } = self.remove_entry(index);
+        } = self.remove_standalone(index);
         // Sway's split copies the container's pending box (sway/tree/container.c:1543-1548),
-        // which `container_floating_resize_and_center` set when the view floated, before
-        // the client commits that size. `data.size` still holds the last committed tile.
+        // which was set when the view floated, before the client commits that size.
         let rect = Rectangle::new(data.logical_pos, tile.tile_expected_or_current_size());
-        let mut tree = TilingTree::new(
+        let (tree, root) = TilingTree::from_floating_tile(
             self.view_size,
             rect,
-            false,
             self.scale,
             self.clock.clone(),
             self.options.clone(),
+            tile,
+            layout,
         );
-        tree.add_tile(tile, super::tiling_tree::InsertTarget::Focused);
-        tree.split_focused(layout);
-        let Some(root) = tree.parent_of_window(&active) else {
-            return false;
-        };
-        let Some((subtree, _)) = tree.detach_subtree(root) else {
-            return false;
-        };
-        // `container_replace` puts the wrapper in the view's slot in `floating_nodes`
-        // (sway/tree/container.c:1484-1488), so the group keeps the view's stamp.
-        self.add_tree_with_stamp(subtree, rect, stamp);
-        // `container_split` moves focus only when the view held it
-        // (sway/tree/container.c:1532-1560).
-        if previous_active.as_ref() != Some(&active) {
-            self.active_window_id = previous_active;
-        }
-        true
+        // container_replace keeps the view's stack slot, and container_split only
+        // changes focus within the new group (sway/tree/container.c:1484-1488,1532-1560).
+        self.insert_root(
+            index,
+            FloatingRoot::Group(Box::new(FloatingTreeEntry {
+                stamp,
+                tree,
+                root,
+                rect,
+                sticky: false,
+                ipc_anchor: None,
+                entered_by_departed: None,
+            })),
+        );
     }
 
     pub fn add_tree(
         &mut self,
         subtree: DetachedSubtree<W>,
         rect: Rectangle<f64, Logical>,
-    ) -> (NodeId, Vec<(NodeId, NodeId)>) {
-        let stamp = self.bump_stamp();
-        self.add_tree_with_stamp(subtree, rect, stamp)
-    }
-
-    /// [`Self::add_tree`] at `stamp`'s place in the stack rather than on top.
-    fn add_tree_with_stamp(
-        &mut self,
-        subtree: DetachedSubtree<W>,
-        rect: Rectangle<f64, Logical>,
-        stamp: u64,
     ) -> (NodeId, Vec<(NodeId, NodeId)>) {
         let (tree, root, remapped) = TilingTree::from_detached_subtree(
             self.view_size,
@@ -1201,29 +1340,21 @@ impl<W: LayoutElement> FloatingLayout<W> {
             subtree,
         );
         debug_assert!(!tree.is_empty());
-        debug_assert!(!self
-            .tree_entries
-            .iter()
-            .any(|entry| entry.tree.contains(root)));
+        debug_assert!(!self.groups().any(|entry| entry.tree.contains(root)));
         self.active_window_id = tree.active_window().map(|window| window.id().clone());
         let sticky = tree.is_split_sticky(root);
-        let index = self
-            .tree_entries
-            .iter()
-            .position(|entry| entry.stamp < stamp)
-            .unwrap_or(self.tree_entries.len());
-        self.tree_entries.insert(
-            index,
-            FloatingTreeEntry {
+        let stamp = self.bump_stamp();
+        self.insert_root(
+            0,
+            FloatingRoot::Group(Box::new(FloatingTreeEntry {
                 stamp,
                 tree,
                 root,
                 rect,
-                pos: Data::logical_to_size_frac_in_working_area(self.working_area, rect.loc),
                 sticky,
                 ipc_anchor: None,
                 entered_by_departed: None,
-            },
+            })),
         );
         (root, remapped)
     }
@@ -1249,18 +1380,17 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let root = removed.root;
         self.active_window_id = tree.active_window().map(|window| window.id().clone());
         let stamp = self.bump_stamp();
-        self.tree_entries.insert(
+        self.insert_root(
             0,
-            FloatingTreeEntry {
+            FloatingRoot::Group(Box::new(FloatingTreeEntry {
                 stamp,
                 tree,
                 root,
                 rect,
-                pos: Data::logical_to_size_frac_in_working_area(self.working_area, rect.loc),
                 sticky: removed.sticky,
                 ipc_anchor: None,
                 entered_by_departed: None,
-            },
+            })),
         );
         (root, Vec::new())
     }
@@ -1270,16 +1400,23 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn remove_tree_for_transfer(&mut self, root: NodeId) -> Option<RemovedFloatingTree<W>> {
-        let index = self
-            .tree_entries
-            .iter()
-            .position(|entry| entry.root == root)?;
-        let entry = self.tree_entries.remove(index);
-        let window_ids: Vec<_> = entry
+        let index = self.group_index(root)?;
+        let window_ids: Vec<_> = self
+            .group(index)
             .tree
             .windows()
             .map(|(_, window)| window.id().clone())
             .collect();
+        if self
+            .interactive_resize
+            .as_ref()
+            .is_some_and(|resize| window_ids.contains(resize.window()))
+        {
+            self.interactive_resize_end(None);
+        }
+        let FloatingRoot::Group(entry) = self.remove_root(index) else {
+            unreachable!()
+        };
         if self
             .active_window_id
             .as_ref()
@@ -1302,50 +1439,15 @@ impl<W: LayoutElement> FloatingLayout<W> {
         self.next_stamp
     }
 
-    /// Every floating root, top to bottom: both vectors merged by stamp, each
-    /// keeping its own order.
+    /// Every floating root, top to bottom.
     pub fn stacking(&self) -> Vec<StackSlot<W::Id>> {
-        let mut windows = self.entries.iter().peekable();
-        let mut trees = self.tree_entries.iter().peekable();
-        let mut stacking = Vec::with_capacity(self.entries.len() + self.tree_entries.len());
-        loop {
-            let tree_first = match (windows.peek(), trees.peek()) {
-                (None, None) => break,
-                (Some(_), None) => false,
-                (None, Some(_)) => true,
-                (Some(window), Some(tree)) => tree.stamp > window.stamp,
-            };
-            if tree_first {
-                if let Some(tree) = trees.next() {
-                    stacking.push(StackSlot::Tree(tree.root));
-                }
-            } else if let Some(window) = windows.next() {
-                stacking.push(StackSlot::Window(window.tile.window().id().clone()));
-            }
-        }
-        stacking
+        self.stacked_roots().map(|(_, root)| root.slot()).collect()
     }
 
     /// [`Self::stacking`] with each root's stamp.
     pub fn stacking_stamps(&self) -> Vec<(StackSlot<W::Id>, u64)> {
-        let stamp = |slot: &StackSlot<W::Id>| match slot {
-            StackSlot::Tree(root) => self
-                .tree_entries
-                .iter()
-                .find(|entry| entry.root == *root)
-                .map(|entry| entry.stamp),
-            StackSlot::Window(id) => self
-                .entries
-                .iter()
-                .find(|entry| entry.tile.window().id() == id)
-                .map(|entry| entry.stamp),
-        };
-        self.stacking()
-            .into_iter()
-            .map(|slot| {
-                let stamp = stamp(&slot).unwrap_or_default();
-                (slot, stamp)
-            })
+        self.stacked_roots()
+            .map(|(_, root)| (root.slot(), root.stamp()))
             .collect()
     }
 
@@ -1365,24 +1467,18 @@ impl<W: LayoutElement> FloatingLayout<W> {
 
     /// Focuses the most recently focused view of group `root`.
     pub fn focus_tree_view(&mut self, root: NodeId) {
-        if let Some(entry) = self
-            .tree_entries
-            .iter_mut()
-            .find(|entry| entry.root == root)
-        {
-            entry.tree.focus_inactive_leaf_of(root);
-            self.active_window_id = entry.tree.active_window().map(|window| window.id().clone());
-        }
+        let Some(index) = self.group_index(root) else {
+            return;
+        };
+        let tree = &mut self.group_mut(index).tree;
+        tree.focus_inactive_leaf_of(root);
+        self.active_window_id = tree.active_window().map(|window| window.id().clone());
     }
 
     /// Focuses the most recently focused view below `node` in group `root`. Returns false when
     /// `node` is gone or holds no view.
     pub fn focus_tree_view_in(&mut self, root: NodeId, node: NodeId) -> bool {
-        let Some(entry) = self
-            .tree_entries
-            .iter_mut()
-            .find(|entry| entry.root == root)
-        else {
+        let Some(entry) = self.groups_mut().find(|entry| entry.root == root) else {
             return false;
         };
         if !entry.tree.contains(node)
@@ -1435,24 +1531,22 @@ impl<W: LayoutElement> FloatingLayout<W> {
 
     /// When focus last entered group `root` through a view that has since left it.
     pub fn tree_entered_by_departed(&self, root: NodeId) -> Option<std::time::Duration> {
-        self.tree_entries
-            .iter()
+        self.groups()
             .find(|entry| entry.root == root)
             .and_then(|entry| entry.entered_by_departed)
     }
 
     /// The rectangle of the floating root holding `window`, in workspace view coordinates.
     pub fn root_rect_for_window(&self, window: &W::Id) -> Option<Rectangle<f64, Logical>> {
-        if let Some(idx) = self.idx_of(window) {
-            let data = &self.entries.get(idx)?.data;
-            return Some(Rectangle::new(data.logical_pos, data.size));
-        }
-        self.tree_entry_with_window(window).map(|entry| entry.rect)
+        let target = self.target_for_window(window)?;
+        Some(match &self.roots[target.root_index()] {
+            FloatingRoot::Window(entry) => Rectangle::new(entry.data.logical_pos, entry.data.size),
+            FloatingRoot::Group(entry) => entry.rect,
+        })
     }
 
     pub fn tree_rect(&self, root: NodeId) -> Option<Rectangle<f64, Logical>> {
-        self.tree_entries
-            .iter()
+        self.groups()
             .find(|entry| entry.root == root)
             .map(|entry| entry.rect)
     }
@@ -1462,14 +1556,13 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn tree_roots(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.tree_entries.iter().map(|entry| entry.root)
+        self.groups().map(|entry| entry.root)
     }
 
     pub fn transfer_window_ids(&self) -> Vec<W::Id> {
-        self.entries
-            .iter()
+        self.standalones()
             .map(|entry| entry.tile.window().id().clone())
-            .chain(self.tree_entries.iter().filter_map(|entry| {
+            .chain(self.groups().filter_map(|entry| {
                 entry
                     .tree
                     .tiles()
@@ -1482,8 +1575,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
     pub fn ipc_trees(
         &self,
     ) -> impl Iterator<Item = (NodeId, super::tiling_tree::IpcNode<W::Id>, bool)> + '_ {
-        self.tree_entries
-            .iter()
+        self.groups()
             .map(|entry| (entry.root, entry.tree.ipc_tree(), entry.sticky))
     }
 
@@ -1496,7 +1588,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         // unchanged box size. Record the location so a later resize does not
         // read the move as a workspace origin change.
         self.output_loc = Some(origin);
-        for entry in &mut self.tree_entries {
+        for entry in self.groups_mut() {
             if !frozen || entry.ipc_anchor.is_none() {
                 entry.ipc_anchor = Some(origin + entry.rect.loc);
             }
@@ -1510,13 +1602,12 @@ impl<W: LayoutElement> FloatingLayout<W> {
         root: NodeId,
         origin: Point<f64, Logical>,
     ) -> Option<Point<f64, Logical>> {
-        let entry = self.tree_entries.iter().find(|entry| entry.root == root)?;
+        let entry = self.groups().find(|entry| entry.root == root)?;
         Some(entry.ipc_anchor? - (origin + entry.rect.loc))
     }
 
     pub fn tree_root_for_node(&self, node: NodeId) -> Option<NodeId> {
-        self.tree_entries
-            .iter()
+        self.groups()
             .find(|entry| entry.tree.contains(node))
             .map(|entry| entry.root)
     }
@@ -1529,24 +1620,19 @@ impl<W: LayoutElement> FloatingLayout<W> {
     /// A floating group holds a global fullscreen node sway no longer
     /// tracks as `root->fullscreen_global`.
     pub fn global_fullscreen_orphaned(&self) -> bool {
-        self.tree_entries
-            .iter()
+        self.groups()
             .any(|entry| entry.tree.global_fullscreen_orphaned())
     }
 
     /// See [`TilingTree::orphan_global_fullscreen`].
     pub fn orphan_tree_global_fullscreen(&mut self, root: NodeId) {
-        if let Some(entry) = self
-            .tree_entries
-            .iter_mut()
-            .find(|entry| entry.root == root)
-        {
+        if let Some(entry) = self.groups_mut().find(|entry| entry.root == root) {
             entry.tree.orphan_global_fullscreen();
         }
     }
 
     pub fn fullscreen_mode(&self) -> Option<super::tiling_tree::FullscreenMode> {
-        self.tree_entries.iter().find_map(|entry| {
+        self.groups().find_map(|entry| {
             let fullscreen = entry.tree.fullscreen_node()?;
             entry.tree.fullscreen_mode(fullscreen)
         })
@@ -1557,7 +1643,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         window: &W::Id,
     ) -> Option<super::tiling_tree::FullscreenMode> {
         let (idx, node) = self.tree_entry_for_window(window)?;
-        let tree = &self.tree_entries[idx].tree;
+        let tree = &self.group(idx).tree;
         let fullscreen = tree.fullscreen_node()?;
         tree.contains_node(fullscreen, node)
             .then(|| tree.fullscreen_mode(fullscreen))
@@ -1570,8 +1656,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         &self,
         node: NodeId,
     ) -> Option<super::tiling_tree::FullscreenMode> {
-        self.tree_entries
-            .iter()
+        self.groups()
             .find(|entry| entry.tree.contains(node))
             .and_then(|entry| entry.tree.fullscreen_mode(node))
     }
@@ -1582,26 +1667,25 @@ impl<W: LayoutElement> FloatingLayout<W> {
         window: &W::Id,
     ) -> Option<super::tiling_tree::FullscreenMode> {
         let (idx, node) = self.tree_entry_for_window(window)?;
-        self.tree_entries[idx].tree.fullscreen_mode(node)
+        self.group(idx).tree.fullscreen_mode(node)
     }
 
     pub fn fullscreen_contains_window(&self, window: &W::Id) -> bool {
         self.tree_entry_for_window(window)
             .is_some_and(|(idx, node)| {
-                let tree = &self.tree_entries[idx].tree;
+                let tree = &self.group(idx).tree;
                 tree.fullscreen_node()
                     .is_some_and(|fullscreen| tree.contains_node(fullscreen, node))
             })
     }
 
     pub fn fullscreen_window(&self) -> Option<&W::Id> {
-        self.tree_entries
-            .iter()
+        self.groups()
             .find_map(|entry| entry.tree.fullscreen_window())
     }
 
     pub fn disable_fullscreen(&mut self) {
-        for entry in &mut self.tree_entries {
+        for entry in self.groups_mut() {
             if let Some(fullscreen) = entry.tree.fullscreen_node() {
                 entry.tree.set_node_fullscreen(fullscreen, None);
                 return;
@@ -1612,8 +1696,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
     /// [`TilingTree::yield_fullscreen`] for the group holding the fullscreen.
     pub fn yield_fullscreen(&mut self) {
         if let Some(entry) = self
-            .tree_entries
-            .iter_mut()
+            .groups_mut()
             .find(|entry| entry.tree.fullscreen_node().is_some())
         {
             entry.tree.yield_fullscreen();
@@ -1627,7 +1710,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         if std::mem::replace(&mut self.seen_arrange_epoch, epoch) == epoch {
             return;
         }
-        for entry in &mut self.tree_entries {
+        for entry in self.groups_mut() {
             entry.tree.forget_fullscreen_pending_box();
         }
     }
@@ -1635,7 +1718,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
     /// The workspace has no fullscreen container left, so the next arrange reaches every
     /// group again.
     pub fn forget_yielded_fullscreen(&mut self) {
-        for entry in &mut self.tree_entries {
+        for entry in self.groups_mut() {
             entry.tree.forget_floating_fullscreen();
         }
     }
@@ -1648,7 +1731,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let Some((idx, node)) = self.tree_entry_for_window(window) else {
             return false;
         };
-        self.tree_entries[idx].tree.set_node_fullscreen(node, mode)
+        self.group_mut(idx).tree.set_node_fullscreen(node, mode)
     }
 
     /// The focused node's own fullscreen mode in the active floating tree.
@@ -1742,7 +1825,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         window: &W::Id,
     ) -> Option<(&mut TilingTree<W>, NodeId)> {
         let (idx, node) = self.tree_entry_for_window(window)?;
-        let entry = self.tree_entries.get_mut(idx)?;
+        let entry = self.group_mut(idx);
         (entry.root != node).then_some((&mut entry.tree, node))
     }
 
@@ -1755,14 +1838,14 @@ impl<W: LayoutElement> FloatingLayout<W> {
     pub fn move_tree_window(&mut self, window: &W::Id, direction: Direction) -> Option<bool> {
         let (idx, node) = self.tree_entry_for_window(window)?;
         Some(
-            self.tree_entries[idx]
+            self.group_mut(idx)
                 .tree
                 .move_node_direction(node, direction),
         )
     }
 
     pub fn window_in_node(&self, node: NodeId) -> Option<&W::Id> {
-        self.tree_entries.iter().find_map(|entry| {
+        self.groups().find_map(|entry| {
             entry
                 .tree
                 .windows()
@@ -1774,10 +1857,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
     /// Every window under `node` in a floating group, or `None` when no
     /// group holds `node`.
     pub fn node_window_ids(&self, node: NodeId) -> Option<Vec<W::Id>> {
-        let entry = self
-            .tree_entries
-            .iter()
-            .find(|entry| entry.tree.contains(node))?;
+        let entry = self.groups().find(|entry| entry.tree.contains(node))?;
         Some(
             entry
                 .tree
@@ -1817,14 +1897,12 @@ impl<W: LayoutElement> FloatingLayout<W> {
         if let Some(entry) = self.tree_entry_with_window(window) {
             return entry.sticky;
         }
-        self.entries
-            .iter()
+        self.standalones()
             .any(|entry| entry.tile.window().id() == window && entry.tile.is_sticky)
     }
 
     pub fn tree_is_sticky(&self, root: NodeId) -> bool {
-        self.tree_entries
-            .iter()
+        self.groups()
             .find(|entry| entry.root == root)
             .is_some_and(|entry| entry.sticky)
     }
@@ -1833,7 +1911,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let Some((idx, node)) = self.tree_entry_for_window(window) else {
             return false;
         };
-        let entry = &self.tree_entries[idx];
+        let entry = self.group(idx);
         if node == entry.root {
             entry.sticky
         } else {
@@ -1849,7 +1927,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         let Some((idx, node)) = self.tree_entry_for_window(window) else {
             return false;
         };
-        let entry = &mut self.tree_entries[idx];
+        let entry = self.group_mut(idx);
         if node == entry.root {
             entry.sticky = sticky;
             return true;
@@ -1867,8 +1945,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
 
     pub fn swap_nodes(&mut self, first: NodeId, second: NodeId) -> Result<(), &'static str> {
         let Some(entry) = self
-            .tree_entries
-            .iter_mut()
+            .groups_mut()
             .find(|entry| entry.tree.contains(first) && entry.tree.contains(second))
         else {
             return Err("node not found");
@@ -1877,11 +1954,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn set_tree_sticky(&mut self, root: NodeId, sticky: bool) -> bool {
-        let Some(entry) = self
-            .tree_entries
-            .iter_mut()
-            .find(|entry| entry.root == root)
-        else {
+        let Some(entry) = self.groups_mut().find(|entry| entry.root == root) else {
             return false;
         };
         entry.sticky = sticky;
@@ -1890,23 +1963,20 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn tree(&self, root: NodeId) -> Option<&TilingTree<W>> {
-        self.tree_entries
-            .iter()
+        self.groups()
             .find(|entry| entry.root == root)
             .map(|entry| &entry.tree)
     }
 
     pub fn tree_mut(&mut self, root: NodeId) -> Option<&mut TilingTree<W>> {
-        self.tree_entries
-            .iter_mut()
+        self.groups_mut()
             .find(|entry| entry.root == root)
             .map(|entry| &mut entry.tree)
     }
 
     pub fn take_sticky_trees(&mut self) -> Vec<RemovedFloatingTree<W>> {
         let roots = self
-            .tree_entries
-            .iter()
+            .groups()
             .filter(|entry| entry.sticky)
             .map(|entry| entry.root)
             .collect::<Vec<_>>();
@@ -1927,11 +1997,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
         amount: i32,
         automatic_maximum: Size<f64, Logical>,
     ) -> bool {
-        let Some(idx) = self
-            .tree_entries
-            .iter()
-            .position(|entry| entry.root == root)
-        else {
+        let Some(idx) = self.group_index(root) else {
             return false;
         };
         let constraints = floating_constraints(
@@ -1939,7 +2005,8 @@ impl<W: LayoutElement> FloatingLayout<W> {
             self.options.layout.floating_maximum_size,
             automatic_maximum,
         );
-        let entry = &mut self.tree_entries[idx];
+        let view_size = self.view_size;
+        let entry = self.group_mut(idx);
         // A fullscreen root's pending box is the output box, or the output layout box for
         // global fullscreen (sway/tree/arrange.c:310-316, 349-355), so the clamp measures
         // that. Its floating geometry is sway's saved_* box, which the resize leaves alone
@@ -1949,7 +2016,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
                 let current = entry
                     .tree
                     .fullscreen_pending_box()
-                    .unwrap_or_else(|| Rectangle::from_size(self.view_size));
+                    .unwrap_or_else(|| Rectangle::from_size(view_size));
                 let Some(rect) =
                     adjust_floating_box(current, edge, horizontal, amount, constraints)
                 else {
@@ -1974,7 +2041,8 @@ impl<W: LayoutElement> FloatingLayout<W> {
                 else {
                     return false;
                 };
-                self.move_tree(root, rect)
+                entry.resize(rect);
+                true
             }
         }
     }
@@ -2007,28 +2075,14 @@ impl<W: LayoutElement> FloatingLayout<W> {
             rect.loc.y -= ((height - rect.size.h) / 2.).trunc();
             rect.size.h = height;
         }
-        self.move_tree(root, rect)
+        self.resize_tree(root, rect)
     }
 
-    pub fn move_tree(&mut self, root: NodeId, rect: Rectangle<f64, Logical>) -> bool {
-        let Some(entry) = self
-            .tree_entries
-            .iter_mut()
-            .find(|entry| entry.root == root)
-        else {
+    fn resize_tree(&mut self, root: NodeId, rect: Rectangle<f64, Logical>) -> bool {
+        let Some(entry) = self.groups_mut().find(|entry| entry.root == root) else {
             return false;
         };
-        entry.rect = rect;
-        entry.pos = Data::logical_to_size_frac_in_working_area(self.working_area, rect.loc);
-        // A resize arranges the container (sway/sway/commands/resize.c:229).
-        entry.ipc_anchor = None;
-        entry.tree.update_config(
-            self.view_size,
-            rect,
-            false,
-            self.scale,
-            self.options.clone(),
-        );
+        entry.resize(rect);
         true
     }
 }
@@ -2042,7 +2096,7 @@ mod rendering;
 enum FloatingStackElement {
     /// Index into `closing_windows`.
     Closing(usize),
-    /// Index into `entries`.
+    /// Standalone slot (group roots do not count).
     Live(usize),
 }
 

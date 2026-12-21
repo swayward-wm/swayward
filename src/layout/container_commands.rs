@@ -4,7 +4,7 @@
 use super::*;
 
 /// Containers a layout command flattened, as `(old, new)` ids in a workspace.
-type Remapped = (WorkspaceId, Vec<(NodeId, NodeId)>);
+type Remapped = (WorkspaceId, NodeRemap);
 
 /// A workspace's focus before a view maps: a tiling node, or the active floating view with
 /// the focused node of its group, if it is in one.
@@ -26,7 +26,7 @@ impl<W: LayoutElement> Layout<W> {
         }
         if let Some(removed) = self
             .scratchpad
-            .iter()
+            .hidden_tiles()
             .find(|removed| removed.tile.window().id() == window)
         {
             return Some(removed.tile.sway_border());
@@ -52,13 +52,12 @@ impl<W: LayoutElement> Layout<W> {
         }
         if let Some(removed) = self
             .scratchpad
-            .iter_mut()
+            .hidden_tiles_mut()
             .find(|removed| removed.tile.window().id() == window)
         {
             return removed.tile.set_sway_border(style, width, true).map(|_| ());
         }
-        self.workspaces_mut()
-            .find(|workspace| workspace.has_window(window))
+        self.workspace_with_window_mut(window)
             .ok_or("Only views can have borders")?
             .set_window_border(window, style, width)
     }
@@ -151,24 +150,14 @@ impl<W: LayoutElement> Layout<W> {
                 warn!("set_sticky: active workspace is not on its own monitor");
                 return true;
             };
-            let removed_trees = monitor.workspaces[source_idx].take_sticky_trees();
-            let removed = monitor.workspaces[source_idx].take_sticky_tiles();
-            for removed in removed_trees {
-                monitor.workspaces[target_idx].add_floating_tree(removed, false);
-            }
-            for removed in removed {
-                monitor.workspaces[target_idx].add_tile(
-                    removed.tile,
-                    WorkspaceAddWindowTarget::Auto,
-                    workspace::AddTileOptions {
-                        activate: ActivateWindow::Yes,
-                        is_floating: true,
-                    },
-                );
-            }
-            if monitor.workspace_switch.is_none() {
-                monitor.clean_up_workspaces();
-            }
+            let carry = StickyCarry::take_from(&mut monitor.workspaces[source_idx]);
+            // The source and the active workspace share this monitor's working area.
+            carry.give_to(
+                &mut monitor.workspaces[target_idx],
+                StickyRemap::Keep,
+                ActivateWindow::Yes,
+            );
+            monitor.clean_up_workspaces_if_idle();
         }
         true
     }
@@ -204,7 +193,7 @@ impl<W: LayoutElement> Layout<W> {
     pub fn set_focused_layout(
         &mut self,
         layout: tiling_tree::Layout,
-    ) -> Option<(WorkspaceId, Vec<(NodeId, NodeId)>)> {
+    ) -> Option<(WorkspaceId, NodeRemap)> {
         let workspace = self.active_workspace_mut()?;
         let id = workspace.id();
         Some((id, workspace.set_focused_layout(layout)))
@@ -216,7 +205,7 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
-    pub fn flatten_focused_parent(&mut self) -> Option<(WorkspaceId, Vec<(NodeId, NodeId)>)> {
+    pub fn flatten_focused_parent(&mut self) -> Option<(WorkspaceId, NodeRemap)> {
         let workspace = self.active_workspace_mut()?;
         let id = workspace.id();
         workspace
@@ -228,11 +217,8 @@ impl<W: LayoutElement> Layout<W> {
         &mut self,
         workspace_id: WorkspaceId,
         node: NodeId,
-    ) -> Option<(WorkspaceId, Vec<(NodeId, NodeId)>)> {
-        let workspace = self.workspaces_mut().find(|workspace| {
-            workspace.id() == workspace_id && workspace.tiling().contains(node)
-        })?;
-        workspace
+    ) -> Option<(WorkspaceId, NodeRemap)> {
+        self.tiling_target_mut(workspace_id, node)?
             .tiling_mut()
             .flatten_ancestors(node)
             .map(|remapped| (workspace_id, remapped))
@@ -244,14 +230,25 @@ impl<W: LayoutElement> Layout<W> {
         node: NodeId,
         layout: tiling_tree::Layout,
     ) -> bool {
-        let Some(workspace) = self
-            .workspaces_mut()
-            .find(|workspace| workspace.id() == workspace_id && workspace.tiling().contains(node))
-        else {
+        let Some(workspace) = self.tiling_target_mut(workspace_id, node) else {
             return false;
         };
         workspace.tiling_mut().split(node, layout);
         true
+    }
+
+    /// The workspace with `workspace_id`, when its tiling tree holds `node`.
+    ///
+    /// A node id is only unique within its workspace, so a command that names a tiling
+    /// container is addressed by the pair; checking one without the other would act on a
+    /// same-numbered container on the wrong workspace.
+    fn tiling_target_mut(
+        &mut self,
+        workspace_id: WorkspaceId,
+        node: NodeId,
+    ) -> Option<&mut Workspace<W>> {
+        self.workspace_mut(workspace_id)
+            .filter(|workspace| workspace.tiling().contains(node))
     }
 
     /// A criteria `split` on a container in the floating layer: a view standing alone, a
@@ -293,10 +290,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_tiling_node_split(&mut self, workspace_id: WorkspaceId, node: NodeId) -> bool {
-        let Some(workspace) = self
-            .workspaces_mut()
-            .find(|workspace| workspace.id() == workspace_id && workspace.tiling().contains(node))
-        else {
+        let Some(workspace) = self.tiling_target_mut(workspace_id, node) else {
             return false;
         };
         workspace.tiling_mut().toggle_split(node);
@@ -309,10 +303,7 @@ impl<W: LayoutElement> Layout<W> {
         node: NodeId,
         layout: tiling_tree::Layout,
     ) -> bool {
-        let Some(workspace) = self
-            .workspaces_mut()
-            .find(|workspace| workspace.id() == workspace_id && workspace.tiling().contains(node))
-        else {
+        let Some(workspace) = self.tiling_target_mut(workspace_id, node) else {
             return false;
         };
         workspace.tiling_mut().set_layout(node, layout);
@@ -376,7 +367,7 @@ impl<W: LayoutElement> Layout<W> {
         workspace_id: WorkspaceId,
         node: NodeId,
         layout: tiling_tree::Layout,
-    ) -> Option<(WorkspaceId, Vec<(NodeId, NodeId)>)> {
+    ) -> Option<(WorkspaceId, NodeRemap)> {
         let remapped = self
             .workspace_mut(workspace_id)?
             .tiling_mut()
@@ -390,7 +381,7 @@ impl<W: LayoutElement> Layout<W> {
         node: NodeId,
         toggle: &swayward_ipc::command::LayoutToggle,
         container: bool,
-    ) -> Option<(WorkspaceId, Vec<(NodeId, NodeId)>)> {
+    ) -> Option<(WorkspaceId, NodeRemap)> {
         let remapped = self
             .workspace_mut(workspace_id)?
             .toggle_tiling_target_layout(node, toggle, container)?;
@@ -427,7 +418,7 @@ impl<W: LayoutElement> Layout<W> {
         window: &W::Id,
         floating: Option<bool>,
     ) -> bool {
-        let Some(workspace) = self.workspaces_mut().find(|ws| ws.has_window(window)) else {
+        let Some(workspace) = self.workspace_with_window_mut(window) else {
             return false;
         };
         if !workspace.set_fullscreen_window_floating(window, floating) {
@@ -482,19 +473,19 @@ impl<W: LayoutElement> Layout<W> {
     pub fn toggle_focused_layout(
         &mut self,
         toggle: &swayward_ipc::command::LayoutToggle,
-    ) -> Option<(WorkspaceId, Vec<(NodeId, NodeId)>)> {
+    ) -> Option<(WorkspaceId, NodeRemap)> {
         let workspace = self.active_workspace_mut()?;
         let id = workspace.id();
         Some((id, workspace.toggle_focused_layout(toggle)))
     }
 
-    pub fn restore_focused_split_layout(&mut self) -> Option<(WorkspaceId, Vec<(NodeId, NodeId)>)> {
+    pub fn restore_focused_split_layout(&mut self) -> Option<(WorkspaceId, NodeRemap)> {
         let workspace = self.active_workspace_mut()?;
         let id = workspace.id();
         Some((id, workspace.restore_focused_split_layout()?))
     }
 
-    pub fn toggle_focused_layout_split(&mut self) -> Option<(WorkspaceId, Vec<(NodeId, NodeId)>)> {
+    pub fn toggle_focused_layout_split(&mut self) -> Option<(WorkspaceId, NodeRemap)> {
         let workspace = self.active_workspace_mut()?;
         let id = workspace.id();
         Some((id, workspace.toggle_focused_layout_split()))

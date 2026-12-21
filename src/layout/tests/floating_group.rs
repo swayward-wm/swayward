@@ -497,6 +497,53 @@ fn floating_tree_scratchpad_moves_the_whole_root() {
     layout.verify_invariants();
 }
 
+/// `root->scratchpad` names every view of a hidden group, not just one of them, so a group
+/// `[1, 2]` left with `order = [1]` is a broken scratchpad and must be caught rather than
+/// pass because one of its views happens to still be named.
+#[test]
+#[should_panic = "every view of a hidden scratchpad group must have a place"]
+fn hidden_floating_tree_missing_a_view_from_the_scratchpad_order_is_caught() {
+    let mut layout = hidden_floating_tree_layout();
+    assert_eq!(layout.scratchpad_order(), &[1, 2]);
+
+    layout.scratchpad.forget(&2);
+
+    layout.verify_invariants();
+}
+
+/// The whole group is in the order, so the check the above test trips is not trivially
+/// failing.
+#[test]
+fn hidden_floating_tree_keeps_every_view_in_the_scratchpad_order() {
+    let layout = hidden_floating_tree_layout();
+
+    layout.verify_invariants();
+}
+
+/// A layout whose scratchpad hides one group holding views 1 and 2.
+fn hidden_floating_tree_layout() -> Layout<TestWindow> {
+    let mut layout = Layout::default();
+    Op::AddOutput(1).apply(&mut layout);
+    for id in 1..=2 {
+        Op::AddWindow {
+            params: TestWindowParams::new(id),
+        }
+        .apply(&mut layout);
+    }
+    let workspace = layout.active_workspace_mut().unwrap();
+    workspace.tiling_mut().focus_root();
+    let root = workspace.tiling().focus().unwrap();
+    let (subtree, old_parent) = workspace.detach_tiling_subtree(root).unwrap();
+    workspace.tiling_mut().finish_subtree_detach(old_parent);
+    workspace.floating_mut().add_tree(
+        subtree,
+        Rectangle::new((100., 120.).into(), (600., 450.).into()),
+    );
+
+    layout.move_to_scratchpad(Some(&1));
+    layout
+}
+
 #[test]
 fn mixed_layer_selection_filters_one_global_focus_order() {
     let output = test_output();
@@ -872,6 +919,68 @@ fn unfloat_last_group_after_focusing_parent_deactivates_floating() {
     assert!(!workspace.floating_is_active());
 }
 
+#[test]
+fn directional_focus_from_singleton_group_root_reaches_the_neighbor() {
+    let mut workspace = workspace_with_tiled(test_output(), 1);
+    workspace.tiling_mut().focus_root();
+    let root = workspace.tiling().focus().unwrap();
+    let (subtree, old_parent) = workspace.detach_tiling_subtree(root).unwrap();
+    workspace.tiling_mut().finish_subtree_detach(old_parent);
+    let (root, _) = workspace.floating_mut().add_tree(
+        subtree,
+        Rectangle::new((100., 120.).into(), (300., 300.).into()),
+    );
+    let tile = workspace.make_tile(TestWindow::new(TestWindowParams::new(2)));
+    let floating = workspace.floating_mut();
+    floating.add_tile(tile, true);
+    floating.move_window(
+        Some(&2),
+        PositionChange::SetFixed(800.),
+        PositionChange::SetFixed(120.),
+        false,
+    );
+    assert!(floating.restore_tree_focus(&1, Some(root)));
+    assert_eq!(floating.focused_tree_node(), Some(root));
+
+    assert!(floating.focus_direction_without_wrap(tiling_tree::Direction::Right));
+    assert_eq!(floating.active_window().unwrap().id(), &2);
+}
+
+#[test]
+fn untargeted_resize_end_cancels_group_root_resize() {
+    let (mut workspace, _) = floating_group_workspace();
+    let floating = workspace.floating_mut();
+    assert!(floating.tree_root_resize_begin(1, ResizeEdge::RIGHT, (1280., 720.).into()));
+    assert!(floating.interactive_resize_update(&1, (30., 0.).into()));
+
+    floating.interactive_resize_end(None);
+
+    assert!(!floating.interactive_resize_update(&1, (60., 0.).into()));
+}
+
+#[test]
+fn untargeted_resize_end_cancels_group_child_resize() {
+    let (mut workspace, _) = floating_group_workspace();
+    let floating = workspace.floating_mut();
+    assert!(floating.interactive_resize_begin(1, ResizeEdge::RIGHT));
+    assert!(floating.interactive_resize_update(&1, (30., 0.).into()));
+
+    floating.interactive_resize_end(None);
+
+    assert!(!floating.interactive_resize_update(&1, (60., 0.).into()));
+}
+
+#[test]
+fn inactive_standalone_insertion_keeps_the_floating_group_active() {
+    let (mut workspace, _) = floating_group_workspace();
+    let active = *workspace.floating().active_window().unwrap().id();
+    let tile = workspace.make_tile(TestWindow::new(TestWindowParams::new(3)));
+    workspace.floating_mut().add_tile(tile, false);
+
+    assert!(workspace.floating().window_is_floating_root(&3));
+    assert_eq!(workspace.floating().active_window().unwrap().id(), &active);
+}
+
 /// Sway keeps one stacking list for every floating container, whether a view
 /// or a split: a newly floated container goes on top (workspace_add_floating
 /// appends, sway/tree/workspace.c:961-971) and activation raises it
@@ -897,6 +1006,45 @@ fn floating_windows_and_groups_share_one_stacking_order() {
     assert_eq!(workspace.floating().stacking_order(), [None, Some(root)]);
     workspace.activate_window(&3);
     assert_eq!(workspace.floating().stacking_order(), [Some(root), None]);
+}
+
+#[test]
+fn mixed_restack_and_root_conversion_keep_ipc_stack_stamps() {
+    use crate::layout::floating_tree::StackSlot::{Tree, Window};
+
+    let (mut workspace, root) = floating_group_workspace();
+    for id in [3, 4] {
+        let tile = workspace.make_tile(TestWindow::new(TestWindowParams::new(id)));
+        workspace.floating_mut().add_tile(tile, false);
+    }
+    let floating = workspace.floating_mut();
+    floating.restack_above(&Tree(root), &Window(3));
+    assert_eq!(
+        floating.stacking_stamps(),
+        [(Window(4), 6), (Tree(root), 5), (Window(3), 4)]
+    );
+    floating.restack_above(&Window(3), &Window(4));
+    assert_eq!(
+        floating.stacking_stamps(),
+        [(Window(3), 9), (Window(4), 8), (Tree(root), 7)]
+    );
+
+    assert!(floating.split_window(&4, tiling_tree::Layout::SplitV, false));
+    let promoted = floating.tree_root_for_window(&4).unwrap();
+    assert_eq!(
+        floating.stacking_stamps(),
+        [(Window(3), 9), (Tree(promoted), 8), (Tree(root), 7)]
+    );
+    let leaf = floating
+        .tree(promoted)
+        .unwrap()
+        .node_for_window(&4)
+        .unwrap();
+    assert!(floating.flatten_tree_node(leaf).is_some());
+    assert_eq!(
+        floating.stacking_stamps(),
+        [(Window(3), 9), (Window(4), 8), (Tree(root), 7)]
+    );
 }
 
 /// A move inside a floating group stops at the group's root: the root is the

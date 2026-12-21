@@ -2,6 +2,34 @@
 
 use super::*;
 
+/// A sway workspace's identity: the name clients address it by, its number, or both.
+///
+/// Sway keeps both on the workspace (`ws->name` and `ws->num`,
+/// sway/sway/tree/workspace.c:235-258): `workspace 3` yields a number with no name,
+/// `workspace web` a name with no number, and `workspace 3:web` both. Carrying the pair as
+/// one value keeps the two halves from being swapped or applied separately on the way to
+/// [`Workspace::set_sway_identity`], which is the only place a workspace becomes
+/// addressable.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SwayIdentity {
+    pub name: Option<String>,
+    pub number: Option<i32>,
+}
+
+impl SwayIdentity {
+    pub fn new(name: Option<String>, number: Option<i32>) -> Self {
+        Self { name, number }
+    }
+
+    /// An identity that only numbers the workspace, as `workspace 3` does.
+    pub fn numbered(number: i32) -> Self {
+        Self {
+            name: None,
+            number: Some(number),
+        }
+    }
+}
+
 impl<W: LayoutElement> Workspace<W> {
     pub fn sway_name(&self) -> Option<String> {
         self.name
@@ -9,8 +37,14 @@ impl<W: LayoutElement> Workspace<W> {
             .or_else(|| self.number.map(|number| number.to_string()))
     }
 
+    /// The name a client sees for this workspace.
+    ///
+    /// `index` is only a fallback for the initial workspace before startup has assigned its
+    /// sway identity; it resolves through [`Workspace::sway_display_number`], so the name and
+    /// the number a client sees never disagree.
     pub fn sway_display_name(&self, index: usize) -> String {
-        self.sway_name().unwrap_or_else(|| (index + 1).to_string())
+        self.sway_name()
+            .unwrap_or_else(|| self.sway_display_number(index).to_string())
     }
 
     /// The number a client sees for this workspace.
@@ -30,9 +64,9 @@ impl<W: LayoutElement> Workspace<W> {
         self.number
     }
 
-    pub fn set_sway_identity(&mut self, name: Option<String>, number: Option<i32>) {
-        self.name = name;
-        self.number = number;
+    pub fn set_sway_identity(&mut self, identity: SwayIdentity) {
+        self.name = identity.name;
+        self.number = identity.number;
     }
 
     pub fn set_persistent_name(&mut self, name: String) {

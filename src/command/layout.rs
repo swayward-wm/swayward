@@ -3,9 +3,10 @@ use swayward_ipc::CommandOutcome;
 use super::{failure, tiling_target, CommandTarget, Layout, LayoutToggle, Toggle};
 use crate::layout::tiling_tree::NodeId;
 use crate::layout::workspace::WorkspaceId;
+use crate::layout::NodeRemap;
 use crate::swayward::State;
 
-fn remap_marks(state: &mut State, remapped: Option<(WorkspaceId, Vec<(NodeId, NodeId)>)>) {
+fn remap_marks(state: &mut State, remapped: Option<(WorkspaceId, NodeRemap)>) {
     if let Some((_, remapped)) = remapped {
         state.swayward.remap_container_marks(remapped);
     }
@@ -271,7 +272,7 @@ fn floating_group_targeted(
     f: impl FnOnce(
         &mut crate::layout::tiling_tree::TilingTree<crate::window::Mapped>,
         NodeId,
-    ) -> Option<Vec<(NodeId, NodeId)>>,
+    ) -> Option<NodeRemap>,
 ) -> Option<Result<(), CommandOutcome>> {
     let CommandTarget::Window(window) = target else {
         return None;

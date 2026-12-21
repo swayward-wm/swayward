@@ -13,10 +13,10 @@ fn mapping_under_fullscreen_preserves_focus_and_sibling_percents() {
     let first_geometry = t.geometry(first).unwrap();
     assert_eq!(first_geometry.size.w, t.view_size().w / 2.);
     assert_eq!(ipc_deco_rect(&t, 3), None);
-    let TreeNode::Split { percents, .. } = &t.nodes[&t.root].value else {
+    let TreeNode::Split { children, .. } = &t.nodes[&t.root].value else {
         panic!("root must be a split");
     };
-    assert_eq!(percents.len(), 3);
+    assert_eq!(children.percents().len(), 3);
     assert_eq!(t.nodes[&first].parent, Some(t.root));
     assert_eq!(t.nodes[&mapped].parent, Some(t.root));
     let IpcNode::Split { children, .. } = t.ipc_tree() else {

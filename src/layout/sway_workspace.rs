@@ -7,6 +7,26 @@ use crate::command::NO_PREVIOUS_WORKSPACE;
 /// Where a workspace lives: its output, if any, and its index there.
 type SeatWorkspacePosition = (Option<Output>, usize);
 
+/// The seat's standing on the view a `move ... to workspace` command carries.
+#[derive(Clone, Copy)]
+struct MovedViewFocus {
+    /// The view never had seat focus, so it sits at the tail of sway's focus stack.
+    never_focused: bool,
+    /// The view is the seat focus, so focus follows it to the destination.
+    was_focused: bool,
+}
+
+/// Where a `workspace <target>` or `move ... to workspace <target>` command lands.
+pub(super) struct SwayWorkspaceTarget {
+    /// The output holding the workspace, `None` while no output is connected.
+    pub(super) output: Option<Output>,
+    /// The workspace's index on that output, or among the workspaces waiting without one.
+    pub(super) index: usize,
+    /// The workspace itself. The index is only valid until the next mutation re-sorts an
+    /// output's workspaces, so a caller that mutates in between must use this instead.
+    pub(super) workspace: WorkspaceId,
+}
+
 /// Sway's `CMD_FAILURE` for `move ... to workspace back_and_forth` without
 /// history (sway/commands/move.c:465-466).
 const MOVE_NO_PREVIOUS_WORKSPACE: &str = "No workspace was previously active.";
@@ -89,10 +109,10 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     fn create_workspace_at(&mut self, output: &Output, index: usize) -> WorkspaceId {
-        let (name, number) = self.next_free_workspace_identity();
-        let layout_config = self.workspace_layout_config(name.as_deref(), number);
+        let identity = self.next_free_workspace_identity();
+        let layout_config = self.workspace_layout_config(identity.name.as_deref(), identity.number);
         let monitor = self.monitor_for_output_mut(output).unwrap();
-        let id = monitor.add_sway_workspace_at(index, name, number, layout_config);
+        let id = monitor.add_sway_workspace_at(index, identity, layout_config);
         monitor.sort_sway_workspaces();
         id
     }
@@ -237,10 +257,7 @@ impl<W: LayoutElement> Layout<W> {
 
     /// Sway's `arrange_workspace` on the workspace holding `window`.
     pub fn arrange_sway_workspace_of(&mut self, window: &W::Id) {
-        if let Some(workspace) = self
-            .workspaces_mut()
-            .find(|workspace| workspace.has_window(window))
-        {
+        if let Some(workspace) = self.workspace_with_window_mut(window) {
             workspace.tiling_mut().arrange_workspace();
             workspace.sync_floating_arrange();
         }
@@ -383,8 +400,7 @@ impl<W: LayoutElement> Layout<W> {
             return Ok(());
         }
 
-        let (name, number) = sway_workspace_identity(target)?;
-        let (output, index) = self.create_sway_workspace(name, number)?;
+        let (output, index) = self.create_sway_workspace(sway_workspace_identity(target)?)?;
         // Sway's workspace_switch focuses the new workspace, and with it the
         // output it was created on.
         self.activate_workspace_at(Some(&output), index);
@@ -482,11 +498,11 @@ impl<W: LayoutElement> Layout<W> {
         let declared = self.workspace_configs.iter().any(|config| {
             config.name.0.eq_ignore_ascii_case(&new_name) && config.sway_output_assignment.is_none()
         });
-        let (name, number) = sway_identity_from_name(new_name);
+        let identity = sway_identity_from_name(new_name);
         let workspace = self
             .workspace_mut(id)
             .ok_or_else(|| "There is no workspace with that name".to_owned())?;
-        workspace.set_sway_identity(name, number);
+        workspace.set_sway_identity(identity);
         workspace.set_persistent(declared);
         self.reap_outputless_workspaces();
         if let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set {
@@ -607,15 +623,12 @@ impl<W: LayoutElement> Layout<W> {
     pub(super) fn replacement_identity_for(
         &self,
         old_output: Option<&Output>,
-    ) -> (
-        (Option<String>, Option<i32>),
-        Option<swayward_config::LayoutPart>,
-    ) {
+    ) -> (SwayIdentity, Option<swayward_config::LayoutPart>) {
         let identity = old_output
             .and_then(|output| self.next_initial_workspace_name_for_output(Some(output)))
             .map(sway_identity_from_name)
             .unwrap_or_else(|| self.next_free_workspace_identity_for_output(old_output));
-        let layout_config = self.workspace_layout_config(identity.0.as_deref(), identity.1);
+        let layout_config = self.workspace_layout_config(identity.name.as_deref(), identity.number);
         (identity, layout_config)
     }
 
@@ -736,10 +749,7 @@ impl<W: LayoutElement> Layout<W> {
                     .then(|| (monitor.map(|monitor| monitor.output().clone()), index))
             })
             .ok_or_else(|| "target workspace does not exist".to_owned())?;
-        let source_output = self
-            .workspaces()
-            .find(|(_, _, workspace)| workspace.has_window(window))
-            .and_then(|(monitor, _, _)| monitor.map(|monitor| monitor.output().clone()));
+        let source_output = self.output_with_window(window);
         if target_output != source_output {
             let output =
                 target_output.ok_or_else(|| "target workspace has no output".to_owned())?;
@@ -760,7 +770,28 @@ impl<W: LayoutElement> Layout<W> {
             .map(|monitor| monitor.active_workspace_ref().id())
     }
 
+    /// Where `target` lands, creating the workspace it names when it does not exist.
     pub(super) fn resolve_sway_workspace_target(
+        &mut self,
+        target: crate::command::WorkspaceTarget,
+    ) -> Result<SwayWorkspaceTarget, String> {
+        let (output, index) = self.resolve_sway_workspace_position(target)?;
+        // Resolving a relative target, or creating one, re-sorts an output's workspaces, so
+        // the index alone goes stale the moment anything else moves. Name the workspace here
+        // once, while the index is still the one the resolution produced.
+        let workspace = self
+            .workspace_at(output.as_ref(), index)
+            .map(Workspace::id)
+            .ok_or_else(|| "target workspace does not exist".to_owned())?;
+        Ok(SwayWorkspaceTarget {
+            output,
+            index,
+            workspace,
+        })
+    }
+
+    /// [`Self::resolve_sway_workspace_target`] without naming the workspace it found.
+    fn resolve_sway_workspace_position(
         &mut self,
         target: crate::command::WorkspaceTarget,
     ) -> Result<(Option<Output>, usize), String> {
@@ -775,11 +806,22 @@ impl<W: LayoutElement> Layout<W> {
             let name = self
                 .previous_seat_workspace_name()
                 .ok_or(MOVE_NO_PREVIOUS_WORKSPACE)?;
-            self.resolve_sway_workspace_target(WorkspaceTarget::Name(name))
+            self.resolve_sway_workspace_position(WorkspaceTarget::Name(name))
         } else {
-            let (name, number) = sway_workspace_identity(target)?;
-            let (output, index) = self.create_sway_workspace(name, number)?;
+            let (output, index) = self.create_sway_workspace(sway_workspace_identity(target)?)?;
             Ok((Some(output), index))
+        }
+    }
+
+    /// The workspace at `index` on `output`, or at `index` among the workspaces waiting
+    /// without one.
+    fn workspace_at(&self, output: Option<&Output>, index: usize) -> Option<&Workspace<W>> {
+        match output {
+            Some(output) => self.monitor_for_output(output)?.workspaces.get(index),
+            None => self
+                .workspaces()
+                .nth(index)
+                .map(|(_, _, workspace)| workspace),
         }
     }
 
@@ -850,6 +892,78 @@ impl<W: LayoutElement> Layout<W> {
             .unwrap_or(target)
     }
 
+    /// The seat's standing on a view a `move ... to workspace` command carries, read
+    /// before the move so the arrival can be focused as sway would.
+    fn moved_view_focus(&self, moved_window: Option<&W::Id>) -> MovedViewFocus {
+        // A view that never had seat focus, such as one a `for_window` rule moves while it
+        // maps, before `should_focus` runs (sway/tree/view.c:943-957), sits at the tail of
+        // sway's focus stack (`seat_node_from_node`, sway/input/seat.c:349).
+        let never_focused = moved_window.is_some_and(|window| {
+            self.windows()
+                .any(|(_, mapped)| mapped.id() == window && mapped.focus_timestamp().is_none())
+        });
+        let was_focused = !never_focused
+            && moved_window
+                .is_some_and(|window| self.focus().map(|focused| focused.id()) == Some(window));
+        MovedViewFocus {
+            never_focused,
+            was_focused,
+        }
+    }
+
+    /// `move ... to workspace <target>` where the destination is the view's own workspace.
+    ///
+    /// `container_move_to_workspace` returns early for the current workspace, but
+    /// `cmd_move_container` still arranges the parent of the destination, the workspace's
+    /// focus-inactive tiling container (sway/commands/move.c:98-99, 199-207). Under
+    /// fullscreen that gives the fullscreen container its tiled slot.
+    fn move_within_own_workspace(&mut self, workspace: WorkspaceId, moved_window: Option<&W::Id>) {
+        if let Some(workspace) = self.workspace_mut(workspace) {
+            workspace.tiling_mut().arrange_fullscreen_parent();
+        }
+        // A tiled view not itself the destination moves beside it.
+        if let Some(node) = moved_window
+            .and_then(|window| self.workspace(workspace)?.tiling().node_for_window(window))
+        {
+            self.move_tiling_node_to_focus_inactive(workspace, node);
+        }
+    }
+
+    /// Settles the seat focus after a view arrived on `target_workspace`.
+    ///
+    /// The move may have been refused, so the target need not exist or hold the window any
+    /// more. Sway raises the destination's fullscreen container back above a view moved
+    /// under it (`workspace_focus_fullscreen`, sway/commands/move.c:96-110), so only
+    /// refocus the moved view when nothing else on the destination is fullscreen. A view
+    /// the move already ranked first keeps its new parent's place: attaching it raises
+    /// nothing (`container_add_child`, sway/tree/container.c:1426-1438).
+    fn settle_focus_after_move(
+        &mut self,
+        target_workspace: WorkspaceId,
+        moved_window: Option<&W::Id>,
+        target_workspace_focused: bool,
+        focus: MovedViewFocus,
+    ) {
+        if target_workspace_focused {
+            if let Some(workspace) = self.workspace_mut(target_workspace).filter(|workspace| {
+                moved_window
+                    .is_some_and(|window| workspace.tiling().node_for_window(window).is_some())
+            }) {
+                workspace.tiling_mut().focus_root();
+            }
+        }
+        let Some(window) = moved_window.filter(|_| focus.was_focused) else {
+            return;
+        };
+        if let Some(workspace) = self.workspace_mut(target_workspace).filter(|workspace| {
+            (workspace.fullscreen_window().is_none()
+                || workspace.fullscreen_contains_window(window))
+                && workspace.active_window().map(|active| active.id()) != Some(window)
+        }) {
+            workspace.activate_window(window);
+        }
+    }
+
     fn move_to_sway_workspace_inner(
         &mut self,
         window: Option<&W::Id>,
@@ -861,63 +975,23 @@ impl<W: LayoutElement> Layout<W> {
                 .and_then(Workspace::active_window)
                 .map(|window| window.id().clone())
         });
-        // A view that never had seat focus, such as one a `for_window` rule moves while it maps,
-        // before `should_focus` runs (sway/tree/view.c:943-957), sits at the tail of sway's
-        // focus stack (`seat_node_from_node`, sway/input/seat.c:349).
-        let moved_window_never_focused = moved_window.as_ref().is_some_and(|window| {
-            self.windows()
-                .any(|(_, mapped)| mapped.id() == window && mapped.focus_timestamp().is_none())
-        });
-        let moved_window_was_focused = !moved_window_never_focused
-            && moved_window
-                .as_ref()
-                .is_some_and(|window| self.focus().map(|focused| focused.id()) == Some(window));
+        let focus = self.moved_view_focus(moved_window.as_ref());
         let source_workspace = window
-            .and_then(|window| {
-                self.workspaces()
-                    .find(|(_, _, workspace)| workspace.has_window(window))
-                    .map(|(_, _, workspace)| workspace.id())
-            })
+            .and_then(|window| self.workspace_id_with_window(window))
             .or_else(|| self.active_workspace().map(Workspace::id));
         let target = source_workspace.map_or(target.clone(), |source| {
             self.resolve_move_workspace_target(source, target, auto_back_and_forth)
         });
-        let (target_output, target_index) = self.resolve_sway_workspace_target(target)?;
+        let SwayWorkspaceTarget {
+            output: target_output,
+            index: target_index,
+            workspace: target_workspace,
+        } = self.resolve_sway_workspace_target(target)?;
         let source_output = window
-            .and_then(|window| {
-                self.workspaces()
-                    .find(|(_, _, workspace)| workspace.has_window(window))
-                    .and_then(|(monitor, _, _)| monitor.map(|monitor| monitor.output().clone()))
-            })
+            .and_then(|window| self.output_with_window(window))
             .or_else(|| self.active_output().cloned());
-        let target_workspace = match target_output.as_ref() {
-            Some(output) => self
-                .monitor_for_output(output)
-                .and_then(|monitor| monitor.workspaces.get(target_index)),
-            None => self
-                .workspaces()
-                .nth(target_index)
-                .map(|(_, _, workspace)| workspace),
-        }
-        .map(Workspace::id)
-        .ok_or_else(|| "target workspace does not exist".to_owned())?;
         if source_workspace == Some(target_workspace) {
-            // `container_move_to_workspace` returns early for the current
-            // workspace, but `cmd_move_container` still arranges the parent of
-            // the destination, the workspace's focus-inactive tiling container
-            // (sway/commands/move.c:98-99, 199-207). Under fullscreen that
-            // gives the fullscreen container its tiled slot.
-            if let Some(workspace) = self.workspace_mut(target_workspace) {
-                workspace.tiling_mut().arrange_fullscreen_parent();
-            }
-            // A tiled view not itself the destination moves beside it.
-            if let Some(node) = moved_window.as_ref().and_then(|window| {
-                self.workspace(target_workspace)?
-                    .tiling()
-                    .node_for_window(window)
-            }) {
-                self.move_tiling_node_to_focus_inactive(target_workspace, node);
-            }
+            self.move_within_own_workspace(target_workspace, moved_window.as_ref());
             return Ok(());
         }
         // A focused workspace node keeps focus when views arrive on it
@@ -925,15 +999,15 @@ impl<W: LayoutElement> Layout<W> {
         // So does an empty workspace for a view that never had focus: the workspace node is
         // ahead of it on the seat's stack, and `focus output` lands there
         // (sway/input/seat.c:1357-1372).
-        let target_workspace_focused = !moved_window_was_focused
+        let target_workspace_focused = !focus.was_focused
             && (self.active_workspace().is_some_and(|workspace| {
                 workspace.id() == target_workspace
                     && (workspace.is_workspace_focused() || workspace.active_window().is_none())
-            }) || moved_window_never_focused
+            }) || focus.never_focused
                 && self
                     .workspace(target_workspace)
                     .is_some_and(|workspace| !workspace.has_windows()));
-        let follows_moved_view = moved_window_was_focused
+        let follows_moved_view = focus.was_focused
             && moved_window.as_ref().is_some_and(|window| {
                 source_workspace
                     .and_then(|source| self.workspace(source))
@@ -959,33 +1033,12 @@ impl<W: LayoutElement> Layout<W> {
             }
             return Ok(());
         }
-        if target_workspace_focused {
-            if let Some(workspace) = self.workspace_mut(target_workspace).filter(|workspace| {
-                moved_window
-                    .as_ref()
-                    .is_some_and(|window| workspace.tiling().node_for_window(window).is_some())
-            }) {
-                workspace.tiling_mut().focus_root();
-            }
-        }
-        if let Some(window) = moved_window.filter(|_| moved_window_was_focused) {
-            // The move may have been refused, so the target need not exist or
-            // hold the window any more.
-            // Sway then raises the destination's fullscreen container back
-            // above a view moved under it (`workspace_focus_fullscreen`,
-            // sway/commands/move.c:96-110), so only refocus the moved view when
-            // nothing else on the destination is fullscreen.
-            // A view the move already ranked first keeps its new parent's
-            // place: attaching it raises nothing (`container_add_child`,
-            // sway/tree/container.c:1426-1438).
-            if let Some(workspace) = self.workspace_mut(target_workspace).filter(|workspace| {
-                (workspace.fullscreen_window().is_none()
-                    || workspace.fullscreen_contains_window(&window))
-                    && workspace.active_window().map(|active| active.id()) != Some(&window)
-            }) {
-                workspace.activate_window(&window);
-            }
-        }
+        self.settle_focus_after_move(
+            target_workspace,
+            moved_window.as_ref(),
+            target_workspace_focused,
+            focus,
+        );
         Ok(())
     }
 
@@ -1089,6 +1142,35 @@ impl<W: LayoutElement> Layout<W> {
     /// The workspace with `id`, on any output or none.
     pub fn workspace_mut(&mut self, id: WorkspaceId) -> Option<&mut Workspace<W>> {
         self.workspaces_mut().find(|workspace| workspace.id() == id)
+    }
+
+    /// The workspace holding `window`, on any output or none.
+    ///
+    /// A window lives on at most one workspace, so the first match is the only one. A
+    /// window hidden on the scratchpad belongs to no workspace and yields `None`.
+    pub fn workspace_with_window(&self, window: &W::Id) -> Option<&Workspace<W>> {
+        self.workspaces()
+            .find(|(_, _, workspace)| workspace.has_window(window))
+            .map(|(_, _, workspace)| workspace)
+    }
+
+    /// See [`Self::workspace_with_window`].
+    pub fn workspace_with_window_mut(&mut self, window: &W::Id) -> Option<&mut Workspace<W>> {
+        self.workspaces_mut()
+            .find(|workspace| workspace.has_window(window))
+    }
+
+    /// The id of the workspace holding `window`.
+    pub fn workspace_id_with_window(&self, window: &W::Id) -> Option<WorkspaceId> {
+        self.workspace_with_window(window).map(Workspace::id)
+    }
+
+    /// The output of the workspace holding `window`, `None` while it waits in
+    /// [`MonitorSet::NoOutputs`] or does not exist.
+    pub fn output_with_window(&self, window: &W::Id) -> Option<Output> {
+        self.workspaces()
+            .find(|(_, _, workspace)| workspace.has_window(window))
+            .and_then(|(monitor, _, _)| monitor.map(|monitor| monitor.output().clone()))
     }
 }
 

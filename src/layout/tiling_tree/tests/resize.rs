@@ -8,10 +8,10 @@ fn axis_resize_compensates_every_sibling() {
     let third = t.add_tile(tile(3, t.view_size()), InsertTarget::Focused);
     let fourth = t.add_tile(tile(4, t.view_size()), InsertTarget::Focused);
 
-    let TreeNode::Split { percents, .. } = &mut t.nodes.get_mut(&t.root).unwrap().value else {
+    let TreeNode::Split { children, .. } = &mut t.nodes.get_mut(&t.root).unwrap().value else {
         panic!("root must be a split");
     };
-    percents.fill(0.25);
+    children.percents_mut().fill(0.25);
     t.set_window_width(Some(&4), SizeChange::AdjustProportion(25.));
 
     // Sway rounds each child to whole pixels and gives the last the remainder

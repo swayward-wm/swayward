@@ -121,10 +121,7 @@ impl<W: LayoutElement> Layout<W> {
         if mode == Some(tiling_tree::FullscreenMode::Global) {
             self.activate_window(id);
         }
-        if let Some(workspace) = self
-            .workspaces_mut()
-            .find(|workspace| workspace.has_window(id))
-        {
+        if let Some(workspace) = self.workspace_with_window_mut(id) {
             workspace.activate_window(id);
             if workspace.is_floating(id) {
                 workspace.set_window_fullscreen(id, mode);

@@ -101,24 +101,17 @@ impl<W: LayoutElement> TilingTree<W> {
             let Some(child) = only_child.filter(|_| self.split_len(id) == Some(1)) else {
                 return;
             };
-            let Some(Node {
-                value: TreeNode::Split { children, .. },
-                ..
-            }) = self.nodes.get_mut(&parent)
-            else {
+            if self
+                .split_children_mut(parent)
+                .and_then(|children| children.replace(id, child))
+                .is_none()
+            {
                 return;
-            };
-            let Some(index) = children.iter().position(|node| *node == id) else {
-                return;
-            };
-            if let Some(slot) = children.get_mut(index) {
-                *slot = child;
             }
             self.nodes
                 .get_mut(&child)
                 .expect("invariant: a split's only child is present in the arena")
                 .parent = Some(parent);
-            self.rename_latent_share(parent, id, child);
             if let Some(fullscreen) = self.pending_modes.get(&id).and_then(|mode| mode.fullscreen) {
                 self.set_pending_fullscreen(child, Some(fullscreen));
             }
@@ -209,31 +202,15 @@ impl<W: LayoutElement> TilingTree<W> {
         let Some(child) = self.squashable_child(id) else {
             return;
         };
-        let (grandchildren, child_percents) = match self.nodes.get(&child).map(|node| &node.value) {
-            Some(TreeNode::Split {
-                children, percents, ..
-            }) => (children.clone(), percents.clone()),
-            _ => return,
-        };
-        let Some(Node {
-            value: TreeNode::Split {
-                children, percents, ..
-            },
-            ..
-        }) = self.nodes.get_mut(&parent)
-        else {
+        let Some(grandchildren) = self.split_children(child).cloned() else {
             return;
         };
-        let Some(index) = children.iter().position(|candidate| *candidate == id) else {
-            return;
-        };
-        children.remove(index);
-        let percent = percents.remove(index);
-        for (offset, (grandchild, child_percent)) in
-            grandchildren.iter().zip(child_percents).enumerate()
+        if self
+            .split_children_mut(parent)
+            .and_then(|children| children.adopt(id, &grandchildren, false))
+            .is_none()
         {
-            children.insert(index + offset, *grandchild);
-            percents.insert(index + offset, percent * child_percent);
+            return;
         }
         for grandchild in &grandchildren {
             self.nodes
@@ -251,23 +228,8 @@ impl<W: LayoutElement> TilingTree<W> {
         if self.focus == Some(id) || self.focus == Some(child) {
             self.set_focus_id(Some(replacement));
         }
-        self.adopt_latent_shares(parent, id, child);
         self.remove_node(id);
         self.remove_node(child);
-    }
-
-    /// A squash moves `child`'s children, with both of their fractions, into
-    /// `parent`, whose split runs along `child`'s axis (`container_squash`,
-    /// sway/tree/container.c:1686-1716).
-    fn adopt_latent_shares(&mut self, parent: NodeId, id: NodeId, child: NodeId) {
-        let latent = self
-            .split_meta_mut(child)
-            .map(|meta| std::mem::take(&mut meta.latent_shares))
-            .unwrap_or_default();
-        if let Some(meta) = self.split_meta_mut(parent) {
-            meta.latent_shares.retain(|(entry, _)| *entry != id);
-            meta.latent_shares.extend(latent);
-        }
     }
 
     /// Sway's `workspace_squash`, run only by directional moves
@@ -293,35 +255,9 @@ impl<W: LayoutElement> TilingTree<W> {
         else {
             return;
         };
-        let Some(Node {
-            value: TreeNode::Split {
-                children, percents, ..
-            },
-            ..
-        }) = self.nodes.get_mut(&parent)
-        else {
-            return;
-        };
-        let Some(index) = children.iter().position(|child| *child == fresh) else {
-            return;
-        };
-        if children.len() < 2 {
-            return;
-        }
-        let others: f64 = percents
-            .iter()
-            .enumerate()
-            .filter(|(position, _)| *position != index)
-            .map(|(_, percent)| percent)
-            .sum();
-        let average = others / (children.len() - 1) as f64;
-        if let Some(percent) = percents.get_mut(index) {
-            *percent = average;
-        }
-        let total: f64 = percents.iter().sum();
-        if total > 0. {
-            for percent in percents.iter_mut() {
-                *percent /= total;
+        if let Some(children) = self.split_children_mut(parent) {
+            if children.len() > 1 {
+                children.share_as_fresh(&[fresh]);
             }
         }
     }
@@ -342,54 +278,25 @@ impl<W: LayoutElement> TilingTree<W> {
             }
             return 0;
         };
-        let Some(TreeNode::Split {
-            children: grandchildren,
-            percents: grandchild_percents,
-            ..
-        }) = self.nodes.get(&child).map(|node| &node.value)
-        else {
+        let Some(moved) = self.split_children(child).cloned() else {
             return 0;
         };
-        let moved: Vec<_> = grandchildren
-            .iter()
-            .copied()
-            .zip(grandchild_percents.iter().copied())
-            .collect();
-        let Some(Node {
-            value: TreeNode::Split {
-                children, percents, ..
-            },
-            ..
-        }) = self.nodes.get_mut(&parent)
-        else {
+        if self
+            .split_children_mut(parent)
+            .and_then(|children| children.adopt(id, &moved, true))
+            .is_none()
+        {
             return 0;
-        };
-        let Some(index) = children.iter().position(|candidate| *candidate == id) else {
-            return 0;
-        };
-        children.remove(index);
-        percents.remove(index);
-        // Each grandchild goes in at the same index, so they end up reversed.
-        for (grandchild, percent) in &moved {
-            children.insert(index, *grandchild);
-            percents.insert(index, *percent);
         }
-        let total: f64 = percents.iter().sum();
-        if total > 0. {
-            for percent in percents.iter_mut() {
-                *percent /= total;
-            }
-        }
-        for (grandchild, _) in &moved {
+        for grandchild in &moved {
             self.nodes
                 .get_mut(grandchild)
                 .expect("invariant: every squashed grandchild is present in the arena")
                 .parent = Some(parent);
         }
         if self.focus == Some(id) || self.focus == Some(child) {
-            self.set_focus_id(Some(moved.last().map_or(parent, |(first, _)| *first)));
+            self.set_focus_id(Some(moved.last().copied().unwrap_or(parent)));
         }
-        self.adopt_latent_shares(parent, id, child);
         self.remove_node(id);
         self.remove_node(child);
         moved.len() as isize - 1

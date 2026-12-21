@@ -384,16 +384,13 @@ fn split_on_a_nonempty_workspace_wraps_children_and_focuses_the_wrapper() {
     t.split_focused(Layout::SplitV);
 
     let TreeNode::Split {
-        layout,
-        children,
-        percents,
-        ..
+        layout, children, ..
     } = &t.nodes[&t.root].value
     else {
         panic!("root must be a split");
     };
     assert_eq!(*layout, Layout::SplitV);
-    assert_eq!(percents, &[1.]);
+    assert_eq!(children.percents(), &[1.]);
     let [wrapper] = children.as_slice() else {
         panic!("workspace must contain one wrapper");
     };
@@ -403,9 +400,8 @@ fn split_on_a_nonempty_workspace_wraps_children_and_focuses_the_wrapper() {
         TreeNode::Split {
             layout: Layout::SplitH,
             children,
-            percents,
             ..
-        } if children == &[first, second] && percents == &[0.5, 0.5]
+        } if children.as_slice() == [first, second] && children.percents() == [0.5, 0.5]
     ));
     assert_eq!(t.nodes[&first].parent, Some(*wrapper));
     assert_eq!(t.nodes[&second].parent, Some(*wrapper));
@@ -477,7 +473,7 @@ fn stacked_layout_wraps_a_single_workspace_leaf() {
         assert!(matches!(
             &t.nodes[wrapper].value,
             TreeNode::Split { layout: actual, children, .. }
-                if *actual == layout && children == &[leaf]
+                if *actual == layout && children.as_slice() == [leaf]
         ));
         assert_eq!(t.nodes[&leaf].parent, Some(*wrapper));
         assert_eq!(t.focus(), Some(leaf));
@@ -510,7 +506,7 @@ fn layout_split_wraps_a_single_workspace_leaf_when_changing_axis() {
             layout: Layout::SplitV,
             children,
             ..
-        } if children == &[leaf]
+        } if children.as_slice() == [leaf]
     ));
     assert_eq!(t.nodes[&leaf].parent, Some(*wrapper));
     assert_eq!(t.focus(), Some(leaf));

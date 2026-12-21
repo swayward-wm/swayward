@@ -45,18 +45,9 @@ impl<W: LayoutElement> TilingTree<W> {
             let second = self
                 .child_index(parent, id)
                 .expect("invariant: the inserted tile is a child of its parent");
-            let TreeNode::Split {
-                children, percents, ..
-            } = &mut self
-                .nodes
-                .get_mut(&parent)
-                .expect("invariant: every child parent is present in the arena")
-                .value
-            else {
-                unreachable!()
-            };
-            children.swap(first, second);
-            percents.swap(first, second);
+            self.split_children_mut(parent)
+                .expect("invariant: the insertion parent is a split")
+                .swap_order(first, second);
         }
         id
     }
@@ -332,7 +323,7 @@ impl<W: LayoutElement> TilingTree<W> {
         };
         let mut parent = self.nodes.get(&id).and_then(|node| node.parent);
         while let Some(ancestor) = parent.filter(|ancestor| *ancestor != self.root) {
-            if self.leaf_ids_in(ancestor).len() > 1 {
+            if self.leaf_ids_in(ancestor).nth(1).is_some() {
                 return true;
             }
             parent = self.nodes.get(&ancestor).and_then(|node| node.parent);
@@ -355,7 +346,7 @@ impl<W: LayoutElement> TilingTree<W> {
             && !self.global_fullscreen_orphaned()
             && self.fullscreen_node().is_some_and(|fullscreen| {
                 self.fullscreen_mode(fullscreen) == Some(FullscreenMode::Global)
-                    && self.leaf_ids_in(fullscreen) == [id]
+                    && self.leaf_ids_in(fullscreen).eq([id])
             })
     }
 
@@ -414,8 +405,7 @@ impl<W: LayoutElement> TilingTree<W> {
         }
         let node = self.remove_node(id)?;
         if removed_fullscreen {
-            self.mapped_under_fullscreen.clear();
-            self.moved_under_fullscreen.clear();
+            self.clear_hidden_views();
             self.wrapper_arranged_boxes.clear();
         }
         let TreeNode::Leaf { mut tile } = node.value else {

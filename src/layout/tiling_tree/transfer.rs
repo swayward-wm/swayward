@@ -10,10 +10,7 @@ impl<W: LayoutElement> TilingTree<W> {
         }
         let parent = self.nodes.get(&id)?.parent?;
         let index = self.child_index(parent, id)?;
-        let percent = match &self.nodes.get(&parent)?.value {
-            TreeNode::Split { percents, .. } => *percents.get(index)?,
-            TreeNode::Leaf { .. } => return None,
-        };
+        let percent = *self.split_children(parent)?.percents().get(index)?;
         let focus_rank = self
             .focus_history
             .iter()
@@ -66,35 +63,22 @@ impl<W: LayoutElement> TilingTree<W> {
         }
         let mut remapped = Vec::new();
         let id = self.insert_detached_node(subtree.node, None, &mut remapped);
-        let TreeNode::Split {
-            children, percents, ..
-        } = &mut self
-            .nodes
-            .get_mut(&slot.parent)
-            .expect("invariant: the validated swap slot parent remains in the arena")
-            .value
-        else {
-            unreachable!()
-        };
-        let index = slot.index.min(children.len());
-        for percent in percents.iter_mut() {
-            *percent *= 1. - slot.percent;
-        }
-        children.insert(index, id);
-        percents.insert(index, slot.percent);
+        self.split_children_mut(slot.parent)
+            .expect("invariant: the validated swap slot parent remains a split")
+            .insert_at_share(slot.index, id, slot.percent);
         self.nodes
             .get_mut(&id)
             .expect("invariant: a freshly inserted detached node remains in the arena")
             .parent = Some(slot.parent);
-        let arrived = subtree.focus_history.clone();
-        self.reinsert_focus_history(subtree.focus_history, slot.focus_rank);
+        let arrived = remap_focus_history(subtree.focus_history, &remapped);
+        self.reinsert_focus_history(&arrived, slot.focus_rank);
         if !slot.focused {
             // Sway's focus stack is seat-wide, so a swapped-in view keeps its own place on it
             // rather than the departing container's: a view focused more recently than the
             // tabs beside it becomes the visible tab (`swap_places`, sway/tree/container.c:
             // 1717-1763; `view_is_visible`, sway/tree/view.c:1180-1193).
-            for window in arrived.iter().rev() {
-                self.rank_arrived_window_by_focus_timestamp(window);
+            for leaf in arrived.into_iter().rev() {
+                self.rank_arrived_leaf_by_focus_timestamp(leaf);
             }
         }
         if slot.focused || self.focus.is_none() {
@@ -111,12 +95,12 @@ impl<W: LayoutElement> TilingTree<W> {
         }
         self.interactive_resize = None;
         let root_focused = self.focus == Some(id);
-        let leaves = self.leaf_ids_in(id);
+        let leaves: HashSet<_> = self.leaf_ids_in(id).collect();
         let focus_history = self
             .focus_history
             .iter()
             .filter(|candidate| leaves.contains(candidate))
-            .filter_map(|leaf| self.tile(*leaf).map(|tile| tile.window().id().clone()))
+            .copied()
             .collect();
         let parent = if id == self.root {
             None
@@ -133,15 +117,10 @@ impl<W: LayoutElement> TilingTree<W> {
         self.fullscreen_tile_slot = false;
         if moved_fullscreen {
             self.fullscreen_pending_box = None;
-            self.mapped_under_fullscreen.clear();
-            self.moved_under_fullscreen.clear();
-            self.fullscreen_layout_wrappers.clear();
-            self.pre_layout_ipc_rects.clear();
+            self.clear_fullscreen_exclusions();
             self.stale_fullscreen_rects.clear();
             self.wrapper_arranged_boxes.clear();
             self.fullscreen_rearranged = false;
-            self.unarranged_under_fullscreen.clear();
-            self.split_under_fullscreen.clear();
         }
         self.focus = self.focused_leaf_in(self.root);
         self.request_window_sizes();
@@ -166,14 +145,12 @@ impl<W: LayoutElement> TilingTree<W> {
         let TreeNode::Split {
             layout,
             children,
-            percents,
             meta,
         } = std::mem::replace(
             &mut self.nodes.get_mut(&id)?.value,
             TreeNode::Split {
                 layout: root_layout,
-                children: Vec::new(),
-                percents: Vec::new(),
+                children: SplitChildren::default(),
                 meta: SplitMeta::default(),
             },
         )
@@ -182,21 +159,19 @@ impl<W: LayoutElement> TilingTree<W> {
         };
         self.empty_representation_layout = Some(root_layout);
         let children = children
-            .into_iter()
-            .map(|child| self.take_detached_node(child))
-            .collect::<Option<Vec<_>>>()?;
+            .try_map(|child| self.take_detached_node(child).ok_or(()))
+            .ok()?;
         // The emptied root stays behind with its ID, like sway's workspace
         // keeping its identity while `workspace_wrap_children` creates a new
         // container (`sway/tree/workspace.c:898-910`). Handing the root's ID
         // to the detached split would leave the ID live in both trees.
-        Some(DetachedNode::Split {
+        Some(DetachedNode::Split(DetachedSplit {
             old_id: NodeId(NODE_ID_COUNTER.next()),
             layout,
             children,
-            percents,
             meta,
             pending_mode: self.pending_modes.remove(&id),
-        })
+        }))
     }
 
     pub fn attach_subtree(
@@ -278,16 +253,12 @@ impl<W: LayoutElement> TilingTree<W> {
         let focus_history = subtree.focus_history;
         let wrapped_workspace = subtree.wrapped_workspace;
         let mut remapped = Vec::new();
-        let node = if self.is_empty() && unwrap_into_empty_root {
-            match subtree.node.into_split() {
-                Ok(split) => {
-                    self.attach_split_to_empty_root(split, focus_history, &mut remapped);
-                    return (self.root, remapped);
-                }
-                Err(node) => node,
+        let node = match subtree.node {
+            DetachedNode::Split(split) if self.is_empty() && unwrap_into_empty_root => {
+                self.attach_split_to_empty_root(split, focus_history, &mut remapped);
+                return (self.root, remapped);
             }
-        } else {
-            subtree.node
+            node => node,
         };
         let height = node.height();
         let id = self.insert_detached_node(node, None, &mut remapped);
@@ -315,7 +286,7 @@ impl<W: LayoutElement> TilingTree<W> {
         if wrapped_workspace {
             self.ipc_stale_nodes.insert(id);
         }
-        self.restore_transferred_focus(focus_history);
+        self.restore_transferred_focus(focus_history, &remapped);
         if self.focus.is_none() {
             self.set_focus_id(self.focused_leaf_in(id));
         }
@@ -348,14 +319,13 @@ impl<W: LayoutElement> TilingTree<W> {
     fn attach_split_to_empty_root(
         &mut self,
         split: DetachedSplit<W>,
-        focus_history: Vec<W::Id>,
+        focus_history: Vec<NodeId>,
         remapped: &mut Vec<(NodeId, NodeId)>,
     ) {
         let DetachedSplit {
             old_id,
             layout,
             children,
-            percents: detached_percents,
             meta: detached_meta,
             pending_mode,
         } = split;
@@ -379,43 +349,25 @@ impl<W: LayoutElement> TilingTree<W> {
             meta.title_format = detached_meta.title_format;
         }
         meta.sticky |= detached_meta.sticky;
-        meta.fraction_axis = detached_meta.fraction_axis;
-        meta.latent_shares = detached_meta.latent_shares;
         if let Some(mode) = pending_mode {
             self.pending_modes.insert(self.root, mode);
         }
-        let ids = children
-            .into_iter()
-            .map(|child| self.insert_detached_node(child, Some(self.root), remapped))
-            .collect::<Vec<_>>();
-        let Some(TreeNode::Split {
-            children, percents, ..
-        }) = self.nodes.get_mut(&self.root).map(|node| &mut node.value)
-        else {
-            unreachable!();
-        };
-        *percents = detached_percents;
-        *children = ids;
-        self.remap_latent_shares(self.root, remapped);
+        let attached = self.insert_detached_children(children, self.root, remapped);
+        *self
+            .split_children_mut(self.root)
+            .expect("invariant: the root is a split") = attached;
         self.has_had_tile = true;
-        self.restore_transferred_focus(focus_history);
+        self.restore_transferred_focus(focus_history, remapped);
         self.request_window_sizes();
     }
 
-    /// Moves the leaves of `windows` to focus-history rank `rank`, keeping their relative
-    /// order; windows without a leaf in this tree are skipped.
-    pub(super) fn reinsert_focus_history(&mut self, windows: Vec<W::Id>, rank: usize) {
-        for window in windows.into_iter().rev() {
-            if let Some(leaf) = self.node_for_window(&window) {
-                self.focus_history.retain(|candidate| *candidate != leaf);
-                self.focus_history
-                    .insert(rank.min(self.focus_history.len()), leaf);
-            }
-        }
-    }
-
-    pub(super) fn restore_transferred_focus(&mut self, focus_history: Vec<W::Id>) {
-        self.reinsert_focus_history(focus_history, usize::from(self.focus.is_some()));
+    pub(super) fn restore_transferred_focus(
+        &mut self,
+        history: Vec<NodeId>,
+        remapped: &[(NodeId, NodeId)],
+    ) {
+        let history = remap_focus_history(history, remapped);
+        self.reinsert_focus_history(&history, usize::from(self.focus.is_some()));
         if self.focus.is_none() {
             self.set_focus_id(self.focused_leaf_in(self.root));
         }
@@ -444,19 +396,16 @@ impl<W: LayoutElement> TilingTree<W> {
             TreeNode::Split {
                 layout,
                 children,
-                percents,
                 meta,
-            } => Some(DetachedNode::Split {
+            } => Some(DetachedNode::Split(DetachedSplit {
                 old_id: id,
                 layout,
                 children: children
-                    .into_iter()
-                    .map(|child| self.take_detached_node(child))
-                    .collect::<Option<Vec<_>>>()?,
-                percents,
+                    .try_map(|child| self.take_detached_node(child).ok_or(()))
+                    .ok()?,
                 meta,
                 pending_mode,
-            }),
+            })),
             TreeNode::Leaf { tile } => Some(DetachedNode::Leaf {
                 old_id: id,
                 tile,
@@ -473,25 +422,7 @@ impl<W: LayoutElement> TilingTree<W> {
         remapped: &mut Vec<(NodeId, NodeId)>,
     ) -> NodeId {
         match node {
-            DetachedNode::Split {
-                old_id,
-                layout,
-                children,
-                percents,
-                meta,
-                pending_mode,
-            } => self.insert_detached_split(
-                DetachedSplit {
-                    old_id,
-                    layout,
-                    children,
-                    percents,
-                    meta,
-                    pending_mode,
-                },
-                parent,
-                remapped,
-            ),
+            DetachedNode::Split(split) => self.insert_detached_split(split, parent, remapped),
             DetachedNode::Leaf {
                 old_id,
                 mut tile,
@@ -531,7 +462,6 @@ impl<W: LayoutElement> TilingTree<W> {
             old_id,
             layout,
             children,
-            percents,
             meta,
             pending_mode,
         } = split;
@@ -541,8 +471,7 @@ impl<W: LayoutElement> TilingTree<W> {
                 parent,
                 value: TreeNode::Split {
                     layout,
-                    children: Vec::new(),
-                    percents,
+                    children: SplitChildren::default(),
                     meta,
                 },
             },
@@ -550,30 +479,46 @@ impl<W: LayoutElement> TilingTree<W> {
         if id != old_id {
             remapped.push((old_id, id));
         }
-        let children = children
-            .into_iter()
-            .map(|child| self.insert_detached_node(child, Some(id), remapped))
-            .collect();
-        let TreeNode::Split { children: slot, .. } = &mut self
-            .nodes
-            .get_mut(&id)
-            .expect("invariant: a freshly allocated split remains in the arena")
-            .value
-        else {
-            unreachable!();
-        };
-        *slot = children;
-        self.remap_latent_shares(id, remapped);
+        let attached = self.insert_detached_children(children, id, remapped);
+        *self
+            .split_children_mut(id)
+            .expect("invariant: the freshly allocated split is still a split") = attached;
         if let Some(mode) = pending_mode {
             self.pending_modes.insert(id, mode);
         }
         id
     }
 
-    /// Follows the children a reattach gave new IDs.
-    fn remap_latent_shares(&mut self, id: NodeId, remapped: &[(NodeId, NodeId)]) {
-        for &(old, new) in remapped {
-            self.rename_latent_share(id, old, new);
+    fn insert_detached_children(
+        &mut self,
+        children: SplitChildren<DetachedNode<W>>,
+        parent: NodeId,
+        remapped: &mut Vec<(NodeId, NodeId)>,
+    ) -> SplitChildren {
+        let mut child_ids = HashMap::new();
+        let mut children = children.map(|child| {
+            let old = child.old_id();
+            let id = self.insert_detached_node(child, Some(parent), remapped);
+            if id != old {
+                child_ids.insert(old, id);
+            }
+            id
+        });
+        children.remap_latent(|old| child_ids.get(&old).copied().unwrap_or(old));
+        children
+    }
+}
+
+/// Detached leaves keep their node IDs unless the receiving arena already owns
+/// them. Translate conflicts once, not by searching for each window again.
+fn remap_focus_history(mut history: Vec<NodeId>, remapped: &[(NodeId, NodeId)]) -> Vec<NodeId> {
+    if !remapped.is_empty() {
+        let ids: HashMap<_, _> = remapped.iter().copied().collect();
+        for leaf in &mut history {
+            if let Some(id) = ids.get(leaf) {
+                *leaf = *id;
+            }
         }
     }
+    history
 }

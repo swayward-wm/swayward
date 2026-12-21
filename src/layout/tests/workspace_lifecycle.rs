@@ -298,9 +298,9 @@ fn moving_the_only_workspace_replaces_it_before_reparenting() {
         unreachable!()
     };
     *active_monitor_idx = 0;
-    monitors[0].workspaces[0].set_sway_identity(None, Some(2));
+    monitors[0].workspaces[0].set_sway_identity(SwayIdentity::numbered(2));
     monitors[0].add_workspace_at(1);
-    monitors[1].workspaces[0].set_sway_identity(None, Some(3));
+    monitors[1].workspaces[0].set_sway_identity(SwayIdentity::numbered(3));
     let source = monitors[0].workspaces[0].id();
     let destination = monitors[1].output.clone();
 

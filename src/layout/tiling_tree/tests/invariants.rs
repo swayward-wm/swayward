@@ -101,10 +101,10 @@ fn invariant_rejects_non_positive_percentages() {
     let mut t = tree((1920., 1080.), 0.);
     t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);
     t.add_tile(tile(2, t.view_size()), InsertTarget::Focused);
-    let TreeNode::Split { percents, .. } = &mut t.nodes.get_mut(&t.root).unwrap().value else {
+    let TreeNode::Split { children, .. } = &mut t.nodes.get_mut(&t.root).unwrap().value else {
         unreachable!();
     };
-    *percents = vec![1.5, -0.5];
+    children.percents_mut().copy_from_slice(&[1.5, -0.5]);
 
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         t.check_invariants();

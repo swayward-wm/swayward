@@ -2,6 +2,239 @@
 
 use super::*;
 
+/// Sway's synthetic scratchpad workspace: the containers hidden on it, and the order
+/// `root->scratchpad` keeps every scratchpad container in.
+///
+/// The three collections are one state. `order` names every scratchpad window, shown or
+/// hidden, while `tiles` and `trees` hold only the hidden ones, so a window in `tiles` or
+/// `trees` must also be in `order`. As three fields on `Layout` nothing but care stopped a
+/// path from updating one and not the others; here `Scratchpad::verify_invariants` (test
+/// builds only) checks the correspondence, and the mutators that have to touch two of them
+/// at once are the only way in.
+#[derive(Debug)]
+pub struct Scratchpad<W: LayoutElement> {
+    /// Hidden lone views, oldest first.
+    tiles: VecDeque<RemovedTile<W>>,
+    /// Hidden floating container roots, oldest first.
+    trees: VecDeque<floating_tree::RemovedFloatingTree<W>>,
+    /// Every scratchpad window, shown or hidden, in `root->scratchpad` order.
+    order: Vec<W::Id>,
+}
+
+impl<W: LayoutElement> Default for Scratchpad<W> {
+    fn default() -> Self {
+        Self {
+            tiles: VecDeque::new(),
+            trees: VecDeque::new(),
+            order: Vec::new(),
+        }
+    }
+}
+
+impl<W: LayoutElement> Scratchpad<W> {
+    /// Every scratchpad window, shown or hidden, in `root->scratchpad` order.
+    pub fn order(&self) -> &[W::Id] {
+        &self.order
+    }
+
+    /// Whether `window` is a scratchpad container at all, shown or hidden.
+    pub fn contains(&self, window: &W::Id) -> bool {
+        self.order.contains(window)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    /// Whether `window` is hidden right now, as a lone view or inside a hidden group.
+    pub fn hides(&self, window: &W::Id) -> bool {
+        self.tile_index(window).is_some() || self.tree_index(window).is_some()
+    }
+
+    pub fn hidden_tiles(&self) -> impl Iterator<Item = &RemovedTile<W>> {
+        self.tiles.iter()
+    }
+
+    pub fn hidden_tiles_mut(&mut self) -> impl Iterator<Item = &mut RemovedTile<W>> {
+        self.tiles.iter_mut()
+    }
+
+    pub fn hidden_trees(&self) -> impl Iterator<Item = &floating_tree::RemovedFloatingTree<W>> {
+        self.trees.iter()
+    }
+
+    pub fn hidden_trees_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut floating_tree::RemovedFloatingTree<W>> {
+        self.trees.iter_mut()
+    }
+
+    /// Every hidden window: the lone views, then the views of each hidden group.
+    pub fn hidden_windows(&self) -> impl Iterator<Item = &W> {
+        self.tiles
+            .iter()
+            .map(|removed| removed.tile.window())
+            .chain(self.trees.iter().flat_map(|removed| removed.windows()))
+    }
+
+    /// See [`Self::hidden_windows`].
+    pub fn hidden_windows_mut(&mut self) -> impl Iterator<Item = &mut W> {
+        self.tiles
+            .iter_mut()
+            .map(|removed| removed.tile.window_mut())
+            .chain(
+                self.trees
+                    .iter_mut()
+                    .flat_map(|removed| removed.tree.tiles_mut().map(|tile| tile.window_mut())),
+            )
+    }
+
+    /// The hidden lone view at `index`.
+    pub fn hidden_tile(&self, index: usize) -> Option<&RemovedTile<W>> {
+        self.tiles.get(index)
+    }
+
+    /// The index of the hidden lone view `window`.
+    pub fn tile_index(&self, window: &W::Id) -> Option<usize> {
+        self.tiles
+            .iter()
+            .position(|removed| removed.tile.window().id() == window)
+    }
+
+    /// The index of the hidden group holding `window`.
+    pub fn tree_index(&self, window: &W::Id) -> Option<usize> {
+        self.trees
+            .iter()
+            .position(|removed| removed.contains_window(window))
+    }
+
+    /// Appends `window` to the scratchpad order, or moves it to the end if it is already
+    /// there. Sway appends a new scratchpad container and moves a hidden one to the end
+    /// (`root_scratchpad_add_container`, `root_scratchpad_hide`, sway/tree/root.c:123,230).
+    pub fn remember(&mut self, window: W::Id) {
+        self.order.retain(|id| *id != window);
+        self.order.push(window);
+    }
+
+    /// Drops `window` from the scratchpad, shown or hidden.
+    pub fn forget(&mut self, window: &W::Id) {
+        self.order.retain(|id| id != window);
+    }
+
+    /// Gives `heir` the place `window` held in the scratchpad order.
+    pub fn pass_place(&mut self, window: &W::Id, heir: &W::Id) {
+        for id in &mut self.order {
+            if id == window {
+                *id = heir.clone();
+            }
+        }
+    }
+
+    /// Replaces the order wholesale, for a show that must leave it untouched.
+    pub fn restore_order(&mut self, order: Vec<W::Id>) {
+        self.order = order;
+    }
+
+    /// Hides `removed`, which must already be in the order.
+    pub fn hide_tile(&mut self, removed: RemovedTile<W>) {
+        debug_assert!(self.contains(removed.tile.window().id()));
+        self.tiles.push_back(removed);
+    }
+
+    /// Hides `removed`, whose views must *all* already be in the order. A hidden group is a
+    /// single scratchpad container, but `root->scratchpad` names every view below it, so
+    /// [`Self::take_hidden`] can forget exactly the one it takes out of the group.
+    pub fn hide_tree(&mut self, removed: floating_tree::RemovedFloatingTree<W>) {
+        debug_assert!(
+            removed.window_ids().iter().all(|id| self.contains(id)),
+            "every view of a hidden group must already be in the scratchpad order"
+        );
+        self.trees.push_back(removed);
+    }
+
+    /// Takes the hidden lone view at `index` out, leaving the order alone: a shown
+    /// scratchpad container keeps its place (`root_scratchpad_show`, sway/tree/root.c:157).
+    pub fn show_tile(&mut self, index: usize) -> Option<RemovedTile<W>> {
+        self.tiles.remove(index)
+    }
+
+    /// [`Self::show_tile`] for a hidden group.
+    pub fn show_tree(&mut self, index: usize) -> Option<floating_tree::RemovedFloatingTree<W>> {
+        self.trees.remove(index)
+    }
+
+    /// Takes `window` out of the scratchpad, whether it is hidden on its own or inside a
+    /// hidden group. `None` when it is not hidden, or when the group refused to give it up;
+    /// either way the caller must not look for it in a workspace, since a hidden container
+    /// is in none.
+    pub fn take_hidden(
+        &mut self,
+        window: &W::Id,
+        transaction: Transaction,
+    ) -> Option<RemovedTile<W>> {
+        if self.tile_index(window).is_some() {
+            return self.take_tile(window);
+        }
+        self.take_from_tree(window, transaction)
+    }
+
+    /// Takes the hidden lone view `window` out of the scratchpad entirely: it is closing or
+    /// leaving, so it loses its place in the order too.
+    fn take_tile(&mut self, window: &W::Id) -> Option<RemovedTile<W>> {
+        let index = self.tile_index(window)?;
+        self.forget(window);
+        self.tiles.remove(index)
+    }
+
+    /// Takes `window` out of the hidden group holding it, dropping the group once its last
+    /// window is gone (`container_reap_empty`, sway/tree/container.c:495-497).
+    fn take_from_tree(
+        &mut self,
+        window: &W::Id,
+        transaction: Transaction,
+    ) -> Option<RemovedTile<W>> {
+        let index = self.tree_index(window)?;
+        let removed = self.trees[index].remove_window(window, transaction)?;
+        self.forget(window);
+        if self.trees[index].window_ids().is_empty() {
+            self.trees.remove(index);
+        }
+        Some(removed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_invariants(&self) {
+        for (index, window) in self.order.iter().enumerate() {
+            assert!(
+                !self.order[..index].contains(window),
+                "scratchpad order must not repeat a window"
+            );
+        }
+        for removed in &self.tiles {
+            let window = removed.tile.window().id();
+            assert!(
+                self.order.contains(window),
+                "a hidden scratchpad view must have a place in the scratchpad order"
+            );
+            assert!(
+                self.tree_index(window).is_none(),
+                "a window cannot be hidden both on its own and inside a group"
+            );
+        }
+        for removed in &self.trees {
+            let windows = removed.window_ids();
+            assert!(
+                !windows.is_empty(),
+                "an emptied hidden scratchpad group must be reaped"
+            );
+            assert!(
+                windows.iter().all(|id| self.order.contains(id)),
+                "every view of a hidden scratchpad group must have a place in the scratchpad order"
+            );
+        }
+    }
+}
+
 /// A container's standing relative to the hidden scratchpad. Sway marks only
 /// the toplevel container it hides as a scratchpad container
 /// (sway/tree/root.c:98-123), so the descendants of a hidden group are not
@@ -26,15 +259,7 @@ impl<W: LayoutElement> Layout<W> {
             return;
         };
         self.finish_starting_interactive_move(&window);
-        if self
-            .scratchpad
-            .iter()
-            .any(|removed| removed.tile.window().id() == &window)
-            || self
-                .scratchpad_trees
-                .iter()
-                .any(|removed| removed.contains_window(&window))
-        {
+        if self.scratchpad.hides(&window) {
             return;
         }
         let floating_tree = self.workspaces().find_map(|(_, _, workspace)| {
@@ -55,16 +280,16 @@ impl<W: LayoutElement> Layout<W> {
                 removed
             };
             for id in removed.window_ids() {
-                self.push_scratchpad_window(id.clone());
+                self.scratchpad.remember(id.clone());
             }
-            self.scratchpad_trees.push_back(removed);
+            self.scratchpad.hide_tree(removed);
             self.clean_up_removed_window_workspace(source_workspace);
             return;
         }
         let automatic_maximum = self.output_layout_size();
         let mut floating_working_area = None;
         let mut empty_parent = None;
-        if let Some(workspace) = self.workspaces_mut().find(|ws| ws.has_window(&window)) {
+        if let Some(workspace) = self.workspace_with_window_mut(&window) {
             empty_parent = workspace.tiling().fullscreen_view_pending_wrapper(&window);
             workspace.prepare_tiled_window_for_scratchpad(&window, automatic_maximum);
             if workspace.fullscreen_contains_window(&window) {
@@ -90,8 +315,8 @@ impl<W: LayoutElement> Layout<W> {
         {
             workspace.tiling_mut().arrange_wrapper_at_empty_box(wrapper);
         }
-        self.push_scratchpad_window(window);
-        self.scratchpad.push_back(removed);
+        self.scratchpad.remember(window);
+        self.scratchpad.hide_tile(removed);
         if let Some(source_workspace) = source_workspace {
             self.clean_up_removed_window_workspace(source_workspace);
         }
@@ -102,8 +327,9 @@ impl<W: LayoutElement> Layout<W> {
     /// missing, instead of being dropped.
     fn show_scratchpad_tree(&mut self, index: usize, workspace: WorkspaceId) -> Option<W::Id> {
         let shown = self
-            .scratchpad_trees
-            .get(index)?
+            .scratchpad
+            .hidden_trees()
+            .nth(index)?
             .window_ids()
             .first()?
             .clone();
@@ -113,7 +339,7 @@ impl<W: LayoutElement> Layout<W> {
         {
             return None;
         }
-        let removed = self.scratchpad_trees.remove(index)?;
+        let removed = self.scratchpad.show_tree(index)?;
         let workspace = self.workspace_mut(workspace)?;
         let root = workspace.add_floating_tree(removed, true);
         // root_scratchpad_show focuses seat_get_focus_inactive(seat, con)
@@ -138,17 +364,14 @@ impl<W: LayoutElement> Layout<W> {
                 // Sway looks for a container with a parent
                 // (sway/commands/scratchpad.c:51-61): a window must still be
                 // in the layout to count as shown.
-                self.scratchpad_windows
+                self.scratchpad
+                    .order()
                     .iter()
                     .find(|id| !self.is_scratchpad_hidden(id) && self.has_window(id))
                     .cloned()
             });
         let target_tree = window
-            .and_then(|window| {
-                self.scratchpad_trees
-                    .iter()
-                    .position(|removed| removed.contains_window(window))
-            })
+            .and_then(|window| self.scratchpad.tree_index(window))
             .or_else(|| {
                 // With nothing shown, sway takes the bottom of the scratchpad
                 // list (`root->scratchpad->items[0]`,
@@ -156,20 +379,14 @@ impl<W: LayoutElement> Layout<W> {
                 if window.is_some() || shown.is_some() {
                     return None;
                 }
-                let first = self.scratchpad_windows.first()?;
-                self.scratchpad_trees
-                    .iter()
-                    .position(|removed| removed.contains_window(first))
+                let first = self.scratchpad.order().first()?.clone();
+                self.scratchpad.tree_index(&first)
             });
         if let Some(index) = target_tree {
             let active_workspace = self.prepare_active_workspace_for_scratchpad_show()?;
             return self.show_scratchpad_tree(index, active_workspace);
         }
-        let mut target_index = window.and_then(|window| {
-            self.scratchpad
-                .iter()
-                .position(|removed| removed.tile.window().id() == window)
-        });
+        let mut target_index = window.and_then(|window| self.scratchpad.tile_index(window));
         if let Some(window) = window {
             if target_index.is_none() {
                 let on_active_workspace = self
@@ -180,10 +397,7 @@ impl<W: LayoutElement> Layout<W> {
                     return None;
                 }
                 self.hide_scratchpad_keeping_order(window);
-                target_index = self
-                    .scratchpad
-                    .iter()
-                    .position(|removed| removed.tile.window().id() == window);
+                target_index = self.scratchpad.tile_index(window);
             }
         } else if let Some(shown) = shown {
             if focused.as_ref() == Some(&shown) {
@@ -191,31 +405,21 @@ impl<W: LayoutElement> Layout<W> {
                 return None;
             }
             self.hide_scratchpad_keeping_order(&shown);
-            if let Some(index) = self
-                .scratchpad_trees
-                .iter()
-                .position(|removed| removed.contains_window(&shown))
-            {
+            if let Some(index) = self.scratchpad.tree_index(&shown) {
                 let active_workspace = self.prepare_active_workspace_for_scratchpad_show()?;
                 return self.show_scratchpad_tree(index, active_workspace);
             }
-            target_index = self
-                .scratchpad
-                .iter()
-                .position(|removed| removed.tile.window().id() == &shown);
+            target_index = self.scratchpad.tile_index(&shown);
         }
 
         let index = target_index.unwrap_or_else(|| {
-            self.scratchpad_windows
+            self.scratchpad
+                .order()
                 .first()
-                .and_then(|first| {
-                    self.scratchpad
-                        .iter()
-                        .position(|removed| removed.tile.window().id() == first)
-                })
+                .and_then(|first| self.scratchpad.tile_index(first))
                 .unwrap_or(0)
         });
-        self.scratchpad.get(index)?;
+        self.scratchpad.hidden_tile(index)?;
         let active_workspace = self.prepare_active_workspace_for_scratchpad_show()?;
         self.show_scratchpad_tile(index, active_workspace)
     }
@@ -224,7 +428,7 @@ impl<W: LayoutElement> Layout<W> {
     /// `window` itself, or the scratchpad view of the floating split it is
     /// in. Nothing when neither is a scratchpad container.
     fn scratchpad_representative(&self, window: &W::Id) -> Option<W::Id> {
-        if self.scratchpad_windows.contains(window) {
+        if self.scratchpad.contains(window) {
             return Some(window.clone());
         }
         self.workspaces().find_map(|(_, _, workspace)| {
@@ -232,7 +436,7 @@ impl<W: LayoutElement> Layout<W> {
             let tree = floating.tree(floating.tree_root_for_window(window)?)?;
             tree.windows()
                 .map(|(_, view)| view.id())
-                .find(|id| self.scratchpad_windows.contains(id))
+                .find(|id| self.scratchpad.contains(id))
                 .cloned()
         })
     }
@@ -241,16 +445,17 @@ impl<W: LayoutElement> Layout<W> {
     /// Sway's `root_scratchpad_show` moves it directly and leaves the
     /// scratchpad order alone (sway/tree/root.c:157-204), unlike a hide.
     fn hide_scratchpad_keeping_order(&mut self, window: &W::Id) {
-        let order = self.scratchpad_windows.clone();
+        let order = self.scratchpad.order().to_vec();
         self.move_to_scratchpad(Some(window));
-        let added = self
-            .scratchpad_windows
-            .iter()
-            .filter(|id| !order.contains(id))
-            .cloned()
-            .collect::<Vec<_>>();
-        self.scratchpad_windows = order;
-        self.scratchpad_windows.extend(added);
+        let mut restored = order.clone();
+        restored.extend(
+            self.scratchpad
+                .order()
+                .iter()
+                .filter(|id| !order.contains(id))
+                .cloned(),
+        );
+        self.scratchpad.restore_order(restored);
     }
 
     /// Clears fullscreen on the active workspace and any global fullscreen
@@ -283,7 +488,7 @@ impl<W: LayoutElement> Layout<W> {
         {
             return None;
         }
-        let mut removed = self.scratchpad.remove(index)?;
+        let mut removed = self.scratchpad.show_tile(index)?;
         removed.is_floating = true;
         let shown = removed.tile.window().id().clone();
         let workspace = self.workspace_mut(active_workspace)?;
@@ -308,20 +513,20 @@ impl<W: LayoutElement> Layout<W> {
     pub fn keep_committed_size_of_mapped_scratchpad_window(&mut self, window: &W::Id) {
         let Some(removed) = self
             .scratchpad
-            .iter_mut()
+            .hidden_tiles_mut()
             .find(|removed| removed.tile.window().id() == window)
         else {
             return;
         };
         let size = removed.tile.window().size();
         if size.w > 0 && size.h > 0 {
-            removed.tile.floating_window_size = Some(size);
+            removed.tile.layers.floating_window_size = Some(size);
         }
     }
 
     pub fn scratchpad_tiles(&self) -> impl Iterator<Item = (&W, bool)> {
         self.scratchpad
-            .iter()
+            .hidden_tiles()
             .map(|removed| (removed.tile.window(), removed.tile.is_sticky))
     }
 
@@ -333,35 +538,28 @@ impl<W: LayoutElement> Layout<W> {
         window: &W::Id,
     ) -> Option<(swayward_ipc::command::BorderStyle, u16)> {
         self.scratchpad
-            .iter()
+            .hidden_tiles()
             .find(|removed| removed.tile.window().id() == window)
             .map(|removed| removed.tile.sway_border_thickness())
     }
 
     pub fn scratchpad_windows(&self) -> impl Iterator<Item = &W> {
-        self.scratchpad
-            .iter()
-            .map(|removed| removed.tile.window())
-            .chain(
-                self.scratchpad_trees
-                    .iter()
-                    .flat_map(|removed| removed.windows()),
-            )
+        self.scratchpad.hidden_windows()
     }
 
     pub fn scratchpad_trees(
         &self,
     ) -> impl Iterator<Item = (tiling_tree::IpcNode<W::Id>, bool)> + '_ {
-        self.scratchpad_trees
-            .iter()
+        self.scratchpad
+            .hidden_trees()
             .map(|removed| (removed.ipc_tree(), removed.is_sticky()))
     }
 
     /// Every window below a node in a hidden scratchpad group.
     pub fn hidden_scratchpad_node_windows(&self, node: NodeId) -> Option<Vec<W::Id>> {
         let tree = &self
-            .scratchpad_trees
-            .iter()
+            .scratchpad
+            .hidden_trees()
             .find(|group| group.tree.contains(node))?
             .tree;
         Some(
@@ -379,7 +577,7 @@ impl<W: LayoutElement> Layout<W> {
     /// finds it. The window is the group's representative for commands such
     /// as `scratchpad show`, which act on the whole group.
     pub fn scratchpad_tree_nodes(&self) -> impl Iterator<Item = (NodeId, &W::Id)> + '_ {
-        self.scratchpad_trees.iter().flat_map(|removed| {
+        self.scratchpad.hidden_trees().flat_map(|removed| {
             let window = removed.window_ids().first();
             removed
                 .ipc_tree()
@@ -389,27 +587,18 @@ impl<W: LayoutElement> Layout<W> {
         })
     }
 
-    /// Appends `window` to the scratchpad order, or moves it to the end if it
-    /// is already there. Sway appends a new scratchpad container and moves a
-    /// hidden one to the end (`root_scratchpad_add_container`,
-    /// `root_scratchpad_hide`, sway/tree/root.c:123,230).
-    fn push_scratchpad_window(&mut self, window: W::Id) {
-        self.scratchpad_windows.retain(|id| id != &window);
-        self.scratchpad_windows.push(window);
-    }
-
     /// Every scratchpad window, shown or hidden, in sway's `root->scratchpad`
     /// order.
     pub fn scratchpad_order(&self) -> &[W::Id] {
-        &self.scratchpad_windows
+        self.scratchpad.order()
     }
 
     pub fn scratchpad_is_empty(&self) -> bool {
-        self.scratchpad_windows.is_empty()
+        self.scratchpad.is_empty()
     }
 
     pub fn is_scratchpad_window(&self, window: &W::Id) -> bool {
-        self.scratchpad_windows.contains(window)
+        self.scratchpad.contains(window)
     }
 
     pub fn window_is_on_visible_workspace(&self, window: &W::Id) -> bool {
@@ -420,26 +609,16 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn is_scratchpad_hidden(&self, window: &W::Id) -> bool {
-        self.scratchpad
-            .iter()
-            .any(|removed| removed.tile.window().id() == window)
-            || self
-                .scratchpad_trees
-                .iter()
-                .any(|removed| removed.contains_window(window))
+        self.scratchpad.hides(window)
     }
 
     /// Where view `window` stands relative to the hidden scratchpad, read
     /// from the live tree.
     pub fn window_scratchpad_place(&self, window: &W::Id) -> ScratchpadPlace {
-        if self
-            .scratchpad
-            .iter()
-            .any(|removed| removed.tile.window().id() == window)
-        {
+        if self.scratchpad.tile_index(window).is_some() {
             return ScratchpadPlace::Hidden;
         }
-        for removed in &self.scratchpad_trees {
+        for removed in self.scratchpad.hidden_trees() {
             if !removed.contains_window(window) {
                 continue;
             }
@@ -461,7 +640,7 @@ impl<W: LayoutElement> Layout<W> {
     /// Where container `node` stands relative to the hidden scratchpad, read
     /// from the live tree.
     pub fn container_scratchpad_place(&self, node: NodeId) -> ScratchpadPlace {
-        for removed in &self.scratchpad_trees {
+        for removed in self.scratchpad.hidden_trees() {
             let nodes = removed.ipc_tree().nodes();
             match nodes.iter().position(|(id, _)| *id == node) {
                 Some(0) => return ScratchpadPlace::Hidden,
@@ -475,7 +654,7 @@ impl<W: LayoutElement> Layout<W> {
     /// The other views in the floating split that holds scratchpad view
     /// `window`, or nothing when `window` is not a scratchpad view in a split.
     pub(super) fn scratchpad_split_siblings(&self, window: &W::Id) -> Vec<W::Id> {
-        if !self.scratchpad_windows.contains(window) {
+        if !self.scratchpad.contains(window) {
             return Vec::new();
         }
         self.workspaces()
@@ -520,14 +699,10 @@ impl<W: LayoutElement> Layout<W> {
                 .any(|(_, _, ws)| ws.floating_tree_root_for_window(sibling).is_some())
         });
         match heir {
-            Some(heir) if !self.scratchpad_windows.contains(heir) => {
-                for id in &mut self.scratchpad_windows {
-                    if id == window {
-                        *id = heir.clone();
-                    }
-                }
+            Some(heir) if !self.scratchpad.contains(heir) => {
+                self.scratchpad.pass_place(window, heir);
             }
-            _ => self.scratchpad_windows.retain(|id| id != window),
+            _ => self.scratchpad.forget(window),
         }
     }
 
@@ -536,14 +711,14 @@ impl<W: LayoutElement> Layout<W> {
     /// still floating: `floating enable` on it is a no-op on the split
     /// (sway/commands/floating.c:40-51), which keeps its scratchpad place.
     pub(super) fn forget_scratchpad_window_if_tiled(&mut self, window: &W::Id) {
-        if !self.scratchpad_windows.contains(window) {
+        if !self.scratchpad.contains(window) {
             return;
         }
         let tiled = self
             .workspaces()
             .any(|(_, _, ws)| ws.has_window(window) && !ws.is_floating_for_ipc(window));
         if tiled {
-            self.scratchpad_windows.retain(|id| id != window);
+            self.scratchpad.forget(window);
         }
     }
 }

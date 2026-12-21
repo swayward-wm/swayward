@@ -14,10 +14,12 @@ use super::insert_hint_element::{InsertHintElement, InsertHintRenderElement};
 use super::tile::Tile;
 use super::tiling_tree::NodeId;
 use super::workspace::{
-    compute_working_area, Workspace, WorkspaceAddWindowTarget, WorkspaceId, WorkspaceRenderElement,
+    compute_working_area, StickyCarry, StickyRemap, SwayIdentity, Workspace,
+    WorkspaceAddWindowTarget, WorkspaceId, WorkspaceRenderElement,
 };
 use super::{
-    compute_overview_zoom, ActivateWindow, HitType, LayoutElement, Options, WorkspaceActivation,
+    compute_overview_zoom, ActivateWindow, HitType, LayoutElement, NodeRemap, Options,
+    WorkspaceActivation,
 };
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
@@ -341,10 +343,9 @@ impl<W: LayoutElement> Monitor<W> {
             // configured mode, then keeps that workspace's original split.
             ws.tiling_mut().preserve_empty_auto_layout();
             if let Some(name) = initial_workspace_name {
-                let (name, number) = super::sway_identity_from_name(name);
-                ws.set_sway_identity(name, number);
+                ws.set_sway_identity(super::sway_identity_from_name(name));
             } else if let Some(number) = initial_workspace_number {
-                ws.set_sway_identity(None, Some(number));
+                ws.set_sway_identity(SwayIdentity::numbered(number));
             }
             workspaces.push(ws);
         }
@@ -431,6 +432,19 @@ impl<W: LayoutElement> Monitor<W> {
         self.workspaces.iter().position(|ws| ws.id() == id)
     }
 
+    /// Both workspaces at once, for a transfer that reads one while writing the other.
+    ///
+    /// `None` when either index is out of range or the two name the same workspace, which
+    /// is not a transfer at all.
+    pub(super) fn workspaces_pair_mut(
+        &mut self,
+        source: usize,
+        target: usize,
+    ) -> Option<(&mut Workspace<W>, &mut Workspace<W>)> {
+        let [source, target] = self.workspaces.get_disjoint_mut([source, target]).ok()?;
+        Some((source, target))
+    }
+
     pub fn has_ws(&self, id: WorkspaceId) -> bool {
         self.idx_of_ws(id).is_some()
     }
@@ -481,14 +495,6 @@ impl<W: LayoutElement> Monitor<W> {
 
     pub fn workspaces_len(&self) -> usize {
         self.workspaces.len()
-    }
-
-    /// The name a client sees for the workspace at `index`.
-    pub fn sway_workspace_name(&self, index: usize) -> String {
-        let workspace = &self.workspaces[index];
-        workspace
-            .sway_name()
-            .unwrap_or_else(|| self.sway_workspace_number(index).to_string())
     }
 
     pub fn sort_sway_workspaces(&mut self) {
@@ -546,8 +552,7 @@ impl<W: LayoutElement> Monitor<W> {
     pub fn add_sway_workspace_at(
         &mut self,
         idx: usize,
-        name: Option<String>,
-        number: Option<i32>,
+        identity: SwayIdentity,
         layout_config: Option<swayward_config::LayoutPart>,
     ) -> WorkspaceId {
         let mut ws = Workspace::new(
@@ -558,7 +563,7 @@ impl<W: LayoutElement> Monitor<W> {
         if layout_config.is_some() {
             ws.adopt_configured_layout(layout_config);
         }
-        ws.set_sway_identity(name, number);
+        ws.set_sway_identity(identity);
         let id = ws.id();
         self.insert_new_workspace_at(idx, ws);
         self.sway_workspace_order
@@ -594,11 +599,11 @@ impl<W: LayoutElement> Monitor<W> {
     /// Gives a monitor that lost every workspace a fresh one, active.
     pub(super) fn ensure_workspace(
         &mut self,
-        (name, number): (Option<String>, Option<i32>),
+        identity: SwayIdentity,
         layout_config: Option<LayoutPart>,
     ) {
         if self.workspaces.is_empty() {
-            self.add_sway_workspace_at(0, name, number, layout_config);
+            self.add_sway_workspace_at(0, identity, layout_config);
             self.active_workspace_idx = 0;
             self.workspaces[0].mark_focused();
             let id = self.workspaces[0].id();
@@ -819,32 +824,14 @@ impl<W: LayoutElement> Monitor<W> {
         if old_idx == self.active_workspace_idx {
             return;
         }
-        let sticky_trees = self.workspaces[old_idx].take_sticky_trees();
+        let carry = StickyCarry::take_from(&mut self.workspaces[old_idx]);
         // Only an orphaned global fullscreen view lets the switch happen
         // (sway/commands/workspace.c:175-178); it keeps mode 2 on the way.
-        let orphaned_global = {
-            let source = &self.workspaces[old_idx];
-            source
-                .global_fullscreen_orphaned()
-                .then(|| source.fullscreen_window().cloned())
-                .flatten()
-        };
-        let sticky = self.workspaces[old_idx].take_sticky_tiles();
+        let orphaned_global = carry.orphaned_global().cloned();
         let target = &mut self.workspaces[self.active_workspace_idx];
         let target_was_empty = !target.has_windows();
-        for removed in sticky_trees {
-            target.add_floating_tree(removed, false);
-        }
-        for removed in sticky {
-            target.add_tile(
-                removed.tile,
-                WorkspaceAddWindowTarget::Auto,
-                super::workspace::AddTileOptions {
-                    activate: ActivateWindow::No,
-                    is_floating: true,
-                },
-            );
-        }
+        // Both workspaces are on this output, so the floaters keep their boxes.
+        carry.give_to(target, StickyRemap::Keep, ActivateWindow::No);
         if let Some(window) = orphaned_global {
             target
                 .tiling_mut()
@@ -880,6 +867,24 @@ impl<W: LayoutElement> Monitor<W> {
         }
     }
 
+    /// [`Self::consider_destroy_workspace`] unless a workspace switch is running; see
+    /// [`Self::clean_up_workspaces_if_idle`].
+    pub(super) fn consider_destroy_workspace_if_idle(&mut self, id: WorkspaceId) {
+        if self.workspace_switch.is_none() {
+            self.consider_destroy_workspace(id);
+        }
+    }
+
+    /// [`Self::clean_up_workspaces`] unless a workspace switch is running.
+    ///
+    /// Destroying a workspace mid-switch would renumber the indices the animation
+    /// interpolates between, so the sweep waits for the switch to finish.
+    pub(super) fn clean_up_workspaces_if_idle(&mut self) {
+        if self.workspace_switch.is_none() {
+            self.clean_up_workspaces();
+        }
+    }
+
     pub fn clean_up_workspaces(&mut self) {
         let candidates = self
             .workspaces
@@ -900,9 +905,7 @@ impl<W: LayoutElement> Monitor<W> {
 
         ws.unname();
 
-        if self.workspace_switch.is_none() {
-            self.clean_up_workspaces();
-        }
+        self.clean_up_workspaces_if_idle();
 
         true
     }
@@ -1059,19 +1062,18 @@ impl<W: LayoutElement> Monitor<W> {
         node: NodeId,
         target_workspace: WorkspaceId,
         preserve_empty_workspace: bool,
-    ) -> Option<Vec<(NodeId, NodeId)>> {
+    ) -> Option<NodeRemap> {
         if source_workspace == target_workspace {
             return Some(Vec::new());
         }
         let source_idx = self.idx_of_ws(source_workspace)?;
         let target_idx = self.idx_of_ws(target_workspace)?;
-        let (subtree, old_parent) = self.workspaces[source_idx].detach_tiling_subtree(node)?;
-        let remapped = self.workspaces[target_idx].attach_tiling_subtree(subtree).1;
-        self.workspaces[source_idx]
-            .tiling_mut()
-            .finish_subtree_detach(old_parent);
-        if !preserve_empty_workspace && self.workspace_switch.is_none() {
-            self.consider_destroy_workspace(source_workspace);
+        let (source, target) = self.workspaces_pair_mut(source_idx, target_idx)?;
+        let (subtree, old_parent) = source.detach_tiling_subtree(node)?;
+        let remapped = target.attach_tiling_subtree(subtree).1;
+        source.tiling_mut().finish_subtree_detach(old_parent);
+        if !preserve_empty_workspace {
+            self.consider_destroy_workspace_if_idle(source_workspace);
         }
         Some(remapped)
     }
@@ -1201,9 +1203,7 @@ impl<W: LayoutElement> Monitor<W> {
                 .mark_moved_under_fullscreen(&window, source_rect);
         }
 
-        if self.workspace_switch.is_none() {
-            self.consider_destroy_workspace(source_id);
-        }
+        self.consider_destroy_workspace_if_idle(source_id);
 
         // The target holds the moved window, so clean-up keeps it.
         let Some(new_idx) = self.idx_of_ws(new_id) else {
@@ -1268,9 +1268,7 @@ impl<W: LayoutElement> Monitor<W> {
         };
 
         self.add_tiling_tile(target_idx, tile, activate);
-        if self.workspace_switch.is_none() {
-            self.consider_destroy_workspace(source_workspace);
-        }
+        self.consider_destroy_workspace_if_idle(source_workspace);
 
         // The target holds the moved window, so clean-up keeps it.
         let Some(target_idx) = self.idx_of_ws(target) else {
@@ -2184,6 +2182,33 @@ impl<W: LayoutElement> Monitor<W> {
         }
     }
 
+    /// `sway_workspace_order` is sway's child list for this output: the same workspaces as
+    /// the spatial `workspaces`, each exactly once. IPC reads it directly
+    /// (`output->workspaces`, sway/tree/output.c:387-405), so a workspace missing from it
+    /// or listed twice is invisible or doubled to every client.
+    #[cfg(test)]
+    fn verify_sway_workspace_order(&self) {
+        use std::collections::HashSet;
+
+        let mut seen = HashSet::new();
+        for id in &self.sway_workspace_order {
+            assert!(
+                seen.insert(*id),
+                "sway workspace order must not repeat a workspace"
+            );
+            assert!(
+                self.workspaces.iter().any(|ws| ws.id() == *id),
+                "sway workspace order must not name a workspace this output does not hold"
+            );
+        }
+        for workspace in &self.workspaces {
+            assert!(
+                seen.contains(&workspace.id()),
+                "every workspace must have a place in the sway workspace order"
+            );
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn verify_invariants(&self, detached_move_source: Option<WorkspaceId>) {
         use approx::assert_abs_diff_eq;
@@ -2192,6 +2217,7 @@ impl<W: LayoutElement> Monitor<W> {
             Options::clone(&self.base_options).with_merged_layout(self.layout_config.as_ref());
         assert_eq!(&*self.options, &options);
         self.verify_workspace_lifecycle(detached_move_source);
+        self.verify_sway_workspace_order();
 
         for workspace in &self.workspaces {
             assert_eq!(self.clock, workspace.clock);

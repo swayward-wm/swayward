@@ -52,12 +52,15 @@ pub(super) fn workspace_matches_target<W: LayoutElement>(
 
 pub(super) fn sway_workspace_identity(
     target: crate::command::WorkspaceTarget,
-) -> Result<(Option<String>, Option<i32>), String> {
+) -> Result<SwayIdentity, String> {
     match target {
         crate::command::WorkspaceTarget::Number(name) => {
             let number = parse_workspace_num(&name)
                 .ok_or_else(|| format!("invalid workspace number '{name}'"))?;
-            Ok(((name != number.to_string()).then_some(name), Some(number)))
+            Ok(SwayIdentity::new(
+                (name != number.to_string()).then_some(name),
+                Some(number),
+            ))
         }
         crate::command::WorkspaceTarget::Name(name) => Ok(sway_identity_from_name(name)),
         _ => Err("relative workspace target cannot be created".into()),
@@ -67,10 +70,10 @@ pub(super) fn sway_workspace_identity(
 /// The sway identity of a workspace created by name: its parsed number, and
 /// the name too unless it is exactly that number. Unlike
 /// [`sway_workspace_identity`], a name always yields an identity.
-pub(super) fn sway_identity_from_name(name: String) -> (Option<String>, Option<i32>) {
+pub(super) fn sway_identity_from_name(name: String) -> SwayIdentity {
     let number = parse_workspace_num(&name);
     let keep_name = number.is_none_or(|number| name != number.to_string());
-    (keep_name.then_some(name), number)
+    SwayIdentity::new(keep_name.then_some(name), number)
 }
 
 fn initial_workspace_name_from_action(action: &swayward_config::Action) -> Option<String> {
@@ -134,14 +137,14 @@ pub(super) fn initial_workspace_names(config: &Config) -> Vec<String> {
 }
 
 impl<W: LayoutElement> Layout<W> {
-    pub(super) fn next_free_workspace_identity(&self) -> (Option<String>, Option<i32>) {
+    pub(super) fn next_free_workspace_identity(&self) -> SwayIdentity {
         self.next_free_workspace_identity_for_output(None)
     }
 
     pub(super) fn next_free_workspace_identity_for_output(
         &self,
         output: Option<&Output>,
-    ) -> (Option<String>, Option<i32>) {
+    ) -> SwayIdentity {
         let mut used = self
             .workspaces()
             .filter_map(|(_, _, workspace)| workspace.sway_name())
@@ -182,7 +185,7 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
         let number = (1..).find(|number| !used.contains(number)).unwrap();
-        (None, Some(number))
+        SwayIdentity::numbered(number)
     }
 
     /// The name a newly enabled output should give its first workspace.
@@ -336,20 +339,13 @@ impl<W: LayoutElement> Layout<W> {
     /// sway/tree/workspace.c:259; ordering in sway/tree/output.c:387-405).
     pub(super) fn create_sway_workspace(
         &mut self,
-        name: Option<String>,
-        number: Option<i32>,
+        identity: SwayIdentity,
     ) -> Result<(Output, usize), String> {
-        let workspace_name = name
-            .clone()
-            .or_else(|| number.map(|number| number.to_string()))
-            .unwrap_or_default();
+        let effective = effective_workspace_name(identity.name.as_deref(), identity.number);
         let monitor_idx = self
-            .initial_monitor_for_workspace(&workspace_name)
+            .initial_monitor_for_workspace(effective.as_deref().unwrap_or_default())
             .ok_or_else(|| "cannot create a workspace without an output".to_owned())?;
-        let layout_config = layout_config_for(
-            &self.workspace_configs,
-            effective_workspace_name(name.as_deref(), number).as_deref(),
-        );
+        let layout_config = layout_config_for(&self.workspace_configs, effective.as_deref());
         let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set else {
             return Err("cannot create a workspace without an output".into());
         };
@@ -359,7 +355,7 @@ impl<W: LayoutElement> Layout<W> {
         {
             monitor.refresh_empty_auto_layout(0);
         }
-        let id = monitor.add_sway_workspace_at(index, name, number, layout_config);
+        let id = monitor.add_sway_workspace_at(index, identity, layout_config);
         monitor.sort_sway_workspaces();
         let index = monitor.idx_of_ws(id).unwrap_or(index);
         Ok((monitor.output().clone(), index))
@@ -440,14 +436,11 @@ impl<W: LayoutElement> Layout<W> {
             // output, as sway's workspace_next_name does
             // (sway/sway/tree/workspace.c:484-490). Skipping the output left it
             // with the index-derived identity the workspace model forbids.
-            let (name, number) = match self.next_initial_workspace_name_for_output(output.as_ref())
-            {
+            let identity = match self.next_initial_workspace_name_for_output(output.as_ref()) {
                 Some(name) => sway_identity_from_name(name),
                 None => self.next_free_workspace_identity_for_output(output.as_ref()),
             };
-            self.workspace_mut(id)
-                .unwrap()
-                .set_sway_identity(name, number);
+            self.workspace_mut(id).unwrap().set_sway_identity(identity);
         }
     }
 }

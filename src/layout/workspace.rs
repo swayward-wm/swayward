@@ -15,6 +15,7 @@ use swayward_config::{CornerRadius, OutputName, PresetSize, Workspace as Workspa
 use swayward_ipc::command::{GapOperation, Sides};
 use swayward_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
 
+use self::layer_focus::{FocusState, LayerFocus};
 use super::floating_tree::{
     apply_position_change, FloatingLayout, FloatingLayoutRenderElement, RemovedFloatingTree,
     StackSlot,
@@ -25,8 +26,8 @@ use super::tiling_tree::{
     DetachedSubtree, Direction, InsertTarget, NodeId, TilingTree, TilingTreeRenderElement,
 };
 use super::{
-    ActivateWindow, HitType, InsertPosition, InteractiveResizeData, LayoutElement, Options,
-    RemovedTile, SizeFrac,
+    ActivateWindow, HitType, InsertPosition, InteractiveResizeData, LayoutElement, NodeRemap,
+    Options, RemovedTile, SizeFrac,
 };
 use crate::animation::Clock;
 use crate::layout::RenderLayer;
@@ -52,8 +53,7 @@ pub struct Workspace<W: LayoutElement> {
     /// The floating layout.
     floating: FloatingLayout<W>,
 
-    /// Whether the floating layout is active instead of the tiling layout.
-    floating_is_active: FloatingActive,
+    layer_focus: FocusState,
 
     /// Sway's workspace output priority list (`ws->output_priority`): output names or
     /// `make model serial` identifiers, highest priority first. Evacuation and output
@@ -180,21 +180,6 @@ pub enum ResolvedSize {
     Window(f64),
 }
 
-/// Whether the floating space is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FloatingActive {
-    /// The tiling space is active.
-    No,
-    /// The tiling space is active, but the floating space should render on top, even if the active
-    /// tiled window is fullscreen.
-    ///
-    /// This is necessary for focus-follows-mouse that activates but doesn't raise the window to
-    /// avoid being annoying.
-    NoButRaised,
-    /// The floating space is active.
-    Yes,
-}
-
 /// Where to put a newly added window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceAddWindowTarget<'a, W: LayoutElement> {
@@ -251,12 +236,6 @@ fn configured_output_priority(config: Option<&WorkspaceConfig>) -> Vec<String> {
         .collect()
 }
 
-impl FloatingActive {
-    fn get(self) -> bool {
-        self == Self::Yes
-    }
-}
-
 impl<W: LayoutElement> Workspace<W> {
     pub fn new(output: Output, clock: Clock, options: Rc<Options>) -> Self {
         Self::new_with_config(output, None, clock, options)
@@ -309,7 +288,7 @@ impl<W: LayoutElement> Workspace<W> {
         Self {
             tiling,
             floating,
-            floating_is_active: FloatingActive::No,
+            layer_focus: FocusState::default(),
             output_priority,
             scale,
             transform: output.current_transform(),
@@ -377,7 +356,7 @@ impl<W: LayoutElement> Workspace<W> {
         Self {
             tiling,
             floating,
-            floating_is_active: FloatingActive::No,
+            layer_focus: FocusState::default(),
             output: None,
             scale,
             transform: Transform::Normal,
@@ -454,13 +433,13 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn update_render_elements(&mut self, is_active: bool, layer: RenderLayer) {
         self.tiling
-            .update_render_elements(is_active && !self.floating_is_active.get(), layer);
+            .update_render_elements(is_active && !self.floating_is_active(), layer);
 
         let view_rect = Rectangle::from_size(self.view_size);
         // Focus on the workspace itself focuses its floating windows too.
         let workspace_focused = self.is_workspace_focused();
         self.floating.update_render_elements(
-            is_active && (self.floating_is_active.get() || workspace_focused),
+            is_active && (self.floating_is_active() || workspace_focused),
             view_rect,
             layer,
             workspace_focused,
@@ -627,8 +606,42 @@ impl<W: LayoutElement> Workspace<W> {
         self.output.as_ref()
     }
 
+    /// Whether a command aimed at `window`, or at the active window when it is `None`,
+    /// lands on the floating layer rather than the tiling tree.
+    pub(super) fn targets_floating(&self, window: Option<&W::Id>) -> bool {
+        window.map_or(self.floating_is_active(), |id| self.floating.has_window(id))
+    }
+
+    /// Runs `floating` or `tiling` on whichever layer is active.
+    fn with_active_tree<T>(
+        &mut self,
+        floating: impl FnOnce(&mut FloatingLayout<W>) -> T,
+        tiling: impl FnOnce(&mut TilingTree<W>) -> T,
+    ) -> T {
+        if self.floating_is_active() {
+            floating(&mut self.floating)
+        } else {
+            tiling(&mut self.tiling)
+        }
+    }
+
+    /// [`Self::with_active_tree`] for a command naming `window`; see
+    /// [`Self::targets_floating`].
+    fn with_window_tree<T>(
+        &mut self,
+        window: Option<&W::Id>,
+        floating: impl FnOnce(&mut FloatingLayout<W>) -> T,
+        tiling: impl FnOnce(&mut TilingTree<W>) -> T,
+    ) -> T {
+        if self.targets_floating(window) {
+            floating(&mut self.floating)
+        } else {
+            tiling(&mut self.tiling)
+        }
+    }
+
     pub fn active_window(&self) -> Option<&W> {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.active_window()
         } else {
             // With the workspace itself focused sway's seat focuses no view, so a view that
@@ -640,7 +653,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn active_window_mut(&mut self) -> Option<&mut W> {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.active_window_mut()
         } else {
             self.tiling.active_window_mut()
@@ -677,6 +690,29 @@ impl<W: LayoutElement> Workspace<W> {
         if let Some(output) = &self.output {
             window.set_preferred_scale_transform(self.scale, self.transform);
             window.output_enter(output);
+        }
+    }
+
+    /// Sends `wl_surface.enter` for every window of `subtree`, if this workspace has an
+    /// output. A detached subtree carries no output of its own, so arrival and departure
+    /// are announced by whichever workspace it crosses.
+    pub(super) fn subtree_output_enter(&self, subtree: &DetachedSubtree<W>) {
+        if let Some(output) = &self.output {
+            subtree.for_each_window(|window| window.output_enter(output));
+        }
+    }
+
+    /// The counterpart of [`Self::subtree_output_enter`].
+    pub(super) fn subtree_output_leave(&self, subtree: &DetachedSubtree<W>) {
+        if let Some(output) = &self.output {
+            subtree.for_each_window(|window| window.output_leave(output));
+        }
+    }
+
+    /// [`Self::subtree_output_leave`] for a lone window.
+    pub(super) fn window_output_leave(&self, window: &W) {
+        if let Some(output) = &self.output {
+            window.output_leave(output);
         }
     }
 
@@ -796,7 +832,7 @@ impl<W: LayoutElement> Workspace<W> {
         self.enter_output_for_window(tile.window());
         tile.restore_to_floating = is_floating;
         // A slot in another workspace's floating stack means nothing here.
-        tile.floating_stamp = None;
+        tile.layers.floating_stamp = None;
 
         match target {
             WorkspaceAddWindowTarget::Auto | WorkspaceAddWindowTarget::Move => {
@@ -825,7 +861,7 @@ impl<W: LayoutElement> Workspace<W> {
                     self.tiling.arrange_workspace();
 
                     if activate || self.tiling.is_empty() {
-                        self.floating_is_active = FloatingActive::Yes;
+                        self.layer_focus.select_floating();
                     }
                 } else {
                     // A new view whose focus-inactive container is inside a
@@ -834,7 +870,7 @@ impl<W: LayoutElement> Workspace<W> {
                     // (`view_map`, sway/tree/view.c:849-901). The placement ignores
                     // `should_focus`, so an unfocused (`no_focus`) view joins it too.
                     if matches!(insert, InsertTarget::Focused)
-                        && self.floating_is_active.get()
+                        && self.floating_is_active()
                         && tile.window().pending_sizing_mode().is_normal()
                         && self.floating.maps_into_focused_group()
                     {
@@ -858,7 +894,7 @@ impl<W: LayoutElement> Workspace<W> {
                     // most recent view under the focus-inactive tiling container
                     // (sway/tree/view.c:851-866).
                     let insert = match insert {
-                        InsertTarget::Focused if self.floating_is_active.get() => self
+                        InsertTarget::Focused if self.floating_is_active() => self
                             .tiling
                             .focus_inactive_view_under_focused_split()
                             .map_or(insert, InsertTarget::Node),
@@ -876,7 +912,7 @@ impl<W: LayoutElement> Workspace<W> {
                     }
 
                     if activate {
-                        self.floating_is_active = FloatingActive::No;
+                        self.layer_focus.select_tiling();
                     }
                 }
             }
@@ -895,7 +931,7 @@ impl<W: LayoutElement> Workspace<W> {
                 self.tiling.add_tile_with_activation(tile, target, activate);
 
                 if activate {
-                    self.floating_is_active = FloatingActive::No;
+                    self.layer_focus.select_tiling();
                 }
             }
             WorkspaceAddWindowTarget::NextTo(next_to) => {
@@ -916,20 +952,20 @@ impl<W: LayoutElement> Workspace<W> {
                     self.floating.add_tile(tile, activate);
 
                     if activate || self.tiling.is_empty() {
-                        self.floating_is_active = FloatingActive::Yes;
+                        self.layer_focus.select_floating();
                     }
                 } else if floating_has_window {
                     self.tiling
                         .add_tile_with_activation(tile, InsertTarget::Focused, activate);
 
                     if activate {
-                        self.floating_is_active = FloatingActive::No;
+                        self.layer_focus.select_tiling();
                     }
                 } else {
                     self.tiling.add_tile_right_of(next_to, tile, activate);
 
                     if activate {
-                        self.floating_is_active = FloatingActive::No;
+                        self.layer_focus.select_tiling();
                     }
                 }
             }
@@ -954,33 +990,20 @@ impl<W: LayoutElement> Workspace<W> {
                 .focus_timestamp()
                 .map(|stamp| (stamp, window.id().clone()))
         });
-        self.floating_is_active = match (floating, tiling) {
-            // No floating window carries a focus timestamp, which happens when
-            // one has never been focused. Falling straight to No breaks the
-            // invariant that floating must be active when the tiling space is
-            // empty but the floating space is not, so check for that case
-            // before deciding on timestamps.
-            (None, _) if self.tiling.is_empty() && !self.floating.is_empty() => FloatingActive::Yes,
-            (None, _) => FloatingActive::No,
-            (Some(_), None) => FloatingActive::Yes,
+        match (floating, tiling) {
+            // The last tiled window may have left behind floaters that were never focused.
+            (None, _) if self.tiling.is_empty() && !self.floating.is_empty() => {
+                self.layer_focus.select_floating();
+            }
+            (None, _) => self.layer_focus.select_tiling(),
+            (Some(_), None) => self.layer_focus.select_floating(),
             (Some((floating, _)), Some((tiling, _))) => match floating.cmp(&tiling) {
-                std::cmp::Ordering::Greater => FloatingActive::Yes,
-                std::cmp::Ordering::Less => {
-                    if removed_from_floating {
-                        FloatingActive::No
-                    } else {
-                        FloatingActive::NoButRaised
-                    }
-                }
-                std::cmp::Ordering::Equal => {
-                    if removed_from_floating {
-                        FloatingActive::No
-                    } else {
-                        FloatingActive::Yes
-                    }
-                }
+                std::cmp::Ordering::Greater => self.layer_focus.select_floating(),
+                _ if removed_from_floating => self.layer_focus.select_tiling(),
+                std::cmp::Ordering::Less => self.layer_focus.select_tiling_with_floaters_raised(),
+                std::cmp::Ordering::Equal => self.layer_focus.select_floating(),
             },
-        };
+        }
     }
 
     pub fn remove_tile(&mut self, id: &W::Id, transaction: Transaction) -> RemovedTile<W> {
@@ -1020,7 +1043,7 @@ impl<W: LayoutElement> Workspace<W> {
         // focus_inactive and puts the old focus back on top (`handle_seat_node_destroy`,
         // sway/input/seat.c:316-323), so the workspace stays focused.
         let workspace_was_focused = transfer.is_none() && self.is_workspace_focused();
-        let removed_focus = self.floating_is_active.get()
+        let removed_focus = self.floating_is_active()
             && self
                 .floating
                 .active_window()
@@ -1043,7 +1066,7 @@ impl<W: LayoutElement> Workspace<W> {
                 .parent_of_window(id)
                 .is_some_and(|parent| !self.tiling.is_root(parent));
         let keeps_tiling_focus = transfer.is_some()
-            && !self.floating_is_active.get()
+            && !self.floating_is_active()
             && self
                 .tiling
                 .active_window()
@@ -1052,7 +1075,7 @@ impl<W: LayoutElement> Workspace<W> {
         // A focused tiled view's close refocuses inside its parents before any floater
         // (sway/input/seat.c:273-286).
         let refocuses_tiled = transfer.is_none()
-            && !self.floating_is_active.get()
+            && !self.floating_is_active()
             && !self.floating.has_window(id)
             && self
                 .tiling
@@ -1090,23 +1113,23 @@ impl<W: LayoutElement> Workspace<W> {
         self.arrange_after_removal(had_parent);
         self.update_focus_floating_tiling_after_removing(from_floating);
         if keeps_tiling_focus && !self.tiling.is_empty() {
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         }
-        if refocuses_tiled && self.floating_is_active == FloatingActive::Yes {
-            self.floating_is_active = FloatingActive::NoButRaised;
+        if refocuses_tiled && self.floating_is_active() {
+            self.layer_focus.select_tiling_with_floaters_raised();
         }
         // The seat refuses a floating view the closing global fullscreen container still
         // obstructs, as it does a tiled one (sway/input/seat.c:1148-1151).
-        if keeps_workspace_focus && self.floating_is_active.get() {
-            self.floating_is_active = FloatingActive::NoButRaised;
+        if keeps_workspace_focus && self.floating_is_active() {
+            self.layer_focus.select_tiling_with_floaters_raised();
         }
         if workspace_was_focused && !self.is_workspace_focused() {
             if self.tiling.is_empty() {
                 if !self.floating.is_empty() {
-                    self.floating_is_active = FloatingActive::NoButRaised;
+                    self.layer_focus.select_tiling_with_floaters_raised();
                 }
             } else {
-                self.floating_is_active = FloatingActive::No;
+                self.layer_focus.select_tiling();
                 self.tiling.focus_root_keeping_history();
             }
         }
@@ -1116,7 +1139,7 @@ impl<W: LayoutElement> Workspace<W> {
         // whenever the workspace has one. A `focus parent` up to the workspace
         // before the floating window was focused must not leave the tiling
         // focus on the root.
-        if removed_focus && !self.floating_is_active.get() && !keeps_workspace_focus {
+        if removed_focus && !self.floating_is_active() && !keeps_workspace_focus {
             if transfer.is_none() {
                 // Closing it focuses the workspace's most recent view, never a
                 // container (`handle_seat_node_destroy`, sway/input/seat.c:273-286).
@@ -1231,84 +1254,71 @@ impl<W: LayoutElement> Workspace<W> {
         });
     }
 
+    /// Moves focus one step in `direction` on whichever layer is active.
+    fn focus_direction(&mut self, direction: Direction) -> bool {
+        self.with_active_tree(
+            |floating| match direction {
+                Direction::Left => floating.focus_left(),
+                Direction::Right => floating.focus_right(),
+                Direction::Up => floating.focus_up(),
+                Direction::Down => floating.focus_down(),
+            },
+            |tiling| tiling.focus_direction(direction),
+        )
+    }
+
     pub fn focus_left(&mut self) -> bool {
-        if self.floating_is_active.get() {
-            self.floating.focus_left()
-        } else {
-            self.tiling.focus_left()
-        }
+        self.focus_direction(Direction::Left)
     }
 
     pub fn focus_right(&mut self) -> bool {
-        if self.floating_is_active.get() {
-            self.floating.focus_right()
-        } else {
-            self.tiling.focus_right()
-        }
+        self.focus_direction(Direction::Right)
     }
 
     pub fn focus_down(&mut self) -> bool {
-        if self.floating_is_active.get() {
-            self.floating.focus_down()
-        } else {
-            self.tiling.focus_down()
-        }
+        self.focus_direction(Direction::Down)
     }
 
     pub fn focus_up(&mut self) -> bool {
-        if self.floating_is_active.get() {
-            self.floating.focus_up()
+        self.focus_direction(Direction::Up)
+    }
+
+    /// The niri binds that step in `direction` and fall back to `fallback` within a column.
+    /// The floating layer has no column, so it takes the plain directional step.
+    fn focus_direction_or(
+        &mut self,
+        direction: Direction,
+        fallback: impl FnOnce(&mut TilingTree<W>),
+    ) {
+        if self.floating_is_active() {
+            self.focus_direction(direction);
         } else {
-            self.tiling.focus_up()
+            fallback(&mut self.tiling);
         }
     }
 
     pub fn focus_down_or_left(&mut self) {
-        if self.floating_is_active.get() {
-            self.floating.focus_down();
-        } else {
-            self.tiling.focus_down_or_left();
-        }
+        self.focus_direction_or(Direction::Down, TilingTree::focus_down_or_left);
     }
 
     pub fn focus_down_or_right(&mut self) {
-        if self.floating_is_active.get() {
-            self.floating.focus_down();
-        } else {
-            self.tiling.focus_down_or_right();
-        }
+        self.focus_direction_or(Direction::Down, TilingTree::focus_down_or_right);
     }
 
     pub fn focus_up_or_left(&mut self) {
-        if self.floating_is_active.get() {
-            self.floating.focus_up();
-        } else {
-            self.tiling.focus_up_or_left();
-        }
+        self.focus_direction_or(Direction::Up, TilingTree::focus_up_or_left);
     }
 
     pub fn focus_up_or_right(&mut self) {
-        if self.floating_is_active.get() {
-            self.floating.focus_up();
-        } else {
-            self.tiling.focus_up_or_right();
-        }
+        self.focus_direction_or(Direction::Up, TilingTree::focus_up_or_right);
     }
 
     pub fn focus_window_top(&mut self) {
-        if self.floating_is_active.get() {
-            self.floating.focus_topmost();
-        } else {
-            self.tiling.focus_top();
-        }
+        self.with_active_tree(FloatingLayout::focus_topmost, TilingTree::focus_top);
     }
 
     pub fn focus_window_bottom(&mut self) {
-        if self.floating_is_active.get() {
-            self.floating.focus_bottommost();
-        } else {
-            self.tiling.focus_bottom();
-        }
+        self.with_active_tree(FloatingLayout::focus_bottommost, TilingTree::focus_bottom);
     }
 
     pub fn focus_window_down_or_top(&mut self) {
@@ -1323,84 +1333,61 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
+    /// Moves the focused container one step in `direction` on whichever layer is active.
+    /// A floater that is a child of a floating group moves within it; a standalone one
+    /// slides across the workspace, which always succeeds.
+    fn move_direction(&mut self, direction: Direction) -> bool {
+        self.with_active_tree(
+            |floating| {
+                if floating.move_focused_tree_child(direction).is_none() {
+                    match direction {
+                        Direction::Left => floating.move_left(),
+                        Direction::Right => floating.move_right(),
+                        Direction::Up => floating.move_up(),
+                        Direction::Down => floating.move_down(),
+                    }
+                }
+                true
+            },
+            |tiling| {
+                tiling
+                    .focus()
+                    .is_some_and(|id| tiling.move_direction(id, direction))
+            },
+        )
+    }
+
     pub fn move_left(&mut self) -> bool {
-        if self.floating_is_active.get() {
-            if self
-                .floating
-                .move_focused_tree_child(Direction::Left)
-                .is_none()
-            {
-                self.floating.move_left();
-            }
-            true
-        } else {
-            self.tiling.move_left()
-        }
+        self.move_direction(Direction::Left)
     }
 
     pub fn move_right(&mut self) -> bool {
-        if self.floating_is_active.get() {
-            if self
-                .floating
-                .move_focused_tree_child(Direction::Right)
-                .is_none()
-            {
-                self.floating.move_right();
-            }
-            true
-        } else {
-            self.tiling.move_right()
-        }
+        self.move_direction(Direction::Right)
     }
 
     pub fn move_down(&mut self) -> bool {
-        if self.floating_is_active.get() {
-            if self
-                .floating
-                .move_focused_tree_child(Direction::Down)
-                .is_none()
-            {
-                self.floating.move_down();
-            }
-            true
-        } else {
-            self.tiling.move_down()
-        }
+        self.move_direction(Direction::Down)
     }
 
     pub fn move_up(&mut self) -> bool {
-        if self.floating_is_active.get() {
-            if self
-                .floating
-                .move_focused_tree_child(Direction::Up)
-                .is_none()
-            {
-                self.floating.move_up();
-            }
-            true
-        } else {
-            self.tiling.move_up()
-        }
+        self.move_direction(Direction::Up)
     }
 
     pub fn center_window(&mut self, id: Option<&W::Id>) {
-        if id.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
+        if self.targets_floating(id) {
             self.floating.center_window(id);
         }
     }
 
     pub fn toggle_width(&mut self, forwards: bool) {
-        if self.floating_is_active.get() {
-            self.floating.toggle_window_width(None, forwards);
-        } else {
-            self.tiling.toggle_window_width(None, forwards);
-        }
+        self.with_active_tree(
+            |floating| floating.toggle_window_width(None, forwards),
+            |tiling| tiling.toggle_window_width(None, forwards),
+        );
     }
 
     pub fn toggle_full_width(&mut self) {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             // Leave this unimplemented for now. For good UX, this probably needs moving the tile
             // to be against the left edge of the working area while it is full-width.
             return;
@@ -1414,14 +1401,11 @@ impl<W: LayoutElement> Workspace<W> {
         change: SizeChange,
         automatic_maximum: Size<i32, Logical>,
     ) -> bool {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
-            self.floating
-                .set_window_width(window, change, true, automatic_maximum)
-        } else {
-            self.tiling.set_window_width(window, change)
-        }
+        self.with_window_tree(
+            window,
+            |floating| floating.set_window_width(window, change, true, automatic_maximum),
+            |tiling| tiling.set_window_width(window, change),
+        )
     }
 
     pub fn set_window_height(
@@ -1430,43 +1414,34 @@ impl<W: LayoutElement> Workspace<W> {
         change: SizeChange,
         automatic_maximum: Size<i32, Logical>,
     ) -> bool {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
-            self.floating
-                .set_window_height(window, change, true, automatic_maximum)
-        } else {
-            self.tiling.set_window_height(window, change)
-        }
+        self.with_window_tree(
+            window,
+            |floating| floating.set_window_height(window, change, true, automatic_maximum),
+            |tiling| tiling.set_window_height(window, change),
+        )
     }
 
     pub fn reset_window_height(&mut self, window: Option<&W::Id>) {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
+        if self.targets_floating(window) {
             return;
         }
         self.tiling.reset_window_height(window);
     }
 
     pub fn toggle_window_width(&mut self, window: Option<&W::Id>, forwards: bool) {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
-            self.floating.toggle_window_width(window, forwards);
-        } else {
-            self.tiling.toggle_window_width(window, forwards);
-        }
+        self.with_window_tree(
+            window,
+            |floating| floating.toggle_window_width(window, forwards),
+            |tiling| tiling.toggle_window_width(window, forwards),
+        );
     }
 
     pub fn toggle_window_height(&mut self, window: Option<&W::Id>, forwards: bool) {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
-            self.floating.toggle_window_height(window, forwards);
-        } else {
-            self.tiling.toggle_window_height(window, forwards);
-        }
+        self.with_window_tree(
+            window,
+            |floating| floating.toggle_window_height(window, forwards),
+            |tiling| tiling.toggle_window_height(window, forwards),
+        );
     }
 
     pub fn set_fullscreen(&mut self, window: &W::Id, is_fullscreen: bool) {
@@ -1661,7 +1636,7 @@ impl<W: LayoutElement> Workspace<W> {
         // A named view is the seat focus only when focus sits on the view itself: with a split
         // focused, `active_window` is that split's focus-inactive view, which sway does not
         // treat as `focus == container` (sway/tree/container.c:946-949).
-        let focus_is_view = self.floating_is_active.get() || self.tiling.active_tile().is_some();
+        let focus_is_view = self.floating_is_active() || self.tiling.active_tile().is_some();
         let target_is_active = !workspace_focused
             && id.is_none_or(|id| focus_is_view && Some(id) == active_id.as_ref());
         let Some(id) = id.cloned().or(active_id) else {
@@ -1679,127 +1654,9 @@ impl<W: LayoutElement> Workspace<W> {
             .unwrap_or_default();
 
         if self.floating.has_window(&id) {
-            let mut removed = self.floating.remove_tile(&id, Transaction::new());
-            // The view is tiled now: a later move must not re-float it from the
-            // flag its floating map left behind (`container_move_to_workspace`
-            // tests `container_is_floating`, sway/commands/move.c:204-232).
-            removed.tile.restore_to_floating = false;
-            let rank = removed.tile.tiling_focus_rank;
-            let parent = removed.tile.tiling_parent;
-            if let Some(parent) = parent.filter(|parent| self.tiling.contains(*parent)) {
-                self.tiling
-                    .add_tile_to_existing_parent(removed.tile, parent, target_is_active);
-            } else {
-                self.tiling.add_tile_with_activation(
-                    removed.tile,
-                    InsertTarget::Focused,
-                    target_is_active,
-                );
-            }
-            if let Some(rank) = rank {
-                self.tiling.restore_focus_rank(&id, rank);
-            }
-            if target_is_active || self.floating.is_empty() {
-                self.floating_is_active = FloatingActive::No;
-            }
+            self.tile_floating_window(&id, target_is_active);
         } else {
-            let rank = self.tiling.focus_rank_for_window(&id);
-            let parent = self.tiling.non_root_parent_for_window(&id);
-            // A fullscreen floating view only passes through the tiling tree; sway keeps it in
-            // `ws->floating`, so leaving fullscreen moves no focus
-            // (`container_fullscreen_disable`, sway/tree/container.c:1246-1272).
-            let was_floating = self.tiling.is_pending_fullscreen(&id)
-                && self
-                    .tiling
-                    .tiles()
-                    .any(|tile| tile.window().id() == &id && tile.restore_to_floating);
-            // A view a `for_window` rule floats while it maps was never the seat focus:
-            // sway runs criteria before it focuses the view (sway/tree/view.c:943-956),
-            // so `set_focus` is false and the old parent keeps its place.
-            let never_focused = self
-                .tiling
-                .tiles()
-                .any(|tile| tile.window().id() == &id && tile.window().focus_timestamp().is_none());
-            if target_is_active && !was_floating && !never_focused {
-                self.tiling.remember_entries_of_departing(&id);
-            }
-            let mut tile = if parent.is_some() {
-                self.tiling.remove_tile_without_transaction(&id).unwrap()
-            } else if target_is_active
-                && !was_floating
-                && !never_focused
-                && self.tiling.float_leaves_workspace_level(&id)
-            {
-                self.tiling.remove_tile_keeping_focus_order(&id).unwrap()
-            } else if target_is_active && !was_floating && !never_focused {
-                self.tiling.remove_tile_reaping_singletons(&id).unwrap()
-            } else {
-                self.tiling.remove_tile(&id, Transaction::new()).unwrap()
-            };
-            // Floating the focused view raises its old parent to the tiling layer's
-            // focus-inactive node (`container_set_floating`, sway/tree/container.c:969-973).
-            if let Some(parent) = parent.filter(|parent| {
-                target_is_active && !was_floating && !never_focused && self.tiling.contains(*parent)
-            }) {
-                let stamp = tile.window().focus_timestamp();
-                self.tiling.set_focus_raised_by_departed(parent, stamp);
-            }
-            tile.tiling_focus_rank = rank;
-            tile.tiling_parent = parent;
-            tile.stop_move_animations();
-
-            let natural_size = tile.window().natural_size();
-            if tile.floating_window_size.is_none()
-                && tile.window().pending_sizing_mode().is_normal()
-                && natural_size.w > 0
-                && natural_size.h > 0
-            {
-                // Sway floats the natural size clamped by `floating_minimum_size` and
-                // `floating_maximum_size` alone (`floating_natural_resize`,
-                // sway/tree/container.c:833-847), and keeps that content box until a
-                // commit changes the client's geometry (`handle_commit`,
-                // sway/desktop/xdg_shell.c:313-335). A client still at its map
-                // geometry commits nothing new, so a 1x1 view floats as 75x50.
-                let (minimum, maximum) = crate::layout::floating_tree::floating_constraints(
-                    self.options.layout.floating_minimum_size,
-                    self.options.layout.floating_maximum_size,
-                    self.view_size,
-                );
-                let content = Size::<f64, Logical>::from((
-                    f64::from(natural_size.w).min(maximum.w).max(minimum.w),
-                    f64::from(natural_size.h).min(maximum.h).max(minimum.h),
-                ));
-                if content != natural_size.to_f64() && tile.window().size() == natural_size {
-                    tile.floating_window_size = Some(content.to_i32_round());
-                    tile.set_floating_content(content);
-                } else if natural_size.w > 1 && natural_size.h > 1 {
-                    tile.floating_window_size = Some(natural_size);
-                }
-            }
-
-            // Come up with a default floating position close to the tile position.
-            // A view floated at its natural size is centered by the floating layout,
-            // as sway does (`container_floating_resize_and_center`,
-            // sway/tree/container.c:850-894).
-            let stored_or_default = self.floating.stored_or_default_tile_pos(&tile);
-            if stored_or_default.is_none() && tile.floating_window_size.is_none() {
-                let offset = Point::from((50., 50.));
-                let pos = if self.tiling.is_empty() {
-                    let size = tile.tile_size().to_point();
-                    (self.view_size.to_point() - size).downscale(2.)
-                } else {
-                    self.floating
-                        .clamp_within_working_area(render_pos + offset, tile.tile_size())
-                };
-                tile.floating_pos = Some(self.floating.logical_to_size_frac(pos));
-            }
-
-            self.floating.add_tile(tile, target_is_active);
-            if target_is_active {
-                self.floating_is_active = FloatingActive::Yes;
-            } else if workspace_focused && self.tiling.is_empty() {
-                self.floating_is_active = FloatingActive::NoButRaised;
-            }
+            self.float_tiled_window(&id, target_is_active, workspace_focused, render_pos);
         }
 
         if let Some((tile, new_render_pos)) = self
@@ -1810,11 +1667,153 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
-    pub fn set_window_floating(&mut self, id: Option<&W::Id>, floating: bool) {
-        if id.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) == floating
+    /// Returns floating view `id` to the tiling tree, into the parent it remembers when
+    /// that container is still there (`container_set_floating`,
+    /// sway/tree/container.c:976-1011).
+    fn tile_floating_window(&mut self, id: &W::Id, target_is_active: bool) {
+        let mut removed = self.floating.remove_tile(id, Transaction::new());
+        // The view is tiled now: a later move must not re-float it from the
+        // flag its floating map left behind (`container_move_to_workspace`
+        // tests `container_is_floating`, sway/commands/move.c:204-232).
+        removed.tile.restore_to_floating = false;
+        let rank = removed.tile.layers.tiling_focus_rank;
+        let parent = removed.tile.layers.tiling_parent;
+        if let Some(parent) = parent.filter(|parent| self.tiling.contains(*parent)) {
+            self.tiling
+                .add_tile_to_existing_parent(removed.tile, parent, target_is_active);
+        } else {
+            self.tiling.add_tile_with_activation(
+                removed.tile,
+                InsertTarget::Focused,
+                target_is_active,
+            );
+        }
+        if let Some(rank) = rank {
+            self.tiling.restore_focus_rank(id, rank);
+        }
+        if target_is_active || self.floating.is_empty() {
+            self.layer_focus.select_tiling();
+        }
+    }
+
+    /// Floats tiled view `id`, remembering the tiling slot it leaves so a later unfloat can
+    /// put it back. `render_pos` is where the tile was before the move.
+    fn float_tiled_window(
+        &mut self,
+        id: &W::Id,
+        target_is_active: bool,
+        workspace_focused: bool,
+        render_pos: Point<f64, Logical>,
+    ) {
+        let rank = self.tiling.focus_rank_for_window(id);
+        let parent = self.tiling.non_root_parent_for_window(id);
+        // A fullscreen floating view only passes through the tiling tree; sway keeps it in
+        // `ws->floating`, so leaving fullscreen moves no focus
+        // (`container_fullscreen_disable`, sway/tree/container.c:1246-1272).
+        let was_floating = self.tiling.is_pending_fullscreen(id)
+            && self
+                .tiling
+                .tiles()
+                .any(|tile| tile.window().id() == id && tile.restore_to_floating);
+        // A view a `for_window` rule floats while it maps was never the seat focus:
+        // sway runs criteria before it focuses the view (sway/tree/view.c:943-956),
+        // so `set_focus` is false and the old parent keeps its place.
+        let never_focused = self
+            .tiling
+            .tiles()
+            .any(|tile| tile.window().id() == id && tile.window().focus_timestamp().is_none());
+        // Only a move that is really the seat's focused view leaving the tiling tree
+        // disturbs the tree's focus order.
+        let moves_focus = target_is_active && !was_floating && !never_focused;
+        if moves_focus {
+            self.tiling.remember_entries_of_departing(id);
+        }
+        let mut tile = if parent.is_some() {
+            self.tiling.remove_tile_without_transaction(id).unwrap()
+        } else if moves_focus && self.tiling.float_leaves_workspace_level(id) {
+            self.tiling.remove_tile_keeping_focus_order(id).unwrap()
+        } else if moves_focus {
+            self.tiling.remove_tile_reaping_singletons(id).unwrap()
+        } else {
+            self.tiling.remove_tile(id, Transaction::new()).unwrap()
+        };
+        // Floating the focused view raises its old parent to the tiling layer's
+        // focus-inactive node (`container_set_floating`, sway/tree/container.c:969-973).
+        if let Some(parent) = parent.filter(|parent| moves_focus && self.tiling.contains(*parent)) {
+            let stamp = tile.window().focus_timestamp();
+            self.tiling.set_focus_raised_by_departed(parent, stamp);
+        }
+        tile.layers.tiling_focus_rank = rank;
+        tile.layers.tiling_parent = parent;
+        tile.stop_move_animations();
+
+        self.adopt_natural_floating_size(&mut tile);
+        self.adopt_default_floating_pos(&mut tile, render_pos);
+
+        self.floating.add_tile(tile, target_is_active);
+        if target_is_active {
+            self.layer_focus.select_floating();
+        } else if workspace_focused && self.tiling.is_empty() {
+            self.layer_focus.select_tiling_with_floaters_raised();
+        }
+    }
+
+    /// Gives a tile with no remembered floating size the one sway floats it at.
+    ///
+    /// Sway floats the natural size clamped by `floating_minimum_size` and
+    /// `floating_maximum_size` alone (`floating_natural_resize`,
+    /// sway/tree/container.c:833-847), and keeps that content box until a commit changes
+    /// the client's geometry (`handle_commit`, sway/desktop/xdg_shell.c:313-335). A client
+    /// still at its map geometry commits nothing new, so a 1x1 view floats as 75x50.
+    fn adopt_natural_floating_size(&self, tile: &mut Tile<W>) {
+        let natural_size = tile.window().natural_size();
+        if tile.layers.floating_window_size.is_some()
+            || !tile.window().pending_sizing_mode().is_normal()
+            || natural_size.w <= 0
+            || natural_size.h <= 0
         {
+            return;
+        }
+        let (minimum, maximum) = crate::layout::floating_tree::floating_constraints(
+            self.options.layout.floating_minimum_size,
+            self.options.layout.floating_maximum_size,
+            self.view_size,
+        );
+        let content = Size::<f64, Logical>::from((
+            f64::from(natural_size.w).min(maximum.w).max(minimum.w),
+            f64::from(natural_size.h).min(maximum.h).max(minimum.h),
+        ));
+        if content != natural_size.to_f64() && tile.window().size() == natural_size {
+            tile.layers.floating_window_size = Some(content.to_i32_round());
+            tile.set_floating_content(content);
+        } else if natural_size.w > 1 && natural_size.h > 1 {
+            tile.layers.floating_window_size = Some(natural_size);
+        }
+    }
+
+    /// Comes up with a default floating position close to the tile's old one, for a tile
+    /// that remembers neither a position nor a size. A view floated at its natural size is
+    /// centered by the floating layout, as sway does
+    /// (`container_floating_resize_and_center`, sway/tree/container.c:850-894).
+    fn adopt_default_floating_pos(&self, tile: &mut Tile<W>, render_pos: Point<f64, Logical>) {
+        if self.floating.stored_or_default_tile_pos(tile).is_some()
+            || tile.layers.floating_window_size.is_some()
+        {
+            return;
+        }
+        let offset = Point::from((50., 50.));
+        let pos = if self.tiling.is_empty() {
+            let size = tile.tile_size().to_point();
+            (self.view_size.to_point() - size).downscale(2.)
+        } else {
+            self.floating
+                .clamp_within_working_area(render_pos + offset, tile.tile_size())
+        };
+        tile.layers.floating_pos = Some(self.floating.logical_to_size_frac(pos));
+    }
+
+    pub fn set_window_floating(&mut self, id: Option<&W::Id>, floating: bool) {
+        if self.targets_floating(id) == floating {
             return;
         }
 
@@ -1834,7 +1833,7 @@ impl<W: LayoutElement> Workspace<W> {
             .map(|(_, id)| id);
         if let Some(recent) = recent {
             self.floating.activate_window_without_raising(&recent);
-            self.floating_is_active = FloatingActive::Yes;
+            self.layer_focus.select_floating();
         }
     }
 
@@ -1851,7 +1850,7 @@ impl<W: LayoutElement> Workspace<W> {
             .map(|(_, id)| id);
         if let Some(recent) = recent {
             self.tiling.activate_window(&recent);
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
         }
     }
 
@@ -1864,11 +1863,11 @@ impl<W: LayoutElement> Workspace<W> {
             return;
         }
 
-        self.floating_is_active = if self.floating_is_active.get() {
-            FloatingActive::No
+        if self.floating_is_active() {
+            self.layer_focus.select_tiling();
         } else {
-            FloatingActive::Yes
-        };
+            self.layer_focus.select_floating();
+        }
     }
 
     pub fn move_floating_window(
@@ -1878,9 +1877,7 @@ impl<W: LayoutElement> Workspace<W> {
         y: PositionChange,
         animate: bool,
     ) {
-        if id.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
+        if self.targets_floating(id) {
             self.floating.move_window(id, x, y, animate);
         } else {
             // If the target tile isn't floating, set its stored floating position.
@@ -1923,7 +1920,7 @@ impl<W: LayoutElement> Workspace<W> {
             pos.y = apply_position_change(pos.y, y, available_height, working_area_loc.y);
 
             let pos = self.floating.logical_to_size_frac(pos);
-            tile.floating_pos = Some(pos);
+            tile.layers.floating_pos = Some(pos);
         }
     }
 
@@ -1971,7 +1968,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn active_window_visual_rectangle(&self) -> Option<Rectangle<f64, Logical>> {
-        if self.floating_is_active.get() {
+        if self.floating_is_active() {
             self.floating.active_window_visual_rectangle()
         } else {
             self.tiling.active_window_visual_rectangle()
@@ -1990,11 +1987,15 @@ impl<W: LayoutElement> Workspace<W> {
 mod fullscreen;
 mod identity;
 mod ipc;
+mod layer_focus;
 mod output_priority;
 mod rendering;
 mod scratchpad;
 mod sticky;
 mod tree_commands;
+
+pub use identity::SwayIdentity;
+pub use sticky::{StickyCarry, StickyRemap};
 
 impl<W: LayoutElement> Workspace<W> {
     pub fn store_unmap_snapshot_if_empty(
@@ -2287,9 +2288,9 @@ impl<W: LayoutElement> Workspace<W> {
             self.floating.forget_yielded_fullscreen();
         }
         self.tiling
-            .refresh(is_active && !self.floating_is_active.get(), is_focused);
+            .refresh(is_active && !self.floating_is_active(), is_focused);
         self.floating
-            .refresh(is_active && self.floating_is_active.get(), is_focused);
+            .refresh(is_active && self.floating_is_active(), is_focused);
         if let Some(output) = &self.output {
             let origin = output.current_location().to_f64();
             let frozen = self.fullscreen_window().is_some();
@@ -2303,10 +2304,10 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn activate_window(&mut self, window: &W::Id) -> bool {
         if self.floating.activate_window(window) {
-            self.floating_is_active = FloatingActive::Yes;
+            self.layer_focus.select_floating();
             true
         } else if self.tiling.activate_window(window) {
-            self.floating_is_active = FloatingActive::No;
+            self.layer_focus.select_tiling();
             true
         } else {
             false
@@ -2315,14 +2316,10 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn activate_window_without_raising(&mut self, window: &W::Id) -> bool {
         if self.floating.activate_window_without_raising(window) {
-            self.floating_is_active = FloatingActive::Yes;
+            self.layer_focus.select_floating();
             true
         } else if self.tiling.activate_window(window) {
-            self.floating_is_active = match self.floating_is_active {
-                FloatingActive::No => FloatingActive::No,
-                FloatingActive::NoButRaised => FloatingActive::NoButRaised,
-                FloatingActive::Yes => FloatingActive::NoButRaised,
-            };
+            self.layer_focus.select_tiling_without_lowering_floaters();
             true
         } else {
             false
@@ -2444,7 +2441,11 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn floating_is_active(&self) -> bool {
-        self.floating_is_active.get()
+        self.layer_focus.is_floating()
+    }
+
+    pub fn is_workspace_focused(&self) -> bool {
+        self.layer_focus.layer(&self.tiling) == LayerFocus::Workspace
     }
 
     pub fn floating_logical_to_size_frac(
@@ -2510,7 +2511,7 @@ impl<W: LayoutElement> Workspace<W> {
     ///
     /// Call tree operations through this rather than adding a `Workspace`
     /// forwarder. Keep a `Workspace` wrapper only when it also maintains
-    /// workspace state: `floating_is_active`, output enter/leave for moved
+    /// workspace state: layer focus, output enter/leave for moved
     /// windows, or option refreshes such as smart gaps.
     pub fn tiling_mut(&mut self) -> &mut TilingTree<W> {
         &mut self.tiling
@@ -2566,7 +2567,7 @@ impl<W: LayoutElement> Workspace<W> {
 
         if self.floating.is_empty() {
             assert!(
-                !self.floating_is_active.get(),
+                !self.floating_is_active(),
                 "when floating is empty it must never be active"
             );
         }

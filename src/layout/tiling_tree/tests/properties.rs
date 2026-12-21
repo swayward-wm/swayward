@@ -798,14 +798,14 @@ impl ResidentState {
             .filter_map(|(id, node)| {
                 (id != tiled.root
                     && matches!(node, TreeNode::Split { .. })
-                    && tiled.leaf_ids_in(id).len() > 1)
-                    .then_some(id)
+                    && tiled.leaf_ids_in(id).nth(1).is_some())
+                .then_some(id)
             })
             .collect();
         let Some(id) = nodes.get(index % nodes.len().max(1)).copied() else {
             return;
         };
-        if self.tiled.leaf_ids_in(id).len() < 2 {
+        if self.tiled.leaf_ids_in(id).nth(1).is_none() {
             return;
         }
         if let Some((subtree, old_parent)) = self.tiled.detach_subtree(id) {

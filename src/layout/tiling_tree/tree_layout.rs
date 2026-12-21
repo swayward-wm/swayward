@@ -279,13 +279,8 @@ impl<W: LayoutElement> TilingTree<W> {
             return None;
         }
         let grandparent = self.nodes.get(&parent)?.parent?;
-        let TreeNode::Split { children, .. } = &mut self.nodes.get_mut(&grandparent)?.value else {
-            return None;
-        };
-        let slot = children.iter_mut().find(|child| **child == parent)?;
-        *slot = id;
+        self.split_children_mut(grandparent)?.replace(parent, id)?;
         self.nodes.get_mut(&id)?.parent = Some(grandparent);
-        self.rename_latent_share(grandparent, parent, id);
         if let Some(fullscreen) = self
             .pending_modes
             .get(&parent)
@@ -524,46 +519,28 @@ impl<W: LayoutElement> TilingTree<W> {
         else {
             return id;
         };
-        let Some(index) = self.child_index(parent, id) else {
-            return id;
-        };
-        let Some(&old_percent) = (match self.nodes.get(&parent).map(|node| &node.value) {
-            Some(TreeNode::Split { percents, .. }) => percents.get(index),
-            _ => None,
-        }) else {
+        let Some(old_percent) = self
+            .split_children(parent)
+            .and_then(|children| children.percent(id))
+        else {
             return id;
         };
         let wrapper = self.alloc(Node {
             parent: Some(parent),
             value: TreeNode::Split {
                 layout,
-                children: vec![id],
-                percents: vec![1.],
+                children: SplitChildren::new([id]),
                 meta: SplitMeta::default(),
             },
         });
-        if let Some(TreeNode::Split {
-            children, percents, ..
-        }) = self.nodes.get_mut(&parent).map(|node| &mut node.value)
-        {
-            if let (Some(child), Some(percent)) = (children.get_mut(index), percents.get_mut(index))
-            {
-                *child = wrapper;
-                // Sway carries the fraction across the replacement in a
-                // `float` and renormalises on the next arrange
-                // (`container_replace`, sway/tree/container.c:1485-1490;
-                // `apply_horiz_layout`, sway/tree/arrange.c:48-52), so a
-                // share that lands on half a pixel can round the other way.
-                *percent = f64::from(old_percent as f32);
-            }
-            let total: f64 = percents.iter().sum();
-            if total > 0. {
-                for percent in percents.iter_mut() {
-                    *percent /= total;
-                }
-            }
+        if let Some(children) = self.split_children_mut(parent) {
+            children.replace(id, wrapper);
+            // Sway carries the fraction across the replacement in a
+            // `float` and renormalises on the next arrange
+            // (sway/tree/container.c:1485-1490; sway/tree/arrange.c:48-52).
+            children.set_percent(wrapper, f64::from(old_percent as f32));
+            children.normalize();
         }
-        self.rename_latent_share(parent, id, wrapper);
         if let Some(node) = self.nodes.get_mut(&id) {
             node.parent = Some(wrapper);
         }
@@ -641,51 +618,48 @@ impl<W: LayoutElement> TilingTree<W> {
         if !self.can_wrap_root_children() {
             return self.root;
         }
+        let wrapper = self.take_root_children_as_split(true);
+        self.change_split_layout(wrapper, layout);
+        *self
+            .split_children_mut(self.root)
+            .expect("invariant: the root is a split") = SplitChildren::new([wrapper]);
+        wrapper
+    }
+
+    /// `workspace_wrap_children` moves the children, with both fractions,
+    /// into a new container of the workspace layout (sway/tree/workspace.c:898-910).
+    /// The workspace keeps its own metadata and the wrapper ranks as never focused.
+    pub(super) fn take_root_children_as_split(&mut self, commit_mapped: bool) -> NodeId {
         let Some(TreeNode::Split {
-            layout: root_layout,
-            children,
-            percents,
-            meta: root_meta,
+            layout, children, ..
         }) = self.nodes.get_mut(&self.root).map(|node| &mut node.value)
         else {
-            return self.root;
+            unreachable!("invariant: the workspace root is a split");
         };
-        let root_layout = *root_layout;
-        let children = std::mem::take(children);
-        let percents = std::mem::take(percents);
-        // `workspace_wrap_children` moves the children, with both of their
-        // fractions, into a container of the workspace layout, which the
-        // caller may then change (sway/tree/workspace.c:898-910).
-        let meta = SplitMeta {
-            fraction_axis: root_meta.fraction_axis.or(Some(root_layout)),
-            latent_shares: std::mem::take(&mut root_meta.latent_shares),
-            ..SplitMeta::default()
-        };
-        root_meta.fraction_axis = None;
+        let layout = *layout;
+        let mut children = std::mem::take(children);
+        children.remember_fraction_axis(layout);
         let wrapper = self.alloc(Node {
             parent: Some(self.root),
             value: TreeNode::Split {
-                layout: root_layout,
-                children: children.clone(),
-                percents,
-                meta,
+                layout,
+                children: SplitChildren::default(),
+                meta: SplitMeta::default(),
             },
         });
-        self.change_split_layout(wrapper, layout);
         self.ipc_stale_nodes.insert(wrapper);
-        for child in children {
-            if let Some(node) = self.nodes.get_mut(&child) {
-                node.parent = Some(wrapper);
+        for &child in &children {
+            self.nodes
+                .get_mut(&child)
+                .expect("invariant: every split child is present in the arena")
+                .parent = Some(wrapper);
+            if commit_mapped {
+                self.commit_mapped_under_fullscreen(child);
             }
-            self.commit_mapped_under_fullscreen(child);
         }
-        if let Some(TreeNode::Split {
-            children, percents, ..
-        }) = self.nodes.get_mut(&self.root).map(|node| &mut node.value)
-        {
-            *children = vec![wrapper];
-            *percents = vec![1.];
-        }
+        *self
+            .split_children_mut(wrapper)
+            .expect("invariant: the newly allocated wrapper is a split") = children;
         wrapper
     }
 

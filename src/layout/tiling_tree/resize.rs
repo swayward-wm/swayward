@@ -167,13 +167,9 @@ impl<W: LayoutElement> TilingTree<W> {
     ) -> Option<(NodeId, Vec<f64>)> {
         let parent = self.nodes.get(&child)?.parent?;
         let Some(Node {
-            value:
-                TreeNode::Split {
-                    layout,
-                    children,
-                    percents,
-                    ..
-                },
+            value: TreeNode::Split {
+                layout, children, ..
+            },
             ..
         }) = self.nodes.get_mut(&parent)
         else {
@@ -187,20 +183,16 @@ impl<W: LayoutElement> TilingTree<W> {
         if !total.is_finite() || extents.iter().any(|extent| *extent <= 0.) {
             return None;
         }
-        let old = std::mem::replace(
-            percents,
-            extents.iter().map(|extent| extent / total).collect(),
-        );
+        let old = children.percents().to_vec();
+        for (percent, extent) in children.percents_mut().iter_mut().zip(extents) {
+            *percent = extent / total;
+        }
         Some((parent, old))
     }
 
     fn restore_shares(&mut self, parent: NodeId, old: Vec<f64>) {
-        if let Some(Node {
-            value: TreeNode::Split { percents, .. },
-            ..
-        }) = self.nodes.get_mut(&parent)
-        {
-            *percents = old;
+        if let Some(children) = self.split_children_mut(parent) {
+            children.percents_mut().copy_from_slice(&old);
         }
     }
 
@@ -214,24 +206,19 @@ impl<W: LayoutElement> TilingTree<W> {
         if self.nodes.get(&second).and_then(|node| node.parent) != Some(parent) {
             return false;
         }
-        let Some(Node {
-            value: TreeNode::Split {
-                children, percents, ..
-            },
-            ..
-        }) = self.nodes.get_mut(&parent)
-        else {
+        let Some(children) = self.split_children_mut(parent) else {
             return false;
         };
-        let Some(first_index) = children.iter().position(|child| *child == first) else {
+        let Some(first_index) = children.index(first) else {
             return false;
         };
-        let Some(second_index) = children.iter().position(|child| *child == second) else {
+        let Some(second_index) = children.index(second) else {
             return false;
         };
         if first_index.abs_diff(second_index) != 1 {
             return false;
         }
+        let percents = children.percents_mut();
         let (Some(&first_old), Some(&second_old)) =
             (percents.get(first_index), percents.get(second_index))
         else {
@@ -381,13 +368,9 @@ impl<W: LayoutElement> TilingTree<W> {
         let mut pending = vec![branch];
         while let Some(node) = pending.pop() {
             let Some(Node {
-                value:
-                    TreeNode::Split {
-                        layout,
-                        children,
-                        percents,
-                        ..
-                    },
+                value: TreeNode::Split {
+                    layout, children, ..
+                },
                 ..
             }) = self.nodes.get_mut(&node)
             else {
@@ -397,15 +380,9 @@ impl<W: LayoutElement> TilingTree<W> {
             if !matches!(layout, Layout::SplitH | Layout::SplitV) {
                 continue;
             }
-            let total: f64 = percents.iter().sum();
-            if total.is_nan() || total <= 0. {
-                continue;
-            }
-            for (child, percent) in children.iter().zip(percents.iter_mut()) {
-                let old = *percent;
-                *percent /= total;
-                moved |= *child == id && percent.to_bits() != old.to_bits();
-            }
+            let before = children.percent(id).map(f64::to_bits);
+            children.normalize();
+            moved |= before != children.percent(id).map(f64::to_bits);
         }
         moved
     }
@@ -448,13 +425,13 @@ impl<W: LayoutElement> TilingTree<W> {
                 TreeNode::Split {
                     layout: Layout::SplitV,
                     children,
-                    percents,
                     ..
                 },
             ..
         }) = self.nodes.get_mut(&parent)
         {
-            percents.fill(1. / children.len() as f64);
+            let equal = 1. / children.len() as f64;
+            children.percents_mut().fill(equal);
             self.interactive_resize = None;
             self.request_window_sizes();
         }
@@ -696,7 +673,8 @@ impl<W: LayoutElement> TilingTree<W> {
                 return false;
             };
             if *layout == wanted && children.len() > 1 {
-                let boxes = self.resize_boxes(&self.compute_geometry());
+                let old = self.compute_geometry();
+                let boxes = self.resize_boxes(&old);
                 let extent = |rect: &Rectangle<f64, Logical>| {
                     if width {
                         rect.size.w
@@ -733,7 +711,7 @@ impl<W: LayoutElement> TilingTree<W> {
                 // below it (container_resize_tiled,
                 // sway/commands/resize.c:108-120) and still replies success
                 // (resize_set_tiled, sway/commands/resize.c:285-339).
-                let changed = self.resize_across_siblings(parent_id, branch, delta, true);
+                let changed = self.resize_across_siblings(parent_id, branch, delta, &old, &boxes);
                 return changed && self.resized_ancestor_moved(branch, id);
             }
             branch = parent_id;
@@ -743,33 +721,26 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     /// Grows or shrinks `target` by taking the change evenly from all its siblings, refusing
-    /// if any share would drop to zero or, with `check_min_sane`, any box below sway's sane
-    /// minimum (`container_resize_tiled`, sway/commands/resize.c:66-175).
+    /// if any share would drop to zero or any box below sway's sane minimum
+    /// (`container_resize_tiled`, sway/commands/resize.c:66-175).
     fn resize_across_siblings(
         &mut self,
         parent: NodeId,
         target: NodeId,
         delta: f64,
-        check_min_sane: bool,
+        old: &geometry::Geometry<W::Id>,
+        boxes: &HashMap<NodeId, Rectangle<f64, Logical>>,
     ) -> bool {
         if !delta.is_finite() || self.never_arranged_in_parent(target) {
             return false;
         }
-        let old = self.compute_geometry();
-        let boxes = self.resize_boxes(&old);
-        let Some(Node {
-            value:
-                TreeNode::Split {
-                    layout,
-                    children,
-                    percents,
-                    ..
-                },
-            ..
-        }) = self.nodes.get_mut(&parent)
+        let Some(TreeNode::Split {
+            layout, children, ..
+        }) = self.nodes.get(&parent).map(|node| &node.value)
         else {
             return false;
         };
+        let percents = children.percents();
         let Some(target_index) = children.iter().position(|child| *child == target) else {
             return false;
         };
@@ -803,17 +774,14 @@ impl<W: LayoutElement> TilingTree<W> {
                 (*child, -(compensation * available).ceil())
             }
         });
-        if check_min_sane && !fits_min_sane(&boxes, *layout, changes) {
+        if !fits_min_sane(boxes, *layout, changes) {
             return false;
         }
-        let snapped = self.snap_shares_to_pixels(&boxes, target);
-        let Some(Node {
-            value: TreeNode::Split { percents, .. },
-            ..
-        }) = self.nodes.get_mut(&parent)
-        else {
+        let snapped = self.snap_shares_to_pixels(boxes, target);
+        let Some(children) = self.split_children_mut(parent) else {
             return false;
         };
+        let percents = children.percents_mut();
         if snapped.is_some()
             && percents.iter().enumerate().any(|(index, percent)| {
                 let changed = if index == target_index {
@@ -836,7 +804,7 @@ impl<W: LayoutElement> TilingTree<W> {
                 -compensation
             };
         }
-        self.arrange_after_resize(&old, target);
+        self.arrange_after_resize(old, target);
         self.interactive_resize = None;
         self.request_window_sizes();
         true
@@ -898,7 +866,6 @@ impl<W: LayoutElement> TilingTree<W> {
             let TreeNode::Split {
                 layout: parent_layout,
                 children,
-                percents,
                 ..
             } = &node.value
             else {
@@ -925,14 +892,12 @@ impl<W: LayoutElement> TilingTree<W> {
                     })?;
                     let first = branch;
                     let second = neighbor;
-                    let first_index = children.iter().position(|child| *child == first)?;
-                    let second_index = children.iter().position(|child| *child == second)?;
                     let drag_sign = if toward_before { -1. } else { 1. };
                     return Some((
                         first,
                         second,
-                        *percents.get(first_index)?,
-                        *percents.get(second_index)?,
+                        *children.percents().get(index)?,
+                        *children.percents().get(neighbor_index?)?,
                         axis_size,
                         drag_sign,
                     ));

@@ -51,17 +51,12 @@ impl<W: LayoutElement> TilingTree<W> {
 
     /// Whether `id` or a view below it is urgent (sway's `container_has_urgent_child`).
     fn has_urgent_in(&self, id: NodeId) -> bool {
-        let mut leaves = Vec::new();
-        self.collect_leaf_ids(id, &mut leaves);
-        leaves.into_iter().any(|leaf| {
-            self.tile(leaf)
-                .is_some_and(|tile| tile.window().is_urgent())
-        })
+        self.leaf_tiles_in(id)
+            .any(|(_, tile)| tile.window().is_urgent())
     }
 
     pub fn update_render_elements(&mut self, is_active: bool, layer: RenderLayer) {
         let geometries = self.compute_geometry();
-        let visible = self.visible_leaves();
         let visually_focused: HashSet<NodeId> = self
             .nodes
             .iter()
@@ -76,29 +71,14 @@ impl<W: LayoutElement> TilingTree<W> {
             };
             tile.set_border_visible(geometries.border_visible.contains(id));
             if layer.is_normal() == tile.is_moving_between_workspaces()
-                || (!visible.contains(id) && tile.alpha_animation.is_none())
+                || (!geometries.visible_leaves.contains(id) && tile.alpha_animation.is_none())
             {
                 continue;
             }
             let Some(rect) = geometries.leaf_boxes.get(id) else {
                 continue;
             };
-            tile.set_border_edges(
-                geometries
-                    .border_edges
-                    .get(id)
-                    .copied()
-                    .unwrap_or_else(ResizeEdge::all),
-            );
-            tile.set_decorated_box(
-                geometries
-                    .border_corners
-                    .get(id)
-                    .copied()
-                    .unwrap_or(DecoratedCorners::NONE),
-                geometries.titlebar_attached.contains(id),
-                geometries.titlebar_owned_by_parent.contains(id),
-            );
+            geometries.apply_tile_decorations(*id, tile);
             let mut view_rect = Rectangle::from_size(self.view_size);
             view_rect.loc -= rect.loc + tile.render_offset();
             tile.update_render_elements(is_active && visually_focused.contains(id), view_rect);
@@ -110,8 +90,7 @@ impl<W: LayoutElement> TilingTree<W> {
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {
         let geometries = self.compute_geometry();
-        let visible = self.visible_leaves();
-        self.tile_render_positions(geometries.leaf_boxes, visible)
+        self.tile_render_positions(geometries.leaf_boxes, geometries.visible_leaves)
     }
 
     /// Visible-tile render positions from already computed leaf boxes, in depth-first order.
@@ -121,15 +100,12 @@ impl<W: LayoutElement> TilingTree<W> {
         visible: HashSet<NodeId>,
     ) -> impl Iterator<Item = (&'a Tile<W>, Point<f64, Logical>, bool)> + 'a {
         let scale = self.scale;
-        self.iter_depth_first().filter_map(move |(id, node)| {
-            let TreeNode::Leaf { tile } = node else {
-                return None;
-            };
+        self.leaf_tiles_in(self.root).filter_map(move |(id, tile)| {
             let rect = leaf_boxes.get(&id)?;
             let pos = (rect.loc + tile.render_offset())
                 .to_physical_precise_round(scale)
                 .to_logical(scale);
-            Some((tile.as_ref(), pos, visible.contains(&id)))
+            Some((tile, pos, visible.contains(&id)))
         })
     }
 
@@ -203,8 +179,7 @@ impl<W: LayoutElement> TilingTree<W> {
             .max_by_key(|(id, _)| self.node_depth(**id))
             .map(|(_, titlebar)| titlebar);
         if let Some(titlebar) = titlebar {
-            let id = self.node_for_window(&titlebar.target)?;
-            let tile = self.tile(id)?;
+            let (_, tile) = self.leaf_for_window(&titlebar.target)?;
             return Some((
                 tile.window(),
                 HitType::Activate {
@@ -231,8 +206,7 @@ impl<W: LayoutElement> TilingTree<W> {
                 }
             }
         }
-        let visible = self.visible_leaves();
-        self.tile_render_positions(geometries.leaf_boxes, visible)
+        self.tile_render_positions(geometries.leaf_boxes, geometries.visible_leaves)
             .filter(|(_, _, visible)| *visible)
             .find_map(|(tile, tile_pos, _)| HitType::hit_tile(tile, tile_pos, pos))
     }
@@ -365,25 +339,16 @@ impl<W: LayoutElement> TilingTree<W> {
             // A strip entry maps to the leaf it labels; anything
             // else is its own leaf.
             let leaf = geometries.titlebar_leaves.get(id).copied().unwrap_or(*id);
-            let mut titlebar = titlebar.clone();
-            if let Some(tile) = self.tile(leaf) {
-                let block_out_from = tile.window().rules().block_out_from;
-                if target.should_hide(block_out_from) {
-                    continue;
-                }
-                if target.should_block_out(block_out_from) {
-                    titlebar.title.clear();
-                    titlebar.marks.clear();
-                }
-            }
-            titlebar.state = self.titlebar_state(*id, focus_ring);
-            if !titlebar.visible {
+            let tile = self.tile(leaf);
+            let block_out_from = tile.and_then(|tile| tile.window().rules().block_out_from);
+            let Some(titlebar) = titlebar.clone().present(target, block_out_from, || {
+                self.titlebar_state(*id, focus_ring)
+            }) else {
                 continue;
-            }
+            };
             // Match the decorated box's top corners, so a tab bar does not
             // draw square shoulders above a rounded frame.
-            let radius = self
-                .tile(leaf)
+            let radius = tile
                 .map(|tile| {
                     tile.geometry_corner_radius_for(
                         geometries
@@ -416,12 +381,8 @@ impl<W: LayoutElement> TilingTree<W> {
         layer: RenderLayer,
         push: &mut dyn FnMut(TilingTreeRenderElement<R>),
     ) {
-        let visible = self.visible_leaves();
-        for (id, node) in self.leaf_render_order(self.focus) {
-            let TreeNode::Leaf { tile } = node else {
-                continue;
-            };
-            if (!visible.contains(&id) && tile.alpha_animation.is_none())
+        for (id, tile) in self.leaf_render_order(self.focus) {
+            if (!geometries.visible_leaves.contains(&id) && tile.alpha_animation.is_none())
                 || layer.is_normal() == tile.is_moving_between_workspaces()
             {
                 continue;
@@ -531,7 +492,7 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     fn first_tile_in(&self, id: NodeId) -> Option<&Tile<W>> {
-        self.first_leaf_in(id).and_then(|id| self.tile(id))
+        self.leaf_tiles_in(id).next().map(|(_, tile)| tile)
     }
 
     fn tab_area(
@@ -562,7 +523,7 @@ impl<W: LayoutElement> TilingTree<W> {
                 area
             }));
         }
-        Some((area?, children.clone()))
+        Some((area?, children.to_vec()))
     }
 
     /// When the tab a tabbed container shows changes, fades the newly shown tab in and the
@@ -627,7 +588,7 @@ impl<W: LayoutElement> TilingTree<W> {
                     layout: Layout::Tabbed,
                     children,
                     ..
-                } => Some((*id, children.clone())),
+                } => Some((*id, children.to_vec())),
                 _ => None,
             })
             .collect();
@@ -686,16 +647,8 @@ impl<W: LayoutElement> TilingTree<W> {
     pub(super) fn leaf_render_order(
         &self,
         focus: Option<NodeId>,
-    ) -> impl Iterator<Item = (NodeId, &TreeNode<W>)> {
-        let visually_focused =
-            move |id: NodeId| self.all_focused || focus.is_some_and(|f| self.contains_node(f, id));
-        self.iter_depth_first()
-            .filter(move |(id, node)| {
-                matches!(node, TreeNode::Leaf { .. }) && visually_focused(*id)
-            })
-            .chain(self.iter_depth_first().filter(move |(id, node)| {
-                !(matches!(node, TreeNode::Leaf { .. }) && visually_focused(*id))
-            }))
+    ) -> impl Iterator<Item = (NodeId, &Tile<W>)> {
+        self.leaf_tiles_in_order(self.root, if self.all_focused { None } else { focus })
     }
 
     /// Whether `id` sits inside the focused node, so it draws with focused styling.
@@ -711,44 +664,27 @@ impl<W: LayoutElement> TilingTree<W> {
 
     /// The titlebar colour class of the node `id`, a view or a tab/stack entry's container.
     pub(super) fn titlebar_state(&self, id: NodeId, workspace_focused: bool) -> TitlebarState {
-        if self.has_urgent_in(id) {
-            return TitlebarState::Urgent;
-        }
-        if self.all_focused {
-            return if workspace_focused {
-                TitlebarState::Focused
-            } else {
-                TitlebarState::FocusedInactive
-            };
-        }
-        let Some(focus) = self.focus else {
-            return TitlebarState::Unfocused;
-        };
-        if self.contains_node(focus, id) {
-            return if workspace_focused {
-                TitlebarState::Focused
-            } else {
-                TitlebarState::FocusedInactive
-            };
-        }
-        let in_tab_strip = self
-            .nodes
-            .get(&id)
-            .and_then(|node| node.parent)
-            .and_then(|parent| self.nodes.get(&parent))
-            .is_some_and(|parent| {
-                matches!(
-                    parent.value,
-                    TreeNode::Split {
-                        layout: Layout::Tabbed | Layout::Stacked,
-                        ..
-                    }
-                )
+        let urgent = self.has_urgent_in(id);
+        let focused = self.is_visually_focused(id);
+        let focused_tab_title = !urgent
+            && !focused
+            && self.focus.is_some_and(|focus| {
+                self.contains_node(id, focus)
+                    && self
+                        .nodes
+                        .get(&id)
+                        .and_then(|node| node.parent)
+                        .and_then(|parent| self.nodes.get(&parent))
+                        .is_some_and(|parent| {
+                            matches!(
+                                parent.value,
+                                TreeNode::Split {
+                                    layout: Layout::Tabbed | Layout::Stacked,
+                                    ..
+                                }
+                            )
+                        })
             });
-        if in_tab_strip && self.contains_node(id, focus) {
-            TitlebarState::FocusedTabTitle
-        } else {
-            TitlebarState::Unfocused
-        }
+        TitlebarState::for_focus(urgent, focused, workspace_focused, focused_tab_title)
     }
 }
