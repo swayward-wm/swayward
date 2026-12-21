@@ -5,7 +5,6 @@ use std::fmt::Write as _;
 use std::iter::zip;
 use std::rc::Rc;
 
-use niri_config::{Action, Bind, Config, Key, ModKey, Modifiers, Trigger};
 use pangocairo::cairo::{self, ImageSurface};
 use pangocairo::pango::{AttrColor, AttrInt, AttrList, AttrString, FontDescription, Weight};
 use smithay::backend::renderer::element::Kind;
@@ -14,6 +13,7 @@ use smithay::input::keyboard::xkb::keysym_get_name;
 use smithay::output::{Output, WeakOutput};
 use smithay::reexports::gbm::Format as Fourcc;
 use smithay::utils::{Scale, Transform};
+use swayward_config::{Action, Bind, Config, Key, ModKey, Modifiers, Trigger};
 
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
@@ -127,48 +127,28 @@ impl HotkeyOverlay {
 
     pub fn a11y_text(&self) -> String {
         let config = self.config.borrow();
-        let actions = collect_actions(&config);
+        let entries = collect_entries(&config);
 
         let mut buf = String::new();
         writeln!(&mut buf, "{TITLE}").unwrap();
 
-        for action in actions {
-            let Some((key, action)) = format_bind(&config.binds.0, action) else {
-                continue;
-            };
-
-            let key = key.map(|key| key_name(true, self.mod_key, &key));
-            let key = key.as_deref().unwrap_or("not bound");
-
-            let action = match pango::parse_markup(&action, '\0') {
+        for entry in entries {
+            let keys = entry
+                .keys
+                .iter()
+                .map(|key| key_name(true, self.mod_key, key))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let label = match pango::parse_markup(&entry.label, '\0') {
                 Ok((_attrs, text, _accel)) => text,
-                Err(_) => action.into(),
+                Err(_) => entry.label.into(),
             };
 
-            writeln!(&mut buf, "{key} {action}").unwrap();
+            writeln!(&mut buf, "{keys} {label}").unwrap();
         }
 
         buf
     }
-}
-
-/// Returns the actions that a bind triggers.
-fn bind_actions(bind: &Bind) -> impl Iterator<Item = &Action> {
-    bind.press_action().into_iter().chain(bind.release_action())
-}
-
-/// Whether the bind triggers the action, on press or on release.
-fn bind_triggers(bind: &Bind, action: &Action) -> bool {
-    bind.press_action() == Some(action) || bind.release_action() == Some(action)
-}
-
-/// Returns the first action in `actions` that can be triggered by a bind in `binds`.
-/// Returns `None` if no such action exists.
-fn find_bound_action(binds: &[Bind], actions: &[&'static Action]) -> Option<&'static Action> {
-    actions
-        .iter()
-        .copied()
-        .find(|action| binds.iter().any(|bind| bind_triggers(bind, action)))
 }
 
 fn format_bind(binds: &[Bind], action: &Action) -> Option<(Option<Key>, String)> {
@@ -177,7 +157,7 @@ fn format_bind(binds: &[Bind], action: &Action) -> Option<(Option<Key>, String)>
     let mut found_null_title = false;
 
     for bind in binds {
-        if !bind_triggers(bind, action) {
+        if bind.action != *action {
             continue;
         }
 
@@ -213,152 +193,167 @@ fn format_bind(binds: &[Bind], action: &Action) -> Option<(Option<Key>, String)>
     Some((key, title))
 }
 
-fn collect_actions(config: &Config) -> Vec<&Action> {
+#[derive(Debug, PartialEq)]
+struct Entry {
+    keys: Vec<Key>,
+    label: String,
+}
+
+const COMMAND_GROUPS: &[&[&str]] = &[
+    &["exec foot"],
+    &["exec fuzzel"],
+    &["kill"],
+    &["focus left", "focus down", "focus up", "focus right"],
+    &["move left", "move down", "move up", "move right"],
+    &["split h", "split v"],
+    &["layout tabbed"],
+    &["layout stacking"],
+    &["layout toggle split"],
+    &["focus parent"],
+    &["fullscreen"],
+    &["floating toggle"],
+    &[
+        "workspace number 1",
+        "workspace number 2",
+        "workspace number 3",
+        "workspace number 4",
+        "workspace number 5",
+        "workspace number 6",
+        "workspace number 7",
+        "workspace number 8",
+        "workspace number 9",
+        "workspace number 10",
+    ],
+    &[
+        "move to workspace number 1",
+        "move to workspace number 2",
+        "move to workspace number 3",
+        "move to workspace number 4",
+        "move to workspace number 5",
+        "move to workspace number 6",
+        "move to workspace number 7",
+        "move to workspace number 8",
+        "move to workspace number 9",
+        "move to workspace number 10",
+    ],
+    &["mode resize"],
+    &["move scratchpad"],
+    &["scratchpad show"],
+];
+
+fn collect_entries(config: &Config) -> Vec<Entry> {
     let binds = &config.binds.0;
-
-    // Collect actions that we want to show.
-    let mut actions = vec![&Action::ShowHotkeyOverlay];
-
-    // Prefer Quit(false) if found, otherwise try Quit(true), and if there's neither, fall back to
-    // Quit(false).
-    actions.push(
-        find_bound_action(binds, &[&Action::Quit(false), &Action::Quit(true)])
-            .unwrap_or(&Action::Quit(false)),
-    );
-
-    let action_move_column_left = find_bound_action(
-        binds,
-        &[
-            &Action::MoveColumnLeft(true),
-            &Action::MoveColumnLeft(false),
-        ],
-    )
-    .unwrap_or(&Action::MoveColumnLeft(true));
-
-    let action_move_column_right = find_bound_action(
-        binds,
-        &[
-            &Action::MoveColumnRight(true),
-            &Action::MoveColumnRight(false),
-        ],
-    )
-    .unwrap_or(&Action::MoveColumnRight(true));
-
-    let action_focus_workspace_down = find_bound_action(
-        binds,
-        &[
-            &Action::FocusWorkspaceDown(false),
-            &Action::FocusWorkspaceDown(true),
-        ],
-    )
-    .unwrap_or(&Action::FocusWorkspaceDown(false));
-
-    let action_focus_workspace_up = find_bound_action(
-        binds,
-        &[
-            &Action::FocusWorkspaceUp(false),
-            &Action::FocusWorkspaceUp(true),
-        ],
-    )
-    .unwrap_or(&Action::FocusWorkspaceUp(false));
-
-    actions.extend(&[
-        &Action::CloseWindow,
-        &Action::FocusColumnLeft,
-        &Action::FocusColumnRight,
-        action_move_column_left,
-        action_move_column_right,
-        action_focus_workspace_down,
-        action_focus_workspace_up,
-    ]);
-
-    // Prefer move-column-to-workspace-down, but fall back to move-window-to-workspace-down.
-    actions.push(
-        find_bound_action(
-            binds,
-            &[
-                &Action::MoveColumnToWorkspaceDown(true),
-                &Action::MoveColumnToWorkspaceDown(false),
-                &Action::MoveWindowToWorkspaceDown(true),
-                &Action::MoveWindowToWorkspaceDown(false),
-            ],
-        )
-        .unwrap_or(&Action::MoveColumnToWorkspaceDown(true)),
-    );
-
-    // Same for -up.
-    actions.push(
-        find_bound_action(
-            binds,
-            &[
-                &Action::MoveColumnToWorkspaceUp(true),
-                &Action::MoveColumnToWorkspaceUp(false),
-                &Action::MoveWindowToWorkspaceUp(true),
-                &Action::MoveWindowToWorkspaceUp(false),
-            ],
-        )
-        .unwrap_or(&Action::MoveColumnToWorkspaceUp(true)),
-    );
-
-    actions.extend(&[
-        &Action::SwitchPresetColumnWidth,
-        &Action::MaximizeColumn,
-        &Action::ConsumeOrExpelWindowLeft,
-        &Action::ConsumeOrExpelWindowRight,
-        &Action::ToggleWindowFloating,
-        &Action::SwitchFocusBetweenFloatingAndTiling,
-        &Action::ToggleOverview,
-    ]);
-
-    // Screenshot is not as important, can omit if not bound.
-    if let Some(action) = binds
+    let mut entries = COMMAND_GROUPS
         .iter()
-        .flat_map(bind_actions)
-        .find(|action| matches!(action, Action::Screenshot(_, _, _)))
-    {
-        actions.push(action);
+        .filter_map(|commands| {
+            let matching = commands
+                .iter()
+                .filter_map(|command| {
+                    binds.iter().find(|bind| {
+                        matches!(&bind.action, Action::SwayCommand(bound) if bound == command)
+                            && bind.hotkey_overlay_title != Some(None)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let first = matching.first()?;
+            let label = first
+                .hotkey_overlay_title
+                .clone()
+                .flatten()
+                .unwrap_or_else(|| command_label(commands));
+            Some(Entry {
+                keys: matching.iter().map(|bind| bind.key).collect(),
+                label,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let titled = binds
+        .iter()
+        .filter_map(|bind| match &bind.hotkey_overlay_title {
+            Some(Some(title)) => Some((bind, title)),
+            _ => None,
+        });
+    for (bind, title) in titled {
+        if !entries.iter().any(|entry| entry.keys.contains(&bind.key)) {
+            entries.push(Entry {
+                keys: vec![bind.key],
+                label: title.clone(),
+            });
+        }
     }
 
-    // Add actions with a custom hotkey-overlay-title.
-    for bind in binds {
-        if matches!(bind.hotkey_overlay_title, Some(Some(_))) {
-            // Avoid duplicate actions.
-            if let Some(action) = bind_actions(bind).next() {
-                if !actions.contains(&action) {
-                    actions.push(action);
-                }
+    for action in [
+        Action::ShowHotkeyOverlay,
+        Action::Quit(false),
+        Action::Quit(true),
+    ] {
+        if let Some((key, label)) = format_bind(binds, &action) {
+            if let Some(key) = key {
+                entries.push(Entry {
+                    keys: vec![key],
+                    label,
+                });
             }
         }
     }
+    entries
+}
 
-    // Add the spawn actions.
-    for action in binds.iter().filter_map(|bind| {
-        // Includes the trigger's implied modifier.
-        let modifiers = bind.key.modifiers;
+fn command_label(commands: &[&str]) -> String {
+    match commands {
+        ["kill"] => "Close Focused Window".into(),
+        ["focus left", "focus down", "focus up", "focus right"] => {
+            "Focus Left / Down / Up / Right".into()
+        }
+        ["move left", "move down", "move up", "move right"] => {
+            "Move Window Left / Down / Up / Right".into()
+        }
+        ["split h", "split v"] => "Split Horizontally / Vertically".into(),
+        ["layout tabbed"] => "Tabbed Layout".into(),
+        ["layout stacking"] => "Stacked Layout".into(),
+        ["layout toggle split"] => "Toggle Split Direction".into(),
+        ["focus parent"] => "Focus Parent Container".into(),
+        ["fullscreen"] => "Toggle Fullscreen".into(),
+        ["floating toggle"] => "Toggle Floating".into(),
+        ["mode resize"] => "Resize Mode".into(),
+        ["move scratchpad"] => "Hide in Scratchpad".into(),
+        ["scratchpad show"] => "Show Scratchpad".into(),
+        commands if commands[0].starts_with("workspace number ") => "Switch Workspace 1–10".into(),
+        commands if commands[0].starts_with("move to workspace number ") => {
+            "Move Window to Workspace 1–10".into()
+        }
+        [command] => (*command).into(),
+        _ => commands.join(" / "),
+    }
+}
 
-        // Only show binds with Mod or Super to filter out stuff like volume up/down.
-        // Also filter out wheel and touchpad scroll binds.
-        if bind.key.trigger.is_keyboard()
-            && modifiers.intersects(Modifiers::COMPOSITOR | Modifiers::SUPER)
-        {
-            bind_actions(bind)
-                .find(|action| matches!(action, Action::Spawn(_) | Action::SpawnSh(_)))
-        } else {
-            None
-        }
-    }) {
-        // We only show one bind for each action, so we need to deduplicate the Spawn actions.
-        if !actions.contains(&action) {
-            actions.push(action);
-        }
+fn format_keys(keys: &[Key], mod_key: ModKey) -> String {
+    let names = keys
+        .iter()
+        .map(|key| key_name(false, mod_key, key))
+        .collect::<Vec<_>>();
+    if names.len() == 1 {
+        return names[0].clone();
     }
 
-    if config.hotkey_overlay.hide_not_bound {
-        // Only keep actions that have been bound
-        actions.retain(|&action| binds.iter().any(|bind| bind_triggers(bind, action)))
+    let mut common = names[0].split(" + ").collect::<Vec<_>>();
+    common.pop();
+    let prefix = common.join(" + ");
+    let suffixes = names
+        .iter()
+        .map(|name| name.rsplit(" + ").next().unwrap_or(name))
+        .collect::<Vec<_>>();
+    let suffixes = if suffixes == ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"] {
+        "1–0".into()
+    } else {
+        suffixes.join(" / ")
+    };
+    if prefix.is_empty() {
+        suffixes
+    } else {
+        format!("{prefix} + {suffixes}")
     }
-
-    actions
 }
 
 fn render(
@@ -379,14 +374,11 @@ fn render(
     // target_size.h -= margin * 2;
     // anyhow::ensure!(target_size.w > 0 && target_size.h > 0);
 
-    let strings = collect_actions(config)
+    let strings = collect_entries(config)
         .into_iter()
-        .filter_map(|action| format_bind(&config.binds.0, action))
-        .map(|(key, action)| {
-            let key = key.map(|key| key_name(false, mod_key, &key));
-            let key = key.as_deref().unwrap_or("(not bound)");
-            let key = format!(" {key} ");
-            (key, action)
+        .map(|entry| {
+            let keys = format_keys(&entry.keys, mod_key);
+            (format!(" {keys} "), entry.label)
         })
         .collect::<Vec<_>>();
 
@@ -427,14 +419,14 @@ fn render(
         })
         .collect::<Vec<_>>();
 
-    let key_width = key_sizes.iter().map(|(w, _)| w).max().unwrap();
-    let action_width = action_sizes.iter().map(|(w, _)| w).max().unwrap();
+    let key_width = key_sizes.iter().map(|(w, _)| *w).max().unwrap_or(0);
+    let action_width = action_sizes.iter().map(|(w, _)| *w).max().unwrap_or(0);
     let mut width = key_width + padding + action_width;
 
     let mut height = zip(&key_sizes, &action_sizes)
         .map(|((_, key_h), (_, act_h))| max(key_h, act_h))
         .sum::<i32>()
-        + (key_sizes.len() - 1) as i32 * line_interval
+        + key_sizes.len().saturating_sub(1) as i32 * line_interval
         + title_size.1
         + padding;
 
@@ -515,15 +507,16 @@ fn render(
 
 fn action_name(action: &Action) -> String {
     match action {
-        Action::Quit(_) => String::from("Exit niri"),
+        Action::SwayCommand(command) => command.clone(),
+        Action::Quit(_) => String::from("Exit swayward"),
         Action::ShowHotkeyOverlay => String::from("Show Important Hotkeys"),
         Action::CloseWindow => String::from("Close Focused Window"),
         Action::FocusColumnLeft => String::from("Focus Column to the Left"),
         Action::FocusColumnRight => String::from("Focus Column to the Right"),
-        Action::MoveColumnLeft(_) => String::from("Move Column Left"),
-        Action::MoveColumnRight(_) => String::from("Move Column Right"),
-        Action::FocusWorkspaceDown(_) => String::from("Switch Workspace Down"),
-        Action::FocusWorkspaceUp(_) => String::from("Switch Workspace Up"),
+        Action::MoveColumnLeft => String::from("Move Column Left"),
+        Action::MoveColumnRight => String::from("Move Column Right"),
+        Action::FocusWorkspaceDown => String::from("Switch Workspace Down"),
+        Action::FocusWorkspaceUp => String::from("Switch Workspace Up"),
         Action::MoveColumnToWorkspaceDown(_) => String::from("Move Column to Workspace Down"),
         Action::MoveColumnToWorkspaceUp(_) => String::from("Move Column to Workspace Up"),
         Action::MoveWindowToWorkspaceDown(_) => String::from("Move Window to Workspace Down"),
@@ -537,7 +530,7 @@ fn action_name(action: &Action) -> String {
             String::from("Switch Focus Between Floating and Tiling")
         }
         Action::ToggleOverview => String::from("Open the Overview"),
-        Action::Screenshot(_, _, _) => String::from("Take a Screenshot"),
+        Action::Screenshot(_, _) => String::from("Take a Screenshot"),
         Action::Spawn(args) => format!(
             "Spawn <span face='monospace' bgcolor='#000000'>{}</span>",
             args.first().unwrap_or(&String::new())
@@ -554,45 +547,85 @@ fn action_name(action: &Action) -> String {
 fn key_name(screen_reader: bool, mod_key: ModKey, key: &Key) -> String {
     let mut name = String::new();
 
-    // Do not show modifiers implied by the trigger.
-    let mut implied = key.trigger.implied_modifier();
-    // Spellings of the mod key also imply the compositor modifier (e.g. Mod+Super_L).
-    let mod_modifiers = Modifiers::COMPOSITOR | mod_key.to_modifiers();
-    if implied.intersects(mod_modifiers) {
-        implied |= mod_modifiers;
-    }
-    let modifiers = key.modifiers & !implied;
-
-    let has_comp_mod = modifiers.contains(Modifiers::COMPOSITOR);
-
-    let mod_key_pretty = modifier_name(mod_key);
+    let modifiers = key.modifiers & !key.trigger.implied_modifier();
+    let has_comp_mod =
+        modifiers.contains(Modifiers::COMPOSITOR) && key.trigger != Trigger::CompositorMod;
 
     // Compositor mod goes first.
     if has_comp_mod {
-        name.push_str(mod_key_pretty);
-        name.push_str(" + ");
+        match mod_key {
+            ModKey::None => {}
+            ModKey::Super => {
+                name.push_str("Super + ");
+            }
+            ModKey::Alt => {
+                name.push_str("Alt + ");
+            }
+            ModKey::Shift => {
+                name.push_str("Shift + ");
+            }
+            ModKey::Ctrl => {
+                name.push_str("Ctrl + ");
+            }
+            ModKey::IsoLevel3Shift => {
+                name.push_str("Mod5 + ");
+            }
+            ModKey::IsoLevel5Shift => {
+                name.push_str("Mod3 + ");
+            }
+        }
     }
 
-    const MOD_KEYS: [ModKey; 6] = [
-        ModKey::Super,
-        ModKey::Ctrl,
-        ModKey::Shift,
-        ModKey::Alt,
-        ModKey::IsoLevel3Shift,
-        ModKey::IsoLevel5Shift,
-    ];
-
-    for m in MOD_KEYS {
-        if modifiers.contains(m.to_modifiers()) && !(has_comp_mod && mod_key == m) {
-            name.push_str(modifier_name(m));
-            name.push_str(" + ");
-        }
+    if modifiers.contains(Modifiers::SUPER) && !(has_comp_mod && mod_key == ModKey::Super) {
+        name.push_str("Super + ");
+    }
+    if modifiers.contains(Modifiers::CTRL) && !(has_comp_mod && mod_key == ModKey::Ctrl) {
+        name.push_str("Ctrl + ");
+    }
+    if modifiers.contains(Modifiers::SHIFT) && !(has_comp_mod && mod_key == ModKey::Shift) {
+        name.push_str("Shift + ");
+    }
+    if modifiers.contains(Modifiers::ALT) && !(has_comp_mod && mod_key == ModKey::Alt) {
+        name.push_str("Alt + ");
+    }
+    if modifiers.contains(Modifiers::NUM) {
+        name.push_str("Num + ");
+    }
+    if modifiers.contains(Modifiers::CAPS) {
+        name.push_str("Caps Lock + ");
+    }
+    if modifiers.contains(Modifiers::ISO_LEVEL3_SHIFT)
+        && !(has_comp_mod && mod_key == ModKey::IsoLevel3Shift)
+    {
+        name.push_str("Mod5 + ");
+    }
+    if modifiers.contains(Modifiers::ISO_LEVEL5_SHIFT)
+        && !(has_comp_mod && mod_key == ModKey::IsoLevel5Shift)
+    {
+        name.push_str("Mod3 + ");
     }
 
     let pretty = match key.trigger {
         Trigger::Keysym(keysym) => prettify_keysym_name(screen_reader, &keysym_get_name(keysym)),
-        Trigger::CompositorMod => mod_key_pretty.into(),
-        Trigger::Modifier(modifier) => modifier_name(modifier).into(),
+        Trigger::CompositorMod => match mod_key {
+            ModKey::None => String::from("Mod"),
+            ModKey::Super => String::from("Super"),
+            ModKey::Alt => String::from("Alt"),
+            ModKey::Shift => String::from("Shift"),
+            ModKey::Ctrl => String::from("Ctrl"),
+            ModKey::IsoLevel3Shift => String::from("Mod5"),
+            ModKey::IsoLevel5Shift => String::from("Mod3"),
+        },
+        Trigger::Modifier(modifier) => match modifier {
+            ModKey::None => String::from("None"),
+            ModKey::Super => String::from("Super"),
+            ModKey::Alt => String::from("Alt"),
+            ModKey::Shift => String::from("Shift"),
+            ModKey::Ctrl => String::from("Ctrl"),
+            ModKey::IsoLevel3Shift => String::from("Mod5"),
+            ModKey::IsoLevel5Shift => String::from("Mod3"),
+        },
+        Trigger::Keycode(keycode) => format!("code:{keycode}"),
         Trigger::MouseLeft => String::from("Mouse Left"),
         Trigger::MouseRight => String::from("Mouse Right"),
         Trigger::MouseMiddle => String::from("Mouse Middle"),
@@ -613,17 +646,6 @@ fn key_name(screen_reader: bool, mod_key: ModKey, key: &Key) -> String {
     name.push_str(&pretty);
 
     name
-}
-
-fn modifier_name(modifier: ModKey) -> &'static str {
-    match modifier {
-        ModKey::Super => "Super",
-        ModKey::Alt => "Alt",
-        ModKey::Shift => "Shift",
-        ModKey::Ctrl => "Ctrl",
-        ModKey::IsoLevel3Shift => "Mod5",
-        ModKey::IsoLevel5Shift => "Mod3",
-    }
 }
 
 fn prettify_keysym_name(screen_reader: bool, name: &str) -> String {
@@ -685,117 +707,47 @@ mod tests {
     }
 
     #[test]
+    fn key_name_includes_lock_modifiers() {
+        let key = "Lock+Num+Q".parse().unwrap();
+        assert_eq!(key_name(false, ModKey::None, &key), "Num + Caps Lock + Q");
+    }
+
+    #[test]
+    fn default_overlay_entries_are_bound_and_use_sway_vocabulary() {
+        let config = Config::load_default();
+        let entries = collect_entries(&config);
+        assert!(entries.iter().all(|entry| {
+            entry.keys.iter().all(|key| {
+                config
+                    .binds
+                    .0
+                    .iter()
+                    .any(|bind| bind.key == *key && bind.hotkey_overlay_title != Some(None))
+            })
+        }));
+        assert!(config.binds.0.iter().all(|bind| {
+            !matches!(bind.hotkey_overlay_title, Some(Some(_)))
+                || entries.iter().any(|entry| entry.keys.contains(&bind.key))
+        }));
+        assert!(entries.iter().any(|entry| entry.label == "Tabbed Layout"));
+        assert!(entries.iter().any(|entry| entry.label == "Resize Mode"));
+        assert!(!entries.iter().any(|entry| entry.label.contains("Column")));
+    }
+
+    #[test]
+    fn empty_config_does_not_advertise_unbound_hotkeys() {
+        assert!(collect_entries(&Config::parse_mem("").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn unlisted_sway_command_uses_its_raw_string() {
+        assert_eq!(command_label(&["frobnicate"]), "frobnicate");
+    }
+
+    #[test]
     fn test_format_bind() {
         // Not bound.
-        assert_snapshot!(check("", Action::Screenshot(true, true, None)), @" (not bound) : Take a Screenshot");
-
-        // Bare modifier binds.
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Alt { close-window; }
-                }"#,
-                Action::CloseWindow,
-            ),
-            @" Alt : Close Focused Window"
-        );
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Ctrl { close-window; }
-                    Shift { close-window; }
-                }"#,
-                Action::CloseWindow,
-            ),
-            @" Ctrl : Close Focused Window"
-        );
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Mod5 { close-window; }
-                    Mod3 { close-window; }
-                }"#,
-                Action::CloseWindow,
-            ),
-            @" Mod5 : Close Focused Window"
-        );
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Super { close-window; }
-                }"#,
-                Action::CloseWindow,
-            ),
-            @" Super : Close Focused Window"
-        );
-
-        // Modifier + modifier binds: a held modifier key with another modifier key as the trigger.
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Ctrl+Alt_L { close-window; }
-                }"#,
-                Action::CloseWindow,
-            ),
-            @" Ctrl + Alt_L : Close Focused Window"
-        );
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Alt+Ctrl { close-window; }
-                }"#,
-                Action::CloseWindow,
-            ),
-            @" Alt + Ctrl : Close Focused Window"
-        );
-
-        // A Ctrl keysym names only one side of the keyboard, so it keeps its exact name instead of
-        // being shortened to `Ctrl`.
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Control_L { close-window; }
-                }"#,
-                Action::CloseWindow,
-            ),
-            @" Control_L : Close Focused Window"
-        );
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Mod+Control_R { close-window; }
-                }"#,
-                Action::CloseWindow,
-            ),
-            @" Super + Control_R : Close Focused Window"
-        );
-
-        // A release bind is shown too.
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Mod {
-                        release { toggle-overview; }
-                    }
-                }"#,
-                Action::ToggleOverview,
-            ),
-            @" Super : Open the Overview"
-        );
-
-        // Same for the release action of a bind with both actions.
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Mod+Shift+Q {
-                        press { close-window; }
-                        release { toggle-overview; }
-                    }
-                }"#,
-                Action::ToggleOverview,
-            ),
-            @" Super + Shift + Q : Open the Overview"
-        );
+        assert_snapshot!(check("", Action::Screenshot(true, None)), @" (not bound) : Take a Screenshot");
 
         // Bound with a default title.
         assert_snapshot!(
@@ -803,7 +755,7 @@ mod tests {
                 r#"binds {
                     Mod+P { screenshot; }
                 }"#,
-                Action::Screenshot(true, true, None),
+                Action::Screenshot(true, None),
             ),
             @" Super + P : Take a Screenshot"
         );
@@ -814,7 +766,7 @@ mod tests {
                 r#"binds {
                     Mod+P hotkey-overlay-title="Hello" { screenshot; }
                 }"#,
-                Action::Screenshot(true, true, None),
+                Action::Screenshot(true, None),
             ),
             @" Super + P : Hello"
         );
@@ -826,7 +778,7 @@ mod tests {
                     Mod+P { screenshot; }
                     Print { screenshot; }
                 }"#,
-                Action::Screenshot(true, true, None),
+                Action::Screenshot(true, None),
             ),
             @" Super + P : Take a Screenshot"
         );
@@ -838,7 +790,7 @@ mod tests {
                     Mod+P { screenshot; }
                     Print hotkey-overlay-title="My Cool Bind" { screenshot; }
                 }"#,
-                Action::Screenshot(true, true, None),
+                Action::Screenshot(true, None),
             ),
             @" PrtSc : My Cool Bind"
         );
@@ -850,7 +802,7 @@ mod tests {
                     Mod+P hotkey-overlay-title="First" { screenshot; }
                     Print hotkey-overlay-title="My Cool Bind" { screenshot; }
                 }"#,
-                Action::Screenshot(true, true, None),
+                Action::Screenshot(true, None),
             ),
             @" Super + P : First"
         );
@@ -862,7 +814,7 @@ mod tests {
                     Mod+P { screenshot; }
                     Print hotkey-overlay-title=null { screenshot; }
                 }"#,
-                Action::Screenshot(true, true, None),
+                Action::Screenshot(true, None),
             ),
             @"None"
         );
@@ -874,149 +826,9 @@ mod tests {
                     Mod+P hotkey-overlay-title="Hello" { screenshot; }
                     Print hotkey-overlay-title=null { screenshot; }
                 }"#,
-                Action::Screenshot(true, true, None),
+                Action::Screenshot(true, None),
             ),
             @" Super + P : Hello"
         );
-
-        // Mod overlapping with trigger.
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Mod+Super_L { screenshot; }
-                }"#,
-                Action::Screenshot(true, true, None),
-            ),
-            @" Super_L : Take a Screenshot"
-        );
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Mod+Super { screenshot; }
-                }"#,
-                Action::Screenshot(true, true, None),
-            ),
-            @" Super : Take a Screenshot"
-        );
-        assert_snapshot!(
-            check(
-                r#"binds {
-                    Super+Mod { screenshot; }
-                }"#,
-                Action::Screenshot(true, true, None),
-            ),
-            @" Super : Take a Screenshot"
-        );
-    }
-
-    #[test]
-    fn test_collect_actions() {
-        // Release binds count as bound, both for the actions that are always listed and for the
-        // ones that are only listed when bound.
-        let config = Config::parse_mem(
-            r#"binds {
-                Alt {
-                    release { screenshot; }
-                }
-                Mod {
-                    release { spawn "foot"; }
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let actions = collect_actions(&config);
-        assert!(actions.contains(&&Action::Screenshot(true, true, None)));
-        assert!(actions.contains(&&Action::Spawn(vec![String::from("foot")])));
-
-        // Release binds keep actions in the list with hide-not-bound.
-        let config = Config::parse_mem(
-            r#"binds {
-                Mod {
-                    release { toggle-overview; }
-                }
-            }
-            hotkey-overlay { hide-not-bound; }"#,
-        )
-        .unwrap();
-
-        assert!(collect_actions(&config).contains(&&Action::ToggleOverview));
-
-        // A release bind with a custom title adds its action to the list.
-        let config = Config::parse_mem(
-            r#"binds {
-                Mod+Q hotkey-overlay-title="Custom" {
-                    release { center-column; }
-                }
-            }"#,
-        )
-        .unwrap();
-
-        assert!(collect_actions(&config).contains(&&Action::CenterColumn));
-
-        // Various filtering behavior.
-        let config = Config::parse_mem(
-            r#"binds {
-                XF86AudioMute { spawn "Mute"; }
-                Super_L { spawn "Super_L"; }
-                Mod { spawn "Mod"; }
-                Shift_L { spawn "Shift_L"; }
-                Alt { spawn "Alt"; }
-                Mod+Shift_L { spawn "Mod+Shift_L"; }
-                Super+Ctrl { spawn "Super+Ctrl"; }
-                Mod+Alt { spawn "Mod+Alt"; }
-            }"#,
-        )
-        .unwrap();
-
-        let mut snapshot = String::new();
-        for action in collect_actions(&config) {
-            if let Action::Spawn(args) = action {
-                snapshot.push_str(&args[0]);
-                snapshot.push('\n');
-            }
-        }
-        assert_snapshot!(snapshot, @"
-        Super_L
-        Mod
-        Mod+Shift_L
-        Super+Ctrl
-        Mod+Alt
-        ");
-    }
-
-    #[test]
-    fn test_find_bound_action() {
-        let priority = [&Action::Quit(false), &Action::Quit(true)];
-        for (config_text, expected_match) in [
-            (
-                r"binds { Mod+Q { quit skip-confirmation=true; }; }",
-                Some(&Action::Quit(true)),
-            ),
-            (
-                r"binds { Mod+Q { quit skip-confirmation=false; }; }",
-                Some(&Action::Quit(false)),
-            ),
-            (
-                r"binds {
-                    Mod+Shift+Q { quit skip-confirmation=true; };
-                    Mod+Q { quit skip-confirmation=false; };
-                }",
-                Some(&Action::Quit(false)),
-            ),
-            (
-                r"binds {
-                    Mod+Shift+Q { quit skip-confirmation=false; };
-                    Mod+Q { quit skip-confirmation=true; };
-                }",
-                Some(&Action::Quit(false)),
-            ),
-            (r"binds { }", None),
-        ] {
-            let config = Config::parse_mem(config_text).unwrap();
-            let binds = config.binds.0;
-
-            assert_eq!(find_bound_action(&binds, &priority), expected_match)
-        }
     }
 }

@@ -1,16 +1,59 @@
-### Overview
+Floating windows appear above the tiled container tree. Each workspace has its
+own floating layer.
 
-<sup>Since: 25.01</sup>
+Dialogs and fixed-size windows float automatically. Use `open-floating` in a
+window rule to override that decision:
 
-Floating windows in niri always show on top of the tiled windows.
-The floating layout does not scroll.
-Each workspace/monitor has its own floating layout, just like each workspace/monitor has its own tiling layout.
+```kdl
+window-rule {
+    match app-id="firefox$" title="^Picture-in-Picture$"
+    open-floating true
+}
+```
 
-New windows will automatically float if they have a parent (e.g. dialogs) or if they are fixed size (e.g. splash screens).
-To change a window between floating and tiling, you can use the `toggle-window-floating` bind or right click while dragging/moving the window.
-You can also use the `open-floating true/false` window rule to either force a window to open as floating, or to disable the automatic floating logic.
+## Commands
 
-Use `switch-focus-between-floating-and-tiling` to switch the focus between the two layouts.
-When focused on the floating layout, binds (like `focus-column-right`) will operate on the floating window.
+The sway commands work as they do in sway:
 
-You can precisely position a floating window with a command like `niri msg action move-floating-window -x 100 -y 200`.
+| Command | Effect |
+| --- | --- |
+| `floating toggle` | move the focused window or container between the tree and the floating layer |
+| `floating enable` / `floating disable` | set it explicitly |
+| `focus mode_toggle` | switch focus between the floating layer and the tree |
+| `focus floating` / `focus tiling` | focus a specific layer |
+| `sticky enable` | keep a floating window visible across workspaces |
+| `move position <x> <y>` | place it, in pixels or `ppt` |
+| `move absolute position <x> <y>` | place it in global layout coordinates |
+| `move position center` | centre it |
+| `resize set <w> <h>` | size it |
+
+swayward stores a floating position exactly where you put it, including
+off-screen, as sway does. Only `move position pointer` corrects into bounds.
+
+In KDL binds the equivalent actions are `toggle-window-floating`,
+`switch-focus-between-floating-and-tiling` and `move-window-to-floating`,
+inherited from niri.
+
+While a floating window has focus, directional move and resize operations act
+on that window rather than on the tree.
+
+## Floating containers
+
+A split, tabbed or stacked container can float too. Focus it with `focus
+parent` (`Mod+A`) and run `floating toggle`: the whole container floats as one
+group, with its children and layout intact.
+
+- `Mod` and drag on any window in the group moves or resizes the whole group.
+  Dragging the border between two children without `Mod` resizes them inside
+  the group.
+- `move scratchpad` from any window in the group stashes the whole group, and
+  `scratchpad show` brings it back as one.
+- `sticky enable` applies to whatever is focused. To make the group follow you
+  across workspaces, focus the group itself, not one of its windows.
+
+[Induction V](./Tree-School:-Floating-and-Scratchpad.md#float-a-whole-branch)
+walks through it step by step.
+
+Set `default-floating-position` in a [window
+rule](./Configuration:-Window-Rules.md#default-floating-position) to choose an
+initial position.

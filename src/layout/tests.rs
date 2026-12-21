@@ -1,22 +1,26 @@
 use std::cell::{Cell, OnceCell, RefCell};
 
-use insta::{assert_compact_debug_snapshot, assert_snapshot};
-use niri_config::utils::Flag;
-use niri_config::workspace::WorkspaceName;
-use niri_config::{
-    CenterFocusedColumn, FloatOrInt, OutputName, Struts, TabIndicatorLength, TabIndicatorPosition,
-    WorkspaceReference,
-};
 use proptest::prelude::*;
 use proptest_derive::Arbitrary;
-use smithay::desktop::layer_map_for_output;
 use smithay::output::{Mode, PhysicalProperties, Subpixel};
 use smithay::utils::Rectangle;
+use swayward_config::utils::Flag;
+use swayward_config::workspace::WorkspaceName;
+use swayward_config::{
+    FloatOrInt, OutputName, Struts, TabIndicatorLength, TabIndicatorPosition, WorkspaceReference,
+};
 
+use super::tiling_tree::IpcNode;
 use super::*;
 
-mod animations;
+mod floating_group;
+mod floating_scratchpad;
 mod fullscreen;
+mod gaps_borders;
+mod interactive_move;
+mod sticky;
+mod tree;
+mod workspace_lifecycle;
 
 impl<W: LayoutElement> Default for Layout<W> {
     fn default() -> Self {
@@ -43,6 +47,7 @@ struct TestWindowInner {
     animate_next_configure: Cell<bool>,
     animation_snapshot: RefCell<Option<LayoutElementRenderSnapshot>>,
     rules: ResolvedWindowRules,
+    focus_timestamp: Cell<Option<Duration>>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +100,7 @@ impl TestWindow {
             animate_next_configure: Cell::new(false),
             animation_snapshot: RefCell::new(None),
             rules: params.rules.unwrap_or_default(),
+            focus_timestamp: Cell::new(None),
         }))
     }
 
@@ -156,6 +162,10 @@ impl LayoutElement for TestWindow {
 
     fn id(&self) -> &Self::Id {
         &self.0.id
+    }
+
+    fn focus_timestamp(&self) -> Option<Duration> {
+        self.0.focus_timestamp.get()
     }
 
     fn size(&self) -> Size<i32, Logical> {
@@ -310,13 +320,19 @@ fn arbitrary_size_change() -> impl Strategy<Value = SizeChange> {
 }
 
 fn arbitrary_position_change() -> impl Strategy<Value = PositionChange> {
+    // Sway parses fixed movement amounts with strtol into an int
+    // (`sway/common/util.c:80-102`), and swayward's command parser narrows them
+    // to i32 before constructing PositionChange. Generating arbitrary f64
+    // fixed positions exercises states no command can create; values near
+    // f64::MAX overflow to infinity when multiplied by output scale. Position
+    // proportions must also be finite because non-finite inputs are no-ops.
+    let proportion =
+        any::<f64>().prop_filter("proportion must be finite", |value| value.is_finite());
     prop_oneof![
-        (-1000f64..1000f64).prop_map(PositionChange::SetFixed),
-        any::<f64>().prop_map(PositionChange::SetProportion),
-        (-1000f64..1000f64).prop_map(PositionChange::AdjustFixed),
-        any::<f64>().prop_map(PositionChange::AdjustProportion),
-        any::<f64>().prop_map(PositionChange::SetFixed),
-        any::<f64>().prop_map(PositionChange::AdjustFixed),
+        any::<i32>().prop_map(|value| PositionChange::SetFixed(f64::from(value))),
+        proportion.clone().prop_map(PositionChange::SetProportion),
+        any::<i32>().prop_map(|value| PositionChange::AdjustFixed(f64::from(value))),
+        proportion.prop_map(PositionChange::AdjustProportion),
     ]
 }
 
@@ -398,1357 +414,108 @@ fn arbitrary_parent_id() -> impl Strategy<Value = Option<usize>> {
     ]
 }
 
-fn arbitrary_scroll_direction() -> impl Strategy<Value = ScrollDirection> {
-    prop_oneof![Just(ScrollDirection::Left), Just(ScrollDirection::Right)]
-}
-
-fn arbitrary_column_display() -> impl Strategy<Value = ColumnDisplay> {
+fn arbitrary_tiling_display() -> impl Strategy<Value = ColumnDisplay> {
     prop_oneof![Just(ColumnDisplay::Normal), Just(ColumnDisplay::Tabbed)]
 }
 
-#[derive(Debug, Clone, Arbitrary)]
-enum Op {
-    AddOutput(#[proptest(strategy = "1..=5usize")] usize),
-    AddScaledOutput {
-        #[proptest(strategy = "1..=5usize")]
-        id: usize,
-        #[proptest(strategy = "arbitrary_scale()")]
-        scale: f64,
-        #[proptest(strategy = "prop::option::of(arbitrary_layout_part().prop_map(Box::new))")]
-        layout_config: Option<Box<niri_config::LayoutPart>>,
-    },
-    SetOutputScale {
-        #[proptest(strategy = "1..=5usize")]
-        id: usize,
-        #[proptest(strategy = "arbitrary_scale()")]
-        scale: f64,
-    },
-    RemoveOutput(#[proptest(strategy = "1..=5usize")] usize),
-    FocusOutput(#[proptest(strategy = "1..=5usize")] usize),
-    UpdateOutputLayoutConfig {
-        #[proptest(strategy = "1..=5usize")]
-        id: usize,
-        #[proptest(strategy = "prop::option::of(arbitrary_layout_part().prop_map(Box::new))")]
-        layout_config: Option<Box<niri_config::LayoutPart>>,
-    },
-    AddNamedWorkspace {
-        #[proptest(strategy = "1..=5usize")]
-        ws_name: usize,
-        #[proptest(strategy = "proptest::collection::vec(1..=5usize, 0..=3)")]
-        output_names: Vec<usize>,
-        #[proptest(strategy = "prop::option::of(arbitrary_layout_part().prop_map(Box::new))")]
-        layout_config: Option<Box<niri_config::LayoutPart>>,
-    },
-    UnnameWorkspace {
-        #[proptest(strategy = "1..=5usize")]
-        ws_name: usize,
-    },
-    UpdateWorkspaceLayoutConfig {
-        #[proptest(strategy = "1..=5usize")]
-        ws_name: usize,
-        #[proptest(strategy = "prop::option::of(arbitrary_layout_part().prop_map(Box::new))")]
-        layout_config: Option<Box<niri_config::LayoutPart>>,
-    },
-    AddWindow {
-        params: TestWindowParams,
-    },
-    AddWindowNextTo {
-        params: TestWindowParams,
-        #[proptest(strategy = "1..=5usize")]
-        next_to_id: usize,
-    },
-    AddWindowToNamedWorkspace {
-        params: TestWindowParams,
-        #[proptest(strategy = "1..=5usize")]
-        ws_name: usize,
-    },
-    CloseWindow(#[proptest(strategy = "1..=5usize")] usize),
-    FullscreenWindow(#[proptest(strategy = "1..=5usize")] usize),
-    SetFullscreenWindow {
-        #[proptest(strategy = "1..=5usize")]
-        window: usize,
-        is_fullscreen: bool,
-    },
-    ToggleWindowedFullscreen(#[proptest(strategy = "1..=5usize")] usize),
-    FocusColumnLeft,
-    FocusColumnRight,
-    FocusColumnFirst,
-    FocusColumnLast,
-    FocusColumnRightOrFirst,
-    FocusColumnLeftOrLast,
-    FocusColumn(#[proptest(strategy = "1..=5usize")] usize),
-    FocusWindowOrMonitorUp(#[proptest(strategy = "1..=2u8")] u8),
-    FocusWindowOrMonitorDown(#[proptest(strategy = "1..=2u8")] u8),
-    FocusColumnOrMonitorLeft(#[proptest(strategy = "1..=2u8")] u8),
-    FocusColumnOrMonitorRight(#[proptest(strategy = "1..=2u8")] u8),
-    FocusWindowDown,
-    FocusWindowUp,
-    FocusWindowDownOrColumnLeft,
-    FocusWindowDownOrColumnRight,
-    FocusWindowUpOrColumnLeft,
-    FocusWindowUpOrColumnRight,
-    FocusWindowOrWorkspaceDown,
-    FocusWindowOrWorkspaceUp,
-    FocusWindow(#[proptest(strategy = "1..=5usize")] usize),
-    FocusWindowInColumn(#[proptest(strategy = "1..=5u8")] u8),
-    FocusWindowTop,
-    FocusWindowBottom,
-    FocusWindowDownOrTop,
-    FocusWindowUpOrBottom,
-    MoveColumnLeft {
-        focus: bool,
-    },
-    MoveColumnRight {
-        focus: bool,
-    },
-    MoveColumnToFirst {
-        focus: bool,
-    },
-    MoveColumnToLast {
-        focus: bool,
-    },
-    MoveColumnLeftOrToMonitorLeft(#[proptest(strategy = "1..=2u8")] u8),
-    MoveColumnRightOrToMonitorRight(#[proptest(strategy = "1..=2u8")] u8),
-    MoveColumnToIndex {
-        #[proptest(strategy = "1..=5usize")]
-        index: usize,
-        focus: bool,
-    },
-    MoveWindowDown(bool),
-    MoveWindowUp(bool),
-    MoveWindowDownOrToWorkspaceDown,
-    MoveWindowUpOrToWorkspaceUp,
-    ConsumeOrExpelWindowLeft {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    ConsumeOrExpelWindowRight {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    ConsumeWindowIntoColumn,
-    ExpelWindowFromColumn,
-    SwapWindowInDirection {
-        #[proptest(strategy = "arbitrary_scroll_direction()")]
-        direction: ScrollDirection,
-        focus: bool,
-    },
-    ToggleColumnTabbedDisplay,
-    SetColumnDisplay(#[proptest(strategy = "arbitrary_column_display()")] ColumnDisplay),
-    CenterColumn,
-    CenterWindow {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    CenterVisibleColumns,
-    FocusWorkspaceDown,
-    FocusWorkspaceUp,
-    FocusWorkspace(#[proptest(strategy = "0..=4usize")] usize),
-    FocusWorkspaceAutoBackAndForth(#[proptest(strategy = "0..=4usize")] usize),
-    FocusWorkspacePrevious,
-    MoveWindowToWorkspaceDown(bool),
-    MoveWindowToWorkspaceUp(bool),
-    MoveWindowToWorkspace {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        window_id: Option<usize>,
-        #[proptest(strategy = "0..=4usize")]
-        workspace_idx: usize,
-    },
-    MoveWindowToNewWorkspace {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        ws_name: Option<usize>,
-        #[proptest(strategy = "proptest::option::of(0..=4usize)")]
-        ws_idx: Option<usize>,
-        below: bool,
-        focus: bool,
-    },
-    MoveColumnToNewWorkspace {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        ws_name: Option<usize>,
-        #[proptest(strategy = "proptest::option::of(0..=4usize)")]
-        ws_idx: Option<usize>,
-        below: bool,
-        focus: bool,
-    },
-    MoveColumnToWorkspaceDown(bool),
-    MoveColumnToWorkspaceUp(bool),
-    MoveColumnToWorkspace(#[proptest(strategy = "0..=4usize")] usize, bool),
-    MoveWorkspaceDown,
-    MoveWorkspaceUp,
-    MoveWorkspaceToIndex {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        ws_name: Option<usize>,
-        #[proptest(strategy = "0..=4usize")]
-        target_idx: usize,
-    },
-    MoveWorkspaceToMonitor {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        ws_name: Option<usize>,
-        #[proptest(strategy = "0..=5usize")]
-        output_id: usize,
-    },
-    SetWorkspaceName {
-        #[proptest(strategy = "1..=5usize")]
-        new_ws_name: usize,
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        ws_name: Option<usize>,
-    },
-    UnsetWorkspaceName {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        ws_name: Option<usize>,
-    },
-    MoveWindowToOutput {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        window_id: Option<usize>,
-        #[proptest(strategy = "1..=5usize")]
-        output_id: usize,
-        #[proptest(strategy = "proptest::option::of(0..=4usize)")]
-        target_ws_idx: Option<usize>,
-    },
-    MoveColumnToOutput {
-        #[proptest(strategy = "1..=5usize")]
-        output_id: usize,
-        #[proptest(strategy = "proptest::option::of(0..=4usize)")]
-        target_ws_idx: Option<usize>,
-        activate: bool,
-    },
-    SwitchPresetColumnWidth,
-    SwitchPresetColumnWidthBack,
-    SwitchPresetWindowWidth {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    SwitchPresetWindowWidthBack {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    SwitchPresetWindowHeight {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    SwitchPresetWindowHeightBack {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    MaximizeColumn,
-    MaximizeWindowToEdges {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    SetColumnWidth(#[proptest(strategy = "arbitrary_size_change()")] SizeChange),
-    SetWindowWidth {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-        #[proptest(strategy = "arbitrary_size_change()")]
-        change: SizeChange,
-    },
-    SetWindowHeight {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-        #[proptest(strategy = "arbitrary_size_change()")]
-        change: SizeChange,
-    },
-    ResetWindowHeight {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    ExpandColumnToAvailableWidth,
-    ToggleWindowFloating {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-    },
-    SetWindowFloating {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-        floating: bool,
-    },
-    FocusFloating,
-    FocusTiling,
-    SwitchFocusFloatingTiling,
-    MoveFloatingWindow {
-        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
-        id: Option<usize>,
-        #[proptest(strategy = "arbitrary_position_change()")]
-        x: PositionChange,
-        #[proptest(strategy = "arbitrary_position_change()")]
-        y: PositionChange,
-        animate: bool,
-    },
-    SetParent {
-        #[proptest(strategy = "1..=5usize")]
-        id: usize,
-        #[proptest(strategy = "prop::option::of(1..=5usize)")]
-        new_parent_id: Option<usize>,
-    },
-    SetForcedSize {
-        #[proptest(strategy = "1..=5usize")]
-        id: usize,
-        #[proptest(strategy = "proptest::option::of(arbitrary_size())")]
-        size: Option<Size<i32, Logical>>,
-    },
-    Communicate(#[proptest(strategy = "1..=5usize")] usize),
-    Refresh {
-        is_active: bool,
-    },
-    AdvanceAnimations {
-        #[proptest(strategy = "arbitrary_msec_delta()")]
-        msec_delta: i32,
-    },
-    CompleteAnimations,
-    MoveWorkspaceToOutput(#[proptest(strategy = "1..=5usize")] usize),
-    ViewOffsetGestureBegin {
-        #[proptest(strategy = "1..=5usize")]
-        output_idx: usize,
-        #[proptest(strategy = "proptest::option::of(0..=4usize)")]
-        workspace_idx: Option<usize>,
-        is_touchpad: bool,
-    },
-    ViewOffsetGestureUpdate {
-        #[proptest(strategy = "arbitrary_view_offset_gesture_delta()")]
-        delta: f64,
-        timestamp: Duration,
-        is_touchpad: bool,
-    },
-    ViewOffsetGestureEnd {
-        is_touchpad: Option<bool>,
-    },
-    WorkspaceSwitchGestureBegin {
-        #[proptest(strategy = "1..=5usize")]
-        output_idx: usize,
-        is_touchpad: bool,
-    },
-    WorkspaceSwitchGestureUpdate {
-        #[proptest(strategy = "-400f64..400f64")]
-        delta: f64,
-        timestamp: Duration,
-        is_touchpad: bool,
-    },
-    WorkspaceSwitchGestureEnd {
-        is_touchpad: Option<bool>,
-    },
-    OverviewGestureBegin,
-    OverviewGestureUpdate {
-        #[proptest(strategy = "-400f64..400f64")]
-        delta: f64,
-        timestamp: Duration,
-    },
-    OverviewGestureEnd,
-    InteractiveMoveBegin {
-        #[proptest(strategy = "1..=5usize")]
-        window: usize,
-        #[proptest(strategy = "1..=5usize")]
-        output_idx: usize,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        px: f64,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        py: f64,
-    },
-    InteractiveMoveUpdate {
-        #[proptest(strategy = "1..=5usize")]
-        window: usize,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        dx: f64,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        dy: f64,
-        #[proptest(strategy = "1..=5usize")]
-        output_idx: usize,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        px: f64,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        py: f64,
-    },
-    InteractiveMoveEnd {
-        #[proptest(strategy = "1..=5usize")]
-        window: usize,
-    },
-    DndUpdate {
-        #[proptest(strategy = "1..=5usize")]
-        output_idx: usize,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        px: f64,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        py: f64,
-    },
-    DndEnd,
-    InteractiveResizeBegin {
-        #[proptest(strategy = "1..=5usize")]
-        window: usize,
-        #[proptest(strategy = "arbitrary_resize_edge()")]
-        edges: ResizeEdge,
-    },
-    InteractiveResizeUpdate {
-        #[proptest(strategy = "1..=5usize")]
-        window: usize,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        dx: f64,
-        #[proptest(strategy = "-20000f64..20000f64")]
-        dy: f64,
-    },
-    InteractiveResizeEnd {
-        #[proptest(strategy = "1..=5usize")]
-        window: usize,
-    },
-    ToggleOverview,
-    UpdateConfig {
-        #[proptest(strategy = "arbitrary_layout_part().prop_map(Box::new)")]
-        layout_config: Box<niri_config::LayoutPart>,
-    },
+fn arbitrary_default_orientation() -> impl Strategy<Value = swayward_config::DefaultOrientation> {
+    prop_oneof![
+        Just(swayward_config::DefaultOrientation::Horizontal),
+        Just(swayward_config::DefaultOrientation::Vertical),
+        Just(swayward_config::DefaultOrientation::Auto),
+    ]
 }
 
-impl Op {
-    fn apply(self, layout: &mut Layout<TestWindow>) {
-        match self {
-            Op::AddOutput(id) => {
-                let name = format!("output{id}");
-                if layout.outputs().any(|o| o.name() == name) {
-                    return;
-                }
+fn arbitrary_tree_layout() -> impl Strategy<Value = tiling_tree::Layout> {
+    prop_oneof![
+        Just(tiling_tree::Layout::SplitH),
+        Just(tiling_tree::Layout::SplitV),
+        Just(tiling_tree::Layout::Tabbed),
+        Just(tiling_tree::Layout::Stacked),
+    ]
+}
 
-                let output = Output::new(
-                    name.clone(),
-                    PhysicalProperties {
-                        size: Size::from((1280, 720)),
-                        subpixel: Subpixel::Unknown,
-                        make: String::new(),
-                        model: String::new(),
-                        serial_number: String::new(),
-                    },
-                );
-                output.change_current_state(
-                    Some(Mode {
-                        size: Size::from((1280, 720)),
-                        refresh: 60000,
-                    }),
-                    None,
-                    None,
-                    None,
-                );
-                output.user_data().insert_if_missing(|| OutputName {
-                    connector: name,
-                    make: None,
-                    model: None,
-                    serial: None,
-                });
-                layout.add_output(output.clone(), None);
-            }
-            Op::AddScaledOutput {
-                id,
-                scale,
-                layout_config,
-            } => {
-                let name = format!("output{id}");
-                if layout.outputs().any(|o| o.name() == name) {
-                    return;
-                }
+fn arbitrary_tree_direction() -> impl Strategy<Value = tiling_tree::Direction> {
+    prop_oneof![
+        Just(tiling_tree::Direction::Left),
+        Just(tiling_tree::Direction::Right),
+        Just(tiling_tree::Direction::Up),
+        Just(tiling_tree::Direction::Down),
+    ]
+}
 
-                let output = Output::new(
-                    name.clone(),
-                    PhysicalProperties {
-                        size: Size::from((1280, 720)),
-                        subpixel: Subpixel::Unknown,
-                        make: String::new(),
-                        model: String::new(),
-                        serial_number: String::new(),
-                    },
-                );
-                output.change_current_state(
-                    Some(Mode {
-                        size: Size::from((1280, 720)),
-                        refresh: 60000,
-                    }),
-                    None,
-                    Some(smithay::output::Scale::Fractional(scale)),
-                    None,
-                );
-                output.user_data().insert_if_missing(|| OutputName {
-                    connector: name,
-                    make: None,
-                    model: None,
-                    serial: None,
-                });
-                layout.add_output(output.clone(), layout_config.map(|x| *x));
-            }
-            Op::SetOutputScale { id, scale } => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                output.change_current_state(
-                    None,
-                    None,
-                    Some(smithay::output::Scale::Fractional(scale)),
-                    None,
-                );
-
-                // A bit cursed but layout uses the layer map non exclusive area.
-                layer_map_for_output(&output).arrange();
-
-                layout.update_output_size(&output);
-            }
-            Op::RemoveOutput(id) => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.remove_output(&output);
-            }
-            Op::FocusOutput(id) => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.focus_output(&output);
-            }
-            Op::UpdateOutputLayoutConfig { id, layout_config } => {
-                let name = format!("output{id}");
-                let Some(mon) = layout.monitors_mut().find(|m| m.output_name() == &name) else {
-                    return;
-                };
-
-                mon.update_layout_config(layout_config.map(|x| *x));
-            }
-            Op::AddNamedWorkspace {
-                ws_name,
-                output_names,
-                layout_config,
-            } => {
-                layout.ensure_named_workspace(&WorkspaceConfig {
-                    name: WorkspaceName(format!("ws{ws_name}")),
-                    open_on_output: output_names
-                        .into_iter()
-                        .map(|name| format!("output{name}"))
-                        .collect(),
-                    layout: layout_config.map(|x| niri_config::WorkspaceLayoutPart(*x)),
-                });
-            }
-            Op::UnnameWorkspace { ws_name } => {
-                layout.unname_workspace(&format!("ws{ws_name}"));
-            }
-            Op::UpdateWorkspaceLayoutConfig {
-                ws_name,
-                layout_config,
-            } => {
-                let ws_name = format!("ws{ws_name}");
-                let Some(ws) = layout
-                    .workspaces_mut()
-                    .find(|ws| ws.name() == Some(&ws_name))
-                else {
-                    return;
-                };
-
-                ws.update_layout_config(layout_config.map(|x| *x));
-            }
-            Op::SetWorkspaceName {
-                new_ws_name,
-                ws_name,
-            } => {
-                let ws_ref =
-                    ws_name.map(|ws_name| WorkspaceReference::Name(format!("ws{ws_name}")));
-                layout.set_workspace_name(format!("ws{new_ws_name}"), ws_ref);
-            }
-            Op::UnsetWorkspaceName { ws_name } => {
-                let ws_ref =
-                    ws_name.map(|ws_name| WorkspaceReference::Name(format!("ws{ws_name}")));
-                layout.unset_workspace_name(ws_ref);
-            }
-            Op::AddWindow { mut params } => {
-                if layout.has_window(&params.id) {
-                    return;
-                }
-                if let Some(parent_id) = params.parent_id {
-                    if parent_id_causes_loop(layout, params.id, parent_id) {
-                        params.parent_id = None;
-                    }
-                }
-
-                let is_floating = params.is_floating;
-                let width = layout
-                    .active_workspace()
-                    .and_then(|ws| ws.resolve_default_width(None, false));
-
-                let win = TestWindow::new(params);
-                layout.add_window(
-                    win,
-                    AddWindowTarget::Auto,
-                    width,
-                    None,
-                    false,
-                    is_floating,
-                    ActivateWindow::default(),
-                );
-            }
-            Op::AddWindowNextTo {
-                mut params,
-                next_to_id,
-            } => {
-                let mut found_next_to = false;
-
-                if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
-                    let win_id = move_.tile.window().0.id;
-                    if win_id == params.id {
-                        return;
-                    }
-                    if win_id == next_to_id {
-                        found_next_to = true;
-                    }
-                }
-
-                let mut workspace: Option<&Workspace<_>> = None;
-
-                match &mut layout.monitor_set {
-                    MonitorSet::Normal { monitors, .. } => {
-                        for mon in monitors {
-                            for ws in &mut mon.workspaces {
-                                for win in ws.windows() {
-                                    if win.0.id == params.id {
-                                        return;
-                                    }
-
-                                    if win.0.id == next_to_id {
-                                        found_next_to = true;
-                                        workspace = Some(ws);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    MonitorSet::NoOutputs { workspaces, .. } => {
-                        for ws in workspaces {
-                            for win in ws.windows() {
-                                if win.0.id == params.id {
-                                    return;
-                                }
-
-                                if win.0.id == next_to_id {
-                                    found_next_to = true;
-                                    workspace = Some(ws);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !found_next_to {
-                    return;
-                }
-
-                let width = workspace.and_then(|ws| ws.resolve_default_width(None, false));
-
-                if let Some(parent_id) = params.parent_id {
-                    if parent_id_causes_loop(layout, params.id, parent_id) {
-                        params.parent_id = None;
-                    }
-                }
-
-                let is_floating = params.is_floating;
-                let win = TestWindow::new(params);
-                layout.add_window(
-                    win,
-                    AddWindowTarget::NextTo(&next_to_id),
-                    width,
-                    None,
-                    false,
-                    is_floating,
-                    ActivateWindow::default(),
-                );
-            }
-            Op::AddWindowToNamedWorkspace {
-                mut params,
-                ws_name,
-            } => {
-                let ws_name = format!("ws{ws_name}");
-                let mut ws_id = None;
-
-                if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
-                    if move_.tile.window().0.id == params.id {
-                        return;
-                    }
-                }
-
-                match &mut layout.monitor_set {
-                    MonitorSet::Normal { monitors, .. } => {
-                        for mon in monitors {
-                            for ws in &mut mon.workspaces {
-                                for win in ws.windows() {
-                                    if win.0.id == params.id {
-                                        return;
-                                    }
-                                }
-
-                                if ws
-                                    .name
-                                    .as_ref()
-                                    .is_some_and(|name| name.eq_ignore_ascii_case(&ws_name))
-                                {
-                                    ws_id = Some(ws.id());
-                                }
-                            }
-                        }
-                    }
-                    MonitorSet::NoOutputs { workspaces, .. } => {
-                        for ws in workspaces {
-                            for win in ws.windows() {
-                                if win.0.id == params.id {
-                                    return;
-                                }
-                            }
-
-                            if ws
-                                .name
-                                .as_ref()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(&ws_name))
-                            {
-                                ws_id = Some(ws.id());
-                            }
-                        }
-                    }
-                }
-
-                let Some(ws_id) = ws_id else {
-                    return;
-                };
-
-                if let Some(parent_id) = params.parent_id {
-                    if parent_id_causes_loop(layout, params.id, parent_id) {
-                        params.parent_id = None;
-                    }
-                }
-
-                let is_floating = params.is_floating;
-                let width = layout
-                    .workspaces()
-                    .find_map(|(_, _, ws)| (ws.id() == ws_id).then_some(ws))
-                    .and_then(|ws| ws.resolve_default_width(None, false));
-
-                let win = TestWindow::new(params);
-                layout.add_window(
-                    win,
-                    AddWindowTarget::Workspace(ws_id),
-                    width,
-                    None,
-                    false,
-                    is_floating,
-                    ActivateWindow::default(),
-                );
-            }
-            Op::CloseWindow(id) => {
-                layout.remove_window(&id, Transaction::new());
-            }
-            Op::FullscreenWindow(id) => {
-                if !layout.has_window(&id) {
-                    return;
-                }
-                layout.toggle_fullscreen(&id);
-            }
+fn floating_group_lifecycle_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        4 => (1..=5usize).prop_map(|id| Op::AddWindow {
+            params: TestWindowParams::new(id),
+        }),
+        4 => (1..=5usize).prop_map(Op::CloseWindow),
+        3 => (1..=5usize).prop_map(Op::FullscreenWindow),
+        3 => (1..=5usize, any::<bool>()).prop_map(|(window, is_fullscreen)| {
             Op::SetFullscreenWindow {
                 window,
                 is_fullscreen,
-            } => {
-                if !layout.has_window(&window) {
-                    return;
-                }
-                layout.set_fullscreen(&window, is_fullscreen);
             }
-            Op::ToggleWindowedFullscreen(id) => {
-                if !layout.has_window(&id) {
-                    return;
-                }
-                layout.toggle_windowed_fullscreen(&id);
-            }
-            Op::FocusColumnLeft => layout.focus_left(),
-            Op::FocusColumnRight => layout.focus_right(),
-            Op::FocusColumnFirst => layout.focus_column_first(),
-            Op::FocusColumnLast => layout.focus_column_last(),
-            Op::FocusColumnRightOrFirst => layout.focus_column_right_or_first(),
-            Op::FocusColumnLeftOrLast => layout.focus_column_left_or_last(),
-            Op::FocusColumn(index) => layout.focus_column(index),
-            Op::FocusWindowOrMonitorUp(id) => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.focus_window_up_or_output(&output);
-            }
-            Op::FocusWindowOrMonitorDown(id) => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.focus_window_down_or_output(&output);
-            }
-            Op::FocusColumnOrMonitorLeft(id) => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.focus_column_left_or_output(&output);
-            }
-            Op::FocusColumnOrMonitorRight(id) => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.focus_column_right_or_output(&output);
-            }
-            Op::FocusWindowDown => layout.focus_down(),
-            Op::FocusWindowUp => layout.focus_up(),
-            Op::FocusWindowDownOrColumnLeft => layout.focus_down_or_left(),
-            Op::FocusWindowDownOrColumnRight => layout.focus_down_or_right(),
-            Op::FocusWindowUpOrColumnLeft => layout.focus_up_or_left(),
-            Op::FocusWindowUpOrColumnRight => layout.focus_up_or_right(),
-            Op::FocusWindowOrWorkspaceDown => layout.focus_window_or_workspace_down(),
-            Op::FocusWindowOrWorkspaceUp => layout.focus_window_or_workspace_up(),
-            Op::FocusWindow(id) => layout.activate_window(&id),
-            Op::FocusWindowInColumn(index) => layout.focus_window_in_column(index),
-            Op::FocusWindowTop => layout.focus_window_top(),
-            Op::FocusWindowBottom => layout.focus_window_bottom(),
-            Op::FocusWindowDownOrTop => layout.focus_window_down_or_top(),
-            Op::FocusWindowUpOrBottom => layout.focus_window_up_or_bottom(),
-            Op::MoveColumnLeft { focus } => layout.move_left(focus),
-            Op::MoveColumnRight { focus } => layout.move_right(focus),
-            Op::MoveColumnToFirst { focus } => layout.move_column_to_first(focus),
-            Op::MoveColumnToLast { focus } => layout.move_column_to_last(focus),
-            Op::MoveColumnLeftOrToMonitorLeft(id) => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.move_column_left_or_to_output(&output);
-            }
-            Op::MoveColumnRightOrToMonitorRight(id) => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.move_column_right_or_to_output(&output);
-            }
-            Op::MoveColumnToIndex { index, focus } => layout.move_column_to_index(index, focus),
-            Op::MoveWindowDown(focus) => layout.move_down(focus),
-            Op::MoveWindowUp(focus) => layout.move_up(focus),
-            Op::MoveWindowDownOrToWorkspaceDown => layout.move_down_or_to_workspace_down(),
-            Op::MoveWindowUpOrToWorkspaceUp => layout.move_up_or_to_workspace_up(),
-            Op::ConsumeOrExpelWindowLeft { id } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.consume_or_expel_window_left(id.as_ref());
-            }
-            Op::ConsumeOrExpelWindowRight { id } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.consume_or_expel_window_right(id.as_ref());
-            }
-            Op::ConsumeWindowIntoColumn => layout.consume_into_column(),
-            Op::ExpelWindowFromColumn => layout.expel_from_column(),
-            Op::SwapWindowInDirection { direction, focus } => {
-                layout.swap_window_in_direction(direction, focus)
-            }
-            Op::ToggleColumnTabbedDisplay => layout.toggle_column_tabbed_display(),
-            Op::SetColumnDisplay(display) => layout.set_column_display(display),
-            Op::CenterColumn => layout.center_column(),
-            Op::CenterWindow { id } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.center_window(id.as_ref());
-            }
-            Op::CenterVisibleColumns => layout.center_visible_columns(),
-            Op::FocusWorkspaceDown => layout.switch_workspace_down(true),
-            Op::FocusWorkspaceUp => layout.switch_workspace_up(true),
-            Op::FocusWorkspace(idx) => layout.switch_workspace(idx, true),
-            Op::FocusWorkspaceAutoBackAndForth(idx) => {
-                layout.switch_workspace_auto_back_and_forth(idx, true)
-            }
-            Op::FocusWorkspacePrevious => layout.switch_workspace_previous(true),
-            Op::MoveWindowToWorkspaceDown(focus) => layout.move_to_workspace_down(focus),
-            Op::MoveWindowToWorkspaceUp(focus) => layout.move_to_workspace_up(focus),
-            Op::MoveWindowToWorkspace {
-                window_id,
-                workspace_idx,
-            } => {
-                let window_id = window_id.filter(|id| layout.has_window(id));
-                layout.move_to_workspace(window_id.as_ref(), workspace_idx, ActivateWindow::Smart);
-            }
-            Op::MoveWindowToNewWorkspace {
-                ws_name,
-                ws_idx,
-                below,
-                focus,
-            } => {
-                let Some(reference) = new_workspace_reference(layout, ws_name, ws_idx) else {
-                    return;
-                };
-                layout.move_to_new_workspace(reference, below, focus);
-            }
-            Op::MoveColumnToNewWorkspace {
-                ws_name,
-                ws_idx,
-                below,
-                focus,
-            } => {
-                let Some(reference) = new_workspace_reference(layout, ws_name, ws_idx) else {
-                    return;
-                };
-                layout.move_column_to_new_workspace(reference, below, focus);
-            }
-            Op::MoveColumnToWorkspaceDown(focus) => layout.move_column_to_workspace_down(focus),
-            Op::MoveColumnToWorkspaceUp(focus) => layout.move_column_to_workspace_up(focus),
-            Op::MoveColumnToWorkspace(idx, focus) => layout.move_column_to_workspace(idx, focus),
-            Op::MoveWindowToOutput {
-                window_id,
-                output_id: id,
-                target_ws_idx,
-            } => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-                let mon = layout.monitor_for_output(&output).unwrap();
-
-                let window_id = window_id.filter(|id| layout.has_window(id));
-                let target_ws_idx = target_ws_idx.filter(|idx| mon.workspaces.len() > *idx);
-                layout.move_to_output(
-                    window_id.as_ref(),
-                    &output,
-                    target_ws_idx,
-                    ActivateWindow::Smart,
-                );
-            }
-            Op::MoveColumnToOutput {
-                output_id: id,
+        }),
+        2 => (1..=5usize, arbitrary_resize_edge()).prop_map(|(window, edges)| {
+            Op::InteractiveResizeBegin { window, edges }
+        }),
+        2 => (1..=5usize, -20000f64..20000f64, -20000f64..20000f64).prop_map(
+            |(window, dx, dy)| Op::InteractiveResizeUpdate { window, dx, dy },
+        ),
+        2 => (1..=5usize).prop_map(|window| Op::InteractiveResizeEnd { window }),
+        3 => Just(Op::FocusParent),
+        3 => Just(Op::FocusChild),
+        3 => arbitrary_tree_layout().prop_map(Op::SplitFocused),
+        3 => arbitrary_tree_layout().prop_map(Op::SetFocusedLayout),
+        3 => Just(Op::ToggleFocusedContainerFloating),
+        4 => (0..=4usize, any::<bool>())
+            .prop_map(|(workspace, focus)| Op::MoveFocusedToWorkspace(workspace, focus)),
+        4 => (1..=2usize, prop::option::of(0..=4usize), any::<bool>()).prop_map(
+            |(output_id, target_ws_idx, activate)| Op::MoveFocusedToOutput {
+                output_id,
                 target_ws_idx,
                 activate,
-            } => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.move_column_to_output(&output, target_ws_idx, activate);
-            }
-            Op::MoveWorkspaceDown => layout.move_workspace_down(),
-            Op::MoveWorkspaceUp => layout.move_workspace_up(),
-            Op::MoveWorkspaceToIndex {
-                ws_name: Some(ws_name),
-                target_idx,
-            } => {
-                let MonitorSet::Normal { monitors, .. } = &mut layout.monitor_set else {
-                    return;
-                };
-
-                let Some((old_idx, old_output)) = monitors.iter().find_map(|monitor| {
-                    monitor
-                        .workspaces
-                        .iter()
-                        .enumerate()
-                        .find_map(|(i, ws)| {
-                            if ws.name == Some(format!("ws{ws_name}")) {
-                                Some(i)
-                            } else {
-                                None
-                            }
-                        })
-                        .map(|i| (i, monitor.output.clone()))
-                }) else {
-                    return;
-                };
-
-                layout.move_workspace_to_idx(Some((Some(old_output), old_idx)), target_idx)
-            }
-            Op::MoveWorkspaceToIndex {
-                ws_name: None,
-                target_idx,
-            } => layout.move_workspace_to_idx(None, target_idx),
-            Op::MoveWorkspaceToMonitor {
-                ws_name: None,
-                output_id: id,
-            } => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-                layout.move_workspace_to_output(&output);
-            }
-            Op::MoveWorkspaceToMonitor {
-                ws_name: Some(ws_name),
-                output_id: id,
-            } => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-                let MonitorSet::Normal { monitors, .. } = &mut layout.monitor_set else {
-                    return;
-                };
-
-                let Some((old_idx, old_output)) = monitors.iter().find_map(|monitor| {
-                    monitor
-                        .workspaces
-                        .iter()
-                        .enumerate()
-                        .find_map(|(i, ws)| {
-                            if ws.name == Some(format!("ws{ws_name}")) {
-                                Some(i)
-                            } else {
-                                None
-                            }
-                        })
-                        .map(|i| (i, monitor.output.clone()))
-                }) else {
-                    return;
-                };
-
-                layout.move_workspace_to_output_by_id(old_idx, Some(old_output), &output);
-            }
-            Op::SwitchPresetColumnWidth => layout.toggle_width(true),
-            Op::SwitchPresetColumnWidthBack => layout.toggle_width(false),
-            Op::SwitchPresetWindowWidth { id } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.toggle_window_width(id.as_ref(), true);
-            }
-            Op::SwitchPresetWindowWidthBack { id } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.toggle_window_width(id.as_ref(), false);
-            }
-            Op::SwitchPresetWindowHeight { id } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.toggle_window_height(id.as_ref(), true);
-            }
-            Op::SwitchPresetWindowHeightBack { id } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.toggle_window_height(id.as_ref(), false);
-            }
-            Op::MaximizeColumn => layout.toggle_full_width(),
-            Op::MaximizeWindowToEdges { id } => {
-                let id = id.or_else(|| layout.focus().map(|win| *win.id()));
-                let Some(id) = id else {
-                    return;
-                };
-                if !layout.has_window(&id) {
-                    return;
-                }
-                layout.toggle_maximized(&id);
-            }
-            Op::SetColumnWidth(change) => layout.set_column_width(change),
-            Op::SetWindowWidth { id, change } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.set_window_width(id.as_ref(), change);
-            }
-            Op::SetWindowHeight { id, change } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.set_window_height(id.as_ref(), change);
-            }
-            Op::ResetWindowHeight { id } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.reset_window_height(id.as_ref());
-            }
-            Op::ExpandColumnToAvailableWidth => layout.expand_column_to_available_width(),
-            Op::ToggleWindowFloating { id } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.toggle_window_floating(id.as_ref());
-            }
-            Op::SetWindowFloating { id, floating } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.set_window_floating(id.as_ref(), floating);
-            }
-            Op::FocusFloating => {
-                layout.focus_floating();
-            }
-            Op::FocusTiling => {
-                layout.focus_tiling();
-            }
-            Op::SwitchFocusFloatingTiling => {
-                layout.switch_focus_floating_tiling();
-            }
-            Op::MoveFloatingWindow { id, x, y, animate } => {
-                let id = id.filter(|id| layout.has_window(id));
-                layout.move_floating_window(id.as_ref(), x, y, animate);
-            }
-            Op::SetParent {
-                id,
-                mut new_parent_id,
-            } => {
-                if !layout.has_window(&id) {
-                    return;
-                }
-
-                if let Some(parent_id) = new_parent_id {
-                    if parent_id_causes_loop(layout, id, parent_id) {
-                        new_parent_id = None;
-                    }
-                }
-
-                let mut update = false;
-
-                if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
-                    if move_.tile.window().0.id == id {
-                        move_.tile.window().0.parent_id.set(new_parent_id);
-                        update = true;
-                    }
-                }
-
-                match &mut layout.monitor_set {
-                    MonitorSet::Normal { monitors, .. } => {
-                        'outer: for mon in monitors {
-                            for ws in &mut mon.workspaces {
-                                for win in ws.windows() {
-                                    if win.0.id == id {
-                                        win.0.parent_id.set(new_parent_id);
-                                        update = true;
-                                        break 'outer;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    MonitorSet::NoOutputs { workspaces, .. } => {
-                        'outer: for ws in workspaces {
-                            for win in ws.windows() {
-                                if win.0.id == id {
-                                    win.0.parent_id.set(new_parent_id);
-                                    update = true;
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if update {
-                    if let Some(new_parent_id) = new_parent_id {
-                        layout.descendants_added(&new_parent_id);
-                    }
-                }
-            }
-            Op::SetForcedSize { id, size } => {
-                for (_mon, win) in layout.windows() {
-                    if win.0.id == id {
-                        win.0.forced_size.set(size);
-                        return;
-                    }
-                }
-            }
-            Op::Communicate(id) => {
-                let mut update = false;
-
-                if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
-                    if move_.tile.window().0.id == id {
-                        if move_.tile.window().communicate() {
-                            update = true;
-                        }
-
-                        if update {
-                            // FIXME: serial.
-                            layout.update_window(&id, None);
-                        }
-                        return;
-                    }
-                }
-
-                match &mut layout.monitor_set {
-                    MonitorSet::Normal { monitors, .. } => {
-                        'outer: for mon in monitors {
-                            for ws in &mut mon.workspaces {
-                                for win in ws.windows() {
-                                    if win.0.id == id {
-                                        if win.communicate() {
-                                            update = true;
-                                        }
-                                        break 'outer;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    MonitorSet::NoOutputs { workspaces, .. } => {
-                        'outer: for ws in workspaces {
-                            for win in ws.windows() {
-                                if win.0.id == id {
-                                    if win.communicate() {
-                                        update = true;
-                                    }
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if update {
-                    // FIXME: serial.
-                    layout.update_window(&id, None);
-                }
-            }
-            Op::Refresh { is_active } => {
-                layout.refresh(is_active);
-            }
-            Op::AdvanceAnimations { msec_delta } => {
-                let mut now = layout.clock.now_unadjusted();
-                if msec_delta >= 0 {
-                    now = now.saturating_add(Duration::from_millis(msec_delta as u64));
-                } else {
-                    now = now.saturating_sub(Duration::from_millis(-msec_delta as u64));
-                }
-                layout.clock.set_unadjusted(now);
-                layout.advance_animations();
-            }
-            Op::CompleteAnimations => {
-                layout.clock.set_complete_instantly(true);
-                layout.advance_animations();
-                layout.clock.set_complete_instantly(false);
-            }
-            Op::MoveWorkspaceToOutput(id) => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.move_workspace_to_output(&output);
-            }
-            Op::ViewOffsetGestureBegin {
-                output_idx: id,
-                workspace_idx,
-                is_touchpad: normalize,
-            } => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.view_offset_gesture_begin(&output, workspace_idx, normalize);
-            }
-            Op::ViewOffsetGestureUpdate {
-                delta,
-                timestamp,
-                is_touchpad,
-            } => {
-                layout.view_offset_gesture_update(delta, timestamp, is_touchpad);
-            }
-            Op::ViewOffsetGestureEnd { is_touchpad } => {
-                layout.view_offset_gesture_end(is_touchpad);
-            }
-            Op::WorkspaceSwitchGestureBegin {
-                output_idx: id,
-                is_touchpad,
-            } => {
-                let name = format!("output{id}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-
-                layout.workspace_switch_gesture_begin(&output, is_touchpad);
-            }
-            Op::WorkspaceSwitchGestureUpdate {
-                delta,
-                timestamp,
-                is_touchpad,
-            } => {
-                layout.workspace_switch_gesture_update(delta, timestamp, is_touchpad);
-            }
-            Op::WorkspaceSwitchGestureEnd { is_touchpad } => {
-                layout.workspace_switch_gesture_end(is_touchpad);
-            }
-            Op::OverviewGestureBegin => {
-                layout.overview_gesture_begin();
-            }
-            Op::OverviewGestureUpdate { delta, timestamp } => {
-                layout.overview_gesture_update(delta, timestamp);
-            }
-            Op::OverviewGestureEnd => {
-                layout.overview_gesture_end();
-            }
-            Op::InteractiveMoveBegin {
-                window,
-                output_idx,
-                px,
-                py,
-            } => {
-                let name = format!("output{output_idx}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-                layout.interactive_move_begin(window, &output, Point::from((px, py)));
-            }
-            Op::InteractiveMoveUpdate {
-                window,
-                dx,
-                dy,
-                output_idx,
-                px,
-                py,
-            } => {
-                let name = format!("output{output_idx}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-                layout.interactive_move_update(
-                    &window,
-                    Point::from((dx, dy)),
-                    output,
-                    Point::from((px, py)),
-                );
-            }
-            Op::InteractiveMoveEnd { window } => {
-                layout.interactive_move_end(&window);
-            }
-            Op::DndUpdate { output_idx, px, py } => {
-                let name = format!("output{output_idx}");
-                let Some(output) = layout.outputs().find(|o| o.name() == name).cloned() else {
-                    return;
-                };
-                layout.dnd_update(output, Point::from((px, py)));
-            }
-            Op::DndEnd => {
-                layout.dnd_end();
-            }
-            Op::InteractiveResizeBegin { window, edges } => {
-                layout.interactive_resize_begin(window, edges);
-            }
-            Op::InteractiveResizeUpdate { window, dx, dy } => {
-                layout.interactive_resize_update(&window, Point::from((dx, dy)));
-            }
-            Op::InteractiveResizeEnd { window } => {
-                layout.interactive_resize_end(&window);
-            }
-            Op::ToggleOverview => {
-                layout.toggle_overview();
-            }
-            Op::UpdateConfig { layout_config } => {
-                let options = Options {
-                    layout: niri_config::Layout::from_part(&layout_config),
-                    ..Default::default()
-                };
-
-                layout.update_options(options);
-            }
-        }
-    }
+            },
+        ),
+        3 => (1..=2usize).prop_map(Op::MoveWorkspaceToOutput),
+        3 => Just(Op::MoveFocusedToScratchpad),
+        2 => Just(Op::MoveFocusedContainerToNextWorkspace),
+        2 => (1..=2usize).prop_map(Op::RemoveOutput),
+        2 => (1..=2usize).prop_map(Op::AddOutput),
+        2 => (1..=5usize).prop_map(Op::FocusWindow),
+        2 => (1..=2usize).prop_map(Op::FocusOutput),
+        1 => Just(Op::FocusFloating),
+        1 => Just(Op::FocusTiling),
+    ]
 }
+
+fn floating_group_lifecycle_ops() -> impl Strategy<Value = Vec<Op>> {
+    prop::collection::vec(floating_group_lifecycle_op(), 0..80).prop_map(|mut tail| {
+        let mut ops = vec![
+            Op::AddOutput(1),
+            Op::AddOutput(2),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::SplitFocused(tiling_tree::Layout::SplitV),
+            Op::FocusParent,
+            Op::ToggleFocusedContainerFloating,
+            Op::FocusChild,
+        ];
+        ops.append(&mut tail);
+        ops
+    })
+}
+
+mod operations;
+
+use operations::Op;
 
 #[track_caller]
-/// Resolves the reference of the move-*-to-new-workspace ops, or returns `None` if it doesn't match
-/// any workspace.
-fn new_workspace_reference(
-    layout: &Layout<TestWindow>,
-    ws_name: Option<usize>,
-    ws_idx: Option<usize>,
-) -> Option<Option<(Option<Output>, usize)>> {
-    let Some(ws_name) = ws_name else {
-        return Some(ws_idx.map(|idx| (None, idx)));
-    };
-
-    let name = format!("ws{ws_name}");
-    let reference = layout.monitors().find_map(|mon| {
-        let idx = mon.find_named_workspace_index(&name)?;
-        Some((Some(mon.output().clone()), idx))
-    })?;
-    Some(Some(reference))
-}
-
 fn check_ops_on_layout(layout: &mut Layout<TestWindow>, ops: impl IntoIterator<Item = Op>) {
     for op in ops {
         op.apply(layout);
@@ -1756,127 +523,52 @@ fn check_ops_on_layout(layout: &mut Layout<TestWindow>, ops: impl IntoIterator<I
     }
 }
 
+fn collect_ipc_windows(node: IpcNode<usize>, windows: &mut Vec<usize>) {
+    match node {
+        IpcNode::Split { children, .. } => {
+            for child in children {
+                collect_ipc_windows(child, windows);
+            }
+        }
+        IpcNode::Leaf { window, .. } => windows.push(window),
+    }
+}
+
+#[track_caller]
+fn verify_layout_windows_reachable_once(layout: &Layout<TestWindow>) {
+    let mut layout_windows = layout
+        .windows()
+        .map(|(_, window)| *window.id())
+        .collect::<Vec<_>>();
+    let layout_window_count = layout_windows.len();
+    layout_windows.sort_unstable();
+    layout_windows.dedup();
+    assert_eq!(layout_windows.len(), layout_window_count);
+
+    let mut ipc_windows = Vec::new();
+    for (_, _, workspace) in layout.workspaces() {
+        collect_ipc_windows(workspace.ipc_tiling_tree(), &mut ipc_windows);
+        for (_, tree, _) in workspace.ipc_floating_trees() {
+            collect_ipc_windows(tree, &mut ipc_windows);
+        }
+    }
+    for (tree, _) in layout.scratchpad_trees() {
+        collect_ipc_windows(tree, &mut ipc_windows);
+    }
+    for window in layout.scratchpad_windows() {
+        if !ipc_windows.contains(window.id()) {
+            ipc_windows.push(*window.id());
+        }
+    }
+    ipc_windows.sort_unstable();
+    assert_eq!(ipc_windows, layout_windows);
+}
+
 #[track_caller]
 fn check_ops(ops: impl IntoIterator<Item = Op>) -> Layout<TestWindow> {
     let mut layout = Layout::default();
     check_ops_on_layout(&mut layout, ops);
     layout
-}
-
-fn workspace_output_name(layout: &Layout<TestWindow>, ws_name: usize) -> &str {
-    layout
-        .workspaces()
-        .find(|(_, _, workspace)| workspace.name() == Some(&format!("ws{ws_name}")))
-        .and_then(|(monitor, _, _)| monitor)
-        .unwrap()
-        .output_name()
-}
-
-#[test]
-fn workspace_output_fallback_promotes_preferred_in_reverse_connection_order() {
-    // output3 is not a candidate, so it stays the primary monitor throughout; every assertion
-    // below can only hold because of the candidate list.
-    let mut layout = Layout::default();
-    check_ops_on_layout(
-        &mut layout,
-        [
-            Op::AddOutput(3),
-            Op::AddNamedWorkspace {
-                ws_name: 1,
-                output_names: vec![1, 2],
-                layout_config: None,
-            },
-        ],
-    );
-    assert_eq!(workspace_output_name(&layout, 1), "output3");
-
-    // The second candidate connects first; the workspace must leave the primary monitor.
-    check_ops_on_layout(&mut layout, [Op::AddOutput(2)]);
-    assert_eq!(workspace_output_name(&layout, 1), "output2");
-
-    // The first candidate connects last; it still wins.
-    check_ops_on_layout(&mut layout, [Op::AddOutput(1)]);
-    assert_eq!(workspace_output_name(&layout, 1), "output1");
-}
-
-#[test]
-fn workspace_output_preferred_removal_uses_fallback() {
-    let mut layout = Layout::default();
-    check_ops_on_layout(
-        &mut layout,
-        [
-            Op::AddOutput(3),
-            Op::AddNamedWorkspace {
-                ws_name: 1,
-                output_names: vec![1, 2],
-                layout_config: None,
-            },
-            Op::AddOutput(1),
-            Op::AddOutput(2),
-        ],
-    );
-    assert_eq!(workspace_output_name(&layout, 1), "output1");
-
-    // The preferred candidate disconnects: the next candidate wins over the primary monitor.
-    check_ops_on_layout(&mut layout, [Op::RemoveOutput(1)]);
-    assert_eq!(workspace_output_name(&layout, 1), "output2");
-
-    // No candidate left: fall back to the primary monitor.
-    check_ops_on_layout(&mut layout, [Op::RemoveOutput(2)]);
-    assert_eq!(workspace_output_name(&layout, 1), "output3");
-}
-
-#[test]
-fn workspace_output_without_match_stays_on_default_output() {
-    let mut layout = Layout::default();
-    check_ops_on_layout(
-        &mut layout,
-        [
-            Op::AddOutput(3),
-            Op::AddNamedWorkspace {
-                ws_name: 1,
-                output_names: vec![1, 2],
-                layout_config: None,
-            },
-        ],
-    );
-    assert_eq!(workspace_output_name(&layout, 1), "output3");
-
-    // An output that is not in the candidate list must not take the workspace.
-    check_ops_on_layout(&mut layout, [Op::AddOutput(4)]);
-    assert_eq!(workspace_output_name(&layout, 1), "output3");
-}
-
-#[test]
-fn explicit_workspace_move_overrides_output_candidates() {
-    let mut layout = Layout::default();
-    check_ops_on_layout(
-        &mut layout,
-        [
-            Op::AddOutput(3),
-            Op::AddNamedWorkspace {
-                ws_name: 1,
-                output_names: vec![1, 2],
-                layout_config: None,
-            },
-            Op::AddOutput(2),
-        ],
-    );
-    assert_eq!(workspace_output_name(&layout, 1), "output2");
-
-    // After an explicit move, the candidate list no longer applies, even when the preferred
-    // candidate connects afterwards.
-    check_ops_on_layout(
-        &mut layout,
-        [
-            Op::MoveWorkspaceToMonitor {
-                ws_name: Some(1),
-                output_id: 3,
-            },
-            Op::AddOutput(1),
-        ],
-    );
-    assert_eq!(workspace_output_name(&layout, 1), "output3");
 }
 
 #[track_caller]
@@ -1908,7 +600,7 @@ fn operations_dont_panic() {
         Op::FocusOutput(2),
         Op::AddNamedWorkspace {
             ws_name: 1,
-            output_names: vec![1],
+            output_name: Some(1),
             layout_config: None,
         },
         Op::UnnameWorkspace { ws_name: 1 },
@@ -1935,29 +627,28 @@ fn operations_dont_panic() {
         Op::MaximizeWindowToEdges { id: Some(1) },
         Op::MaximizeWindowToEdges { id: Some(2) },
         Op::MaximizeWindowToEdges { id: Some(3) },
-        Op::FocusColumnLeft,
-        Op::FocusColumnRight,
-        Op::FocusColumnRightOrFirst,
-        Op::FocusColumnLeftOrLast,
+        Op::FocusLeft,
+        Op::FocusRight,
+        Op::FocusRightOrFirstRootChild,
+        Op::FocusLeftOrLastRootChild,
         Op::FocusWindowOrMonitorUp(0),
         Op::FocusWindowOrMonitorDown(1),
-        Op::FocusColumnOrMonitorLeft(0),
-        Op::FocusColumnOrMonitorRight(1),
+        Op::FocusLeftOrMonitorLeft(0),
+        Op::FocusRightOrMonitorRight(1),
         Op::FocusWindowUp,
-        Op::FocusWindowUpOrColumnLeft,
-        Op::FocusWindowUpOrColumnRight,
+        Op::FocusUpOrLeft,
+        Op::FocusUpOrRight,
         Op::FocusWindowOrWorkspaceUp,
         Op::FocusWindowDown,
-        Op::FocusWindowDownOrColumnLeft,
-        Op::FocusWindowDownOrColumnRight,
+        Op::FocusDownOrLeft,
+        Op::FocusDownOrRight,
         Op::FocusWindowOrWorkspaceDown,
-        Op::MoveColumnLeft { focus: true },
-        Op::MoveColumnRight { focus: true },
-        Op::MoveColumnLeftOrToMonitorLeft(0),
-        Op::MoveColumnRightOrToMonitorRight(1),
-        Op::ConsumeWindowIntoColumn,
-        Op::ExpelWindowFromColumn,
-        Op::CenterColumn,
+        Op::MoveLeft,
+        Op::MoveRight,
+        Op::MoveLeftOrToMonitorLeft(0),
+        Op::MoveRightOrToMonitorRight(1),
+        Op::NestFocusedWindow,
+        Op::UnnestFocusedWindow,
         Op::FocusWorkspaceDown,
         Op::FocusWorkspaceUp,
         Op::FocusWorkspace(1),
@@ -1972,48 +663,28 @@ fn operations_dont_panic() {
             window_id: None,
             workspace_idx: 2,
         },
-        Op::MoveWindowToNewWorkspace {
-            ws_name: None,
-            ws_idx: None,
-            below: true,
-            focus: true,
-        },
-        Op::MoveWindowToNewWorkspace {
-            ws_name: None,
-            ws_idx: None,
-            below: false,
-            focus: true,
-        },
-        Op::MoveWindowToNewWorkspace {
-            ws_name: None,
-            ws_idx: Some(0),
-            below: false,
-            focus: false,
-        },
-        Op::MoveColumnToNewWorkspace {
-            ws_name: None,
-            ws_idx: None,
-            below: true,
-            focus: true,
-        },
-        Op::MoveColumnToNewWorkspace {
-            ws_name: None,
-            ws_idx: None,
-            below: false,
-            focus: false,
-        },
-        Op::MoveColumnToWorkspaceDown(true),
-        Op::MoveColumnToWorkspaceUp(true),
-        Op::MoveColumnToWorkspace(1, true),
-        Op::MoveColumnToWorkspace(2, true),
-        Op::MoveWindowDown(true),
+        Op::MoveFocusedToWorkspaceDown(true),
+        Op::MoveFocusedToWorkspaceUp(true),
+        Op::MoveFocusedToWorkspace(1, true),
+        Op::MoveFocusedToWorkspace(2, true),
+        Op::MoveWindowDown,
         Op::MoveWindowDownOrToWorkspaceDown,
-        Op::MoveWindowUp(true),
+        Op::MoveWindowUp,
         Op::MoveWindowUpOrToWorkspaceUp,
-        Op::ConsumeOrExpelWindowLeft { id: None },
-        Op::ConsumeOrExpelWindowRight { id: None },
+        Op::MoveWindowInDirection(tiling_tree::Direction::Left),
+        Op::MoveWindowInDirection(tiling_tree::Direction::Right),
+        Op::MoveWindowInDirection(tiling_tree::Direction::Up),
+        Op::MoveWindowInDirection(tiling_tree::Direction::Down),
+        Op::SplitFocused(tiling_tree::Layout::SplitH),
+        Op::SplitFocused(tiling_tree::Layout::SplitV),
+        Op::SetFocusedLayout(tiling_tree::Layout::Tabbed),
+        Op::SetFocusedLayout(tiling_tree::Layout::Stacked),
+        Op::FocusParent,
+        Op::FocusChild,
+        Op::NestOrUnnestWindowLeft { id: None },
+        Op::NestOrUnnestWindowRight { id: None },
         Op::MoveWorkspaceToOutput(1),
-        Op::ToggleColumnTabbedDisplay,
+        Op::ToggleFocusedTabbedDisplay,
     ];
 
     for third in &every_op {
@@ -2055,8 +726,8 @@ fn operations_from_starting_state_dont_panic() {
         Op::AddWindow {
             params: TestWindowParams::new(3),
         },
-        Op::FocusColumnLeft,
-        Op::ConsumeWindowIntoColumn,
+        Op::FocusLeft,
+        Op::NestFocusedWindow,
         Op::AddWindow {
             params: TestWindowParams::new(4),
         },
@@ -2089,7 +760,7 @@ fn operations_from_starting_state_dont_panic() {
         Op::FocusOutput(2),
         Op::AddNamedWorkspace {
             ws_name: 1,
-            output_names: vec![1],
+            output_name: Some(1),
             layout_config: None,
         },
         Op::UnnameWorkspace { ws_name: 1 },
@@ -2139,29 +810,28 @@ fn operations_from_starting_state_dont_panic() {
             window: 2,
             is_fullscreen: true,
         },
-        Op::FocusColumnLeft,
-        Op::FocusColumnRight,
-        Op::FocusColumnRightOrFirst,
-        Op::FocusColumnLeftOrLast,
+        Op::FocusLeft,
+        Op::FocusRight,
+        Op::FocusRightOrFirstRootChild,
+        Op::FocusLeftOrLastRootChild,
         Op::FocusWindowOrMonitorUp(0),
         Op::FocusWindowOrMonitorDown(1),
-        Op::FocusColumnOrMonitorLeft(0),
-        Op::FocusColumnOrMonitorRight(1),
+        Op::FocusLeftOrMonitorLeft(0),
+        Op::FocusRightOrMonitorRight(1),
         Op::FocusWindowUp,
-        Op::FocusWindowUpOrColumnLeft,
-        Op::FocusWindowUpOrColumnRight,
+        Op::FocusUpOrLeft,
+        Op::FocusUpOrRight,
         Op::FocusWindowOrWorkspaceUp,
         Op::FocusWindowDown,
-        Op::FocusWindowDownOrColumnLeft,
-        Op::FocusWindowDownOrColumnRight,
+        Op::FocusDownOrLeft,
+        Op::FocusDownOrRight,
         Op::FocusWindowOrWorkspaceDown,
-        Op::MoveColumnLeft { focus: true },
-        Op::MoveColumnRight { focus: true },
-        Op::MoveColumnLeftOrToMonitorLeft(0),
-        Op::MoveColumnRightOrToMonitorRight(1),
-        Op::ConsumeWindowIntoColumn,
-        Op::ExpelWindowFromColumn,
-        Op::CenterColumn,
+        Op::MoveLeft,
+        Op::MoveRight,
+        Op::MoveLeftOrToMonitorLeft(0),
+        Op::MoveRightOrToMonitorRight(1),
+        Op::NestFocusedWindow,
+        Op::UnnestFocusedWindow,
         Op::FocusWorkspaceDown,
         Op::FocusWorkspaceUp,
         Op::FocusWorkspace(1),
@@ -2181,48 +851,28 @@ fn operations_from_starting_state_dont_panic() {
             window_id: None,
             workspace_idx: 3,
         },
-        Op::MoveWindowToNewWorkspace {
-            ws_name: None,
-            ws_idx: None,
-            below: true,
-            focus: true,
-        },
-        Op::MoveWindowToNewWorkspace {
-            ws_name: None,
-            ws_idx: None,
-            below: false,
-            focus: true,
-        },
-        Op::MoveWindowToNewWorkspace {
-            ws_name: None,
-            ws_idx: Some(0),
-            below: false,
-            focus: false,
-        },
-        Op::MoveColumnToNewWorkspace {
-            ws_name: None,
-            ws_idx: None,
-            below: true,
-            focus: true,
-        },
-        Op::MoveColumnToNewWorkspace {
-            ws_name: None,
-            ws_idx: None,
-            below: false,
-            focus: false,
-        },
-        Op::MoveColumnToWorkspaceDown(true),
-        Op::MoveColumnToWorkspaceUp(true),
-        Op::MoveColumnToWorkspace(1, true),
-        Op::MoveColumnToWorkspace(2, true),
-        Op::MoveColumnToWorkspace(3, true),
-        Op::MoveWindowDown(true),
+        Op::MoveFocusedToWorkspaceDown(true),
+        Op::MoveFocusedToWorkspaceUp(true),
+        Op::MoveFocusedToWorkspace(1, true),
+        Op::MoveFocusedToWorkspace(2, true),
+        Op::MoveFocusedToWorkspace(3, true),
+        Op::MoveWindowDown,
         Op::MoveWindowDownOrToWorkspaceDown,
-        Op::MoveWindowUp(true),
+        Op::MoveWindowUp,
         Op::MoveWindowUpOrToWorkspaceUp,
-        Op::ConsumeOrExpelWindowLeft { id: None },
-        Op::ConsumeOrExpelWindowRight { id: None },
-        Op::ToggleColumnTabbedDisplay,
+        Op::MoveWindowInDirection(tiling_tree::Direction::Left),
+        Op::MoveWindowInDirection(tiling_tree::Direction::Right),
+        Op::MoveWindowInDirection(tiling_tree::Direction::Up),
+        Op::MoveWindowInDirection(tiling_tree::Direction::Down),
+        Op::SplitFocused(tiling_tree::Layout::SplitH),
+        Op::SplitFocused(tiling_tree::Layout::SplitV),
+        Op::SetFocusedLayout(tiling_tree::Layout::Tabbed),
+        Op::SetFocusedLayout(tiling_tree::Layout::Stacked),
+        Op::FocusParent,
+        Op::FocusChild,
+        Op::NestOrUnnestWindowLeft { id: None },
+        Op::NestOrUnnestWindowRight { id: None },
+        Op::ToggleFocusedTabbedDisplay,
     ];
 
     for third in &every_op {
@@ -2283,28 +933,6 @@ fn window_closed_on_previous_workspace() {
 }
 
 #[test]
-fn removing_output_must_keep_empty_focus_on_primary() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::AddOutput(2),
-        Op::RemoveOutput(1),
-    ];
-
-    let layout = check_ops(ops);
-
-    let MonitorSet::Normal { monitors, .. } = layout.monitor_set else {
-        unreachable!()
-    };
-
-    // The workspace from the removed output was inserted at position 0, so the active workspace
-    // must change to 1 to keep the focus on the empty workspace.
-    assert_eq!(monitors[0].active_workspace_idx, 1);
-}
-
-#[test]
 fn move_to_workspace_by_idx_does_not_leave_empty_workspaces() {
     let ops = [
         Op::AddOutput(1),
@@ -2354,89 +982,6 @@ fn empty_workspaces_dont_move_back_to_original_output() {
 }
 
 #[test]
-fn named_workspaces_dont_update_original_output_on_adding_window() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::SetWorkspaceName {
-            new_ws_name: 1,
-            ws_name: None,
-        },
-        Op::AddOutput(2),
-        Op::RemoveOutput(1),
-        Op::FocusWorkspaceUp,
-        // Adding a window updates the original output for unnamed workspaces.
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        // Connecting the previous output should move the named workspace back since its
-        // original output wasn't updated.
-        Op::AddOutput(1),
-    ];
-
-    let layout = check_ops(ops);
-    let (mon, _, ws) = layout
-        .workspaces()
-        .find(|(_, _, ws)| ws.name().is_some())
-        .unwrap();
-    assert!(ws.name().is_some()); // Sanity check.
-    let mon = mon.unwrap();
-    assert_eq!(mon.output_name(), "output1");
-}
-
-#[test]
-fn workspaces_update_original_output_on_moving_to_same_output() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::SetWorkspaceName {
-            new_ws_name: 1,
-            ws_name: None,
-        },
-        Op::AddOutput(2),
-        Op::RemoveOutput(1),
-        Op::FocusWorkspaceUp,
-        Op::MoveWorkspaceToOutput(2),
-        Op::AddOutput(1),
-    ];
-
-    let layout = check_ops(ops);
-    let (mon, _, ws) = layout
-        .workspaces()
-        .find(|(_, _, ws)| ws.name().is_some())
-        .unwrap();
-    assert!(ws.name().is_some()); // Sanity check.
-    let mon = mon.unwrap();
-    assert_eq!(mon.output_name(), "output2");
-}
-
-#[test]
-fn workspaces_update_original_output_on_moving_to_same_monitor() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::SetWorkspaceName {
-            new_ws_name: 1,
-            ws_name: None,
-        },
-        Op::AddOutput(2),
-        Op::RemoveOutput(1),
-        Op::FocusWorkspaceUp,
-        Op::MoveWorkspaceToMonitor {
-            ws_name: Some(1),
-            output_id: 2,
-        },
-        Op::AddOutput(1),
-    ];
-
-    let layout = check_ops(ops);
-    let (mon, _, ws) = layout
-        .workspaces()
-        .find(|(_, _, ws)| ws.name().is_some())
-        .unwrap();
-    assert!(ws.name().is_some()); // Sanity check.
-    let mon = mon.unwrap();
-    assert_eq!(mon.output_name(), "output2");
-}
-
-#[test]
 fn large_negative_height_change() {
     let ops = [
         Op::AddOutput(1),
@@ -2472,7 +1017,12 @@ fn large_max_size() {
     options.layout.border.off = false;
     options.layout.border.width = 1.;
 
-    check_ops_with_options(options, ops);
+    let layout = check_ops_with_options(options, ops);
+    let window = layout.windows().next().unwrap().1;
+    assert!(
+        window.0.requested_size.get().unwrap().w < i32::MAX,
+        "layout must request a finite usable width"
+    );
 }
 
 #[test]
@@ -2486,7 +1036,9 @@ fn workspace_cleanup_during_switch() {
         Op::CloseWindow(1),
     ];
 
-    check_ops(ops);
+    let layout = check_ops(ops);
+    assert_eq!(layout.windows().count(), 0);
+    assert_eq!(layout.workspaces().count(), 1);
 }
 
 #[test]
@@ -2507,7 +1059,11 @@ fn workspace_transfer_during_switch() {
         Op::AddOutput(1),
     ];
 
-    check_ops(ops);
+    let layout = check_ops(ops);
+    assert_eq!(layout.outputs().count(), 2);
+    assert_eq!(layout.windows().count(), 2);
+    assert!(layout.windows().any(|(_, window)| window.id() == &1));
+    assert!(layout.windows().any(|(_, window)| window.id() == &2));
 }
 
 #[test]
@@ -2523,7 +1079,10 @@ fn workspace_transfer_during_switch_from_last() {
         Op::AddOutput(1),
     ];
 
-    check_ops(ops);
+    let layout = check_ops(ops);
+    assert_eq!(layout.outputs().count(), 2);
+    assert_eq!(layout.windows().count(), 1);
+    assert!(layout.windows().any(|(_, window)| window.id() == &1));
 }
 
 #[test]
@@ -2535,12 +1094,15 @@ fn workspace_transfer_during_switch_gets_cleaned_up() {
         },
         Op::RemoveOutput(1),
         Op::AddOutput(2),
-        Op::MoveColumnToWorkspaceDown(true),
-        Op::MoveColumnToWorkspaceDown(true),
+        Op::MoveFocusedToWorkspaceDown(true),
+        Op::MoveFocusedToWorkspaceDown(true),
         Op::AddOutput(1),
     ];
 
-    check_ops(ops);
+    let layout = check_ops(ops);
+    assert_eq!(layout.outputs().count(), 2);
+    assert_eq!(layout.windows().count(), 1);
+    assert!(layout.windows().any(|(_, window)| window.id() == &1));
 }
 
 #[test]
@@ -2570,268 +1132,11 @@ fn move_workspace_to_output() {
     assert_eq!(monitors[0].workspaces.len(), 1);
     assert!(!monitors[0].workspaces[0].has_windows());
     assert_eq!(monitors[1].active_workspace_idx, 0);
-    assert_eq!(monitors[1].workspaces.len(), 2);
+    // Just the moved workspace. There is no trailing placeholder: that was
+    // niri's scrolling-strip affordance, and sway creates workspaces on
+    // demand instead.
+    assert_eq!(monitors[1].workspaces.len(), 1);
     assert!(monitors[1].workspaces[0].has_windows());
-}
-
-fn ws_window_ids(mon: &Monitor<TestWindow>) -> Vec<Vec<usize>> {
-    mon.workspaces
-        .iter()
-        .map(|ws| ws.windows().map(|win| *win.id()).collect())
-        .collect()
-}
-
-// Leaves workspaces [[1, 2], [3], []] with window 2 focused.
-fn set_up_for_new_workspace() -> Vec<Op> {
-    vec![
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::AddWindow {
-            params: TestWindowParams::new(3),
-        },
-        Op::MoveWindowToWorkspaceDown(false),
-        Op::AddWindow {
-            params: TestWindowParams::new(2),
-        },
-    ]
-}
-
-#[test]
-fn move_window_to_new_workspace_below_and_above() {
-    for (below, focus, expected, active) in [
-        (true, true, [[1], [2], [3]], 1),
-        (true, false, [[1], [2], [3]], 0),
-        (false, true, [[2], [1], [3]], 0),
-        (false, false, [[2], [1], [3]], 1),
-    ] {
-        let mut ops = set_up_for_new_workspace();
-        ops.push(Op::MoveWindowToNewWorkspace {
-            ws_name: None,
-            ws_idx: None,
-            below,
-            focus,
-        });
-        ops.push(Op::CompleteAnimations);
-        let layout = check_ops(ops);
-
-        let mon = layout.active_monitor_ref().unwrap();
-        let expected = expected.map(Vec::from).into_iter().chain([vec![]]);
-        assert_eq!(ws_window_ids(mon), Vec::from_iter(expected));
-        assert_eq!(mon.active_workspace_idx, active);
-        if focus {
-            assert_eq!(layout.focus().unwrap().id(), &2);
-        }
-    }
-}
-
-#[test]
-fn move_window_to_new_workspace_below_reference() {
-    let mut ops = set_up_for_new_workspace();
-    ops.push(Op::MoveWindowToNewWorkspace {
-        ws_name: None,
-        ws_idx: Some(1),
-        below: true,
-        focus: true,
-    });
-    let layout = check_ops(ops);
-
-    let mon = layout.active_monitor_ref().unwrap();
-    assert_eq!(ws_window_ids(mon), [vec![1], vec![3], vec![2], vec![]]);
-    assert_eq!(mon.active_workspace_idx, 2);
-}
-
-#[test]
-fn move_window_to_new_workspace_on_other_output() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddOutput(2),
-        Op::FocusOutput(2),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::SetWorkspaceName {
-            new_ws_name: 1,
-            ws_name: None,
-        },
-        Op::FocusOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(2),
-        },
-        Op::MoveWindowToNewWorkspace {
-            ws_name: Some(1),
-            ws_idx: None,
-            below: false,
-            focus: true,
-        },
-        Op::CompleteAnimations,
-    ];
-    let layout = check_ops(ops);
-
-    let mon = layout.active_monitor_ref().unwrap();
-    assert_eq!(mon.output_name(), "output2");
-    assert_eq!(ws_window_ids(mon), [vec![2], vec![1], vec![]]);
-    assert_eq!(mon.active_workspace_idx, 0);
-    assert_eq!(mon.workspaces[1].name(), Some(&String::from("ws1")));
-}
-
-#[test]
-fn move_window_to_new_workspace_with_empty_workspace_above_first() {
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    // Above the first workspace, and above the top empty workspace which gets reused.
-    for ws_idx in [None, Some(0)] {
-        let ops = [
-            Op::AddOutput(1),
-            Op::AddWindow {
-                params: TestWindowParams::new(1),
-            },
-            Op::AddWindow {
-                params: TestWindowParams::new(2),
-            },
-            Op::MoveWindowToNewWorkspace {
-                ws_name: None,
-                ws_idx,
-                below: false,
-                focus: true,
-            },
-            Op::CompleteAnimations,
-        ];
-        let layout = check_ops_with_options(options.clone(), ops);
-
-        let mon = layout.active_monitor_ref().unwrap();
-        assert_eq!(ws_window_ids(mon), [vec![], vec![2], vec![1], vec![]]);
-        assert_eq!(mon.active_workspace_idx, 1);
-    }
-}
-
-#[test]
-fn move_column_to_new_workspace_below_and_above() {
-    for (below, focus, expected, active) in [
-        (true, true, [vec![1], vec![2, 3]], 1),
-        (true, false, [vec![1], vec![2, 3]], 0),
-        (false, true, [vec![2, 3], vec![1]], 0),
-        (false, false, [vec![2, 3], vec![1]], 1),
-    ] {
-        // Window 1 in its own column, windows 2 and 3 in one column, window 3 focused.
-        let ops = [
-            Op::AddOutput(1),
-            Op::AddWindow {
-                params: TestWindowParams::new(1),
-            },
-            Op::AddWindow {
-                params: TestWindowParams::new(2),
-            },
-            Op::AddWindow {
-                params: TestWindowParams::new(3),
-            },
-            Op::ConsumeOrExpelWindowLeft { id: None },
-            Op::MoveColumnToNewWorkspace {
-                ws_name: None,
-                ws_idx: None,
-                below,
-                focus,
-            },
-            Op::CompleteAnimations,
-        ];
-        let layout = check_ops(ops);
-
-        let mon = layout.active_monitor_ref().unwrap();
-        let expected = expected.into_iter().chain([vec![]]);
-        assert_eq!(ws_window_ids(mon), Vec::from_iter(expected));
-        assert_eq!(mon.active_workspace_idx, active);
-
-        let column_ws = if below { 1 } else { 0 };
-        assert_eq!(mon.workspaces[column_ws].scrolling().columns().count(), 1);
-        if focus {
-            assert_eq!(layout.focus().unwrap().id(), &3);
-        }
-    }
-}
-
-#[test]
-fn open_right_of_on_different_workspace() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::FocusWorkspaceDown,
-        Op::AddWindow {
-            params: TestWindowParams::new(2),
-        },
-        Op::AddWindowNextTo {
-            params: TestWindowParams::new(3),
-            next_to_id: 1,
-        },
-    ];
-
-    let layout = check_ops(ops);
-
-    let MonitorSet::Normal { monitors, .. } = layout.monitor_set else {
-        unreachable!()
-    };
-
-    let mon = monitors.into_iter().next().unwrap();
-    assert_eq!(
-        mon.active_workspace_idx, 1,
-        "the second workspace must remain active"
-    );
-    assert_eq!(
-        mon.workspaces[0].scrolling().active_column_idx(),
-        1,
-        "the new window must become active"
-    );
-}
-
-#[test]
-// empty_workspace_above_first = true
-fn open_right_of_on_different_workspace_ewaf() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::FocusWorkspaceDown,
-        Op::AddWindow {
-            params: TestWindowParams::new(2),
-        },
-        Op::AddWindowNextTo {
-            params: TestWindowParams::new(3),
-            next_to_id: 1,
-        },
-    ];
-
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let layout = check_ops_with_options(options, ops);
-
-    let MonitorSet::Normal { monitors, .. } = layout.monitor_set else {
-        unreachable!()
-    };
-
-    let mon = monitors.into_iter().next().unwrap();
-    assert_eq!(
-        mon.active_workspace_idx, 2,
-        "the second workspace must remain active"
-    );
-    assert_eq!(
-        mon.workspaces[1].scrolling().active_column_idx(),
-        1,
-        "the new window must become active"
-    );
 }
 
 #[test]
@@ -2840,12 +1145,12 @@ fn removing_all_outputs_preserves_empty_named_workspaces() {
         Op::AddOutput(1),
         Op::AddNamedWorkspace {
             ws_name: 1,
-            output_names: vec![],
+            output_name: None,
             layout_config: None,
         },
         Op::AddNamedWorkspace {
             ws_name: 2,
-            output_names: vec![],
+            output_name: None,
             layout_config: None,
         },
         Op::RemoveOutput(1),
@@ -2898,7 +1203,7 @@ fn preset_height_change_removes_preset() {
         Op::AddWindow {
             params: TestWindowParams::new(2),
         },
-        Op::ConsumeOrExpelWindowLeft { id: None },
+        Op::NestOrUnnestWindowLeft { id: None },
         Op::SwitchPresetWindowHeight { id: None },
         Op::SwitchPresetWindowHeight { id: None },
     ];
@@ -2924,11 +1229,11 @@ fn set_window_height_recomputes_to_auto() {
         Op::AddWindow {
             params: TestWindowParams::new(1),
         },
-        Op::ConsumeOrExpelWindowLeft { id: None },
+        Op::NestOrUnnestWindowLeft { id: None },
         Op::AddWindow {
             params: TestWindowParams::new(2),
         },
-        Op::ConsumeOrExpelWindowLeft { id: None },
+        Op::NestOrUnnestWindowLeft { id: None },
         Op::SetWindowHeight {
             id: None,
             change: SizeChange::SetFixed(100),
@@ -2953,11 +1258,11 @@ fn one_window_in_column_becomes_weight_1() {
         Op::AddWindow {
             params: TestWindowParams::new(1),
         },
-        Op::ConsumeOrExpelWindowLeft { id: None },
+        Op::NestOrUnnestWindowLeft { id: None },
         Op::AddWindow {
             params: TestWindowParams::new(2),
         },
-        Op::ConsumeOrExpelWindowLeft { id: None },
+        Op::NestOrUnnestWindowLeft { id: None },
         Op::SetWindowHeight {
             id: None,
             change: SizeChange::SetFixed(100),
@@ -2990,12 +1295,12 @@ fn fixed_height_takes_max_non_auto_into_account() {
         Op::AddWindow {
             params: TestWindowParams::new(1),
         },
-        Op::ConsumeOrExpelWindowLeft { id: None },
+        Op::NestOrUnnestWindowLeft { id: None },
     ];
 
     let options = Options {
-        layout: niri_config::Layout {
-            border: niri_config::Border {
+        layout: swayward_config::Layout {
+            border: swayward_config::Border {
                 off: false,
                 width: 4.,
                 ..Default::default()
@@ -3056,41 +1361,6 @@ fn interactive_move_onto_empty_output() {
 }
 
 #[test]
-fn interactive_move_onto_empty_output_ewaf() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::InteractiveMoveBegin {
-            window: 0,
-            output_idx: 1,
-            px: 0.,
-            py: 0.,
-        },
-        Op::AddOutput(2),
-        Op::InteractiveMoveUpdate {
-            window: 0,
-            dx: 1000.,
-            dy: 0.,
-            output_idx: 2,
-            px: 0.,
-            py: 0.,
-        },
-        Op::InteractiveMoveEnd { window: 0 },
-    ];
-
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    check_ops_with_options(options, ops);
-}
-
-#[test]
 fn interactive_move_onto_last_workspace() {
     let ops = [
         Op::AddOutput(1),
@@ -3144,20 +1414,26 @@ fn interactive_move_onto_first_empty_workspace() {
         Op::AdvanceAnimations { msec_delta: 1000 },
         Op::InteractiveMoveEnd { window: 1 },
     ];
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    check_ops_with_options(options, ops);
+    check_ops(ops);
 }
 
 #[test]
 fn output_active_workspace_is_preserved() {
+    // Two workspaces need two names now: without niri's trailing placeholder,
+    // `workspace next` on a single workspace has nowhere to go.
     let ops = [
         Op::AddOutput(1),
+        Op::AddNamedWorkspace {
+            ws_name: 1,
+            output_name: Some(1),
+            layout_config: None,
+        },
+        Op::AddNamedWorkspace {
+            ws_name: 2,
+            output_name: Some(1),
+            layout_config: None,
+        },
+        Op::FocusWorkspace(0),
         Op::AddWindow {
             params: TestWindowParams::new(1),
         },
@@ -3183,6 +1459,17 @@ fn output_active_workspace_is_preserved_with_other_outputs() {
     let ops = [
         Op::AddOutput(1),
         Op::AddOutput(2),
+        Op::AddNamedWorkspace {
+            ws_name: 1,
+            output_name: Some(1),
+            layout_config: None,
+        },
+        Op::AddNamedWorkspace {
+            ws_name: 2,
+            output_name: Some(1),
+            layout_config: None,
+        },
+        Op::FocusWorkspace(0),
         Op::AddWindow {
             params: TestWindowParams::new(1),
         },
@@ -3208,7 +1495,7 @@ fn named_workspace_to_output() {
     let ops = [
         Op::AddNamedWorkspace {
             ws_name: 1,
-            output_names: vec![],
+            output_name: None,
             layout_config: None,
         },
         Op::AddOutput(1),
@@ -3216,50 +1503,6 @@ fn named_workspace_to_output() {
         Op::FocusWorkspaceUp,
     ];
     check_ops(ops);
-}
-
-#[test]
-// empty_workspace_above_first = true
-fn named_workspace_to_output_ewaf() {
-    let ops = [
-        Op::AddNamedWorkspace {
-            ws_name: 1,
-            output_names: vec![2],
-            layout_config: None,
-        },
-        Op::AddOutput(1),
-        Op::AddOutput(2),
-    ];
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    check_ops_with_options(options, ops);
-}
-
-#[test]
-fn move_window_to_empty_workspace_above_first() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::MoveWorkspaceUp,
-        Op::MoveWorkspaceDown,
-        Op::FocusWorkspaceUp,
-        Op::MoveWorkspaceDown,
-    ];
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    check_ops_with_options(options, ops);
 }
 
 #[test]
@@ -3272,33 +1515,7 @@ fn move_window_to_different_output() {
         Op::AddOutput(2),
         Op::MoveWorkspaceToOutput(2),
     ];
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    check_ops_with_options(options, ops);
-}
-
-#[test]
-fn close_window_empty_ws_above_first() {
-    let ops = [
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::AddOutput(1),
-        Op::CloseWindow(1),
-    ];
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    check_ops_with_options(options, ops);
+    check_ops(ops);
 }
 
 #[test]
@@ -3311,55 +1528,7 @@ fn add_and_remove_output() {
         },
         Op::RemoveOutput(2),
     ];
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    check_ops_with_options(options, ops);
-}
-
-#[test]
-fn switch_ewaf_on() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    layout.update_options(Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    layout.verify_invariants();
-}
-
-#[test]
-fn switch_ewaf_off() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-    ];
-
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut layout = check_ops_with_options(options, ops);
-    layout.update_options(Options::default());
-    layout.verify_invariants();
+    check_ops(ops);
 }
 
 #[test]
@@ -3458,9 +1627,9 @@ fn interactive_move_from_workspace_with_layout_config() {
     let ops = [
         Op::AddNamedWorkspace {
             ws_name: 1,
-            output_names: vec![2],
-            layout_config: Some(Box::new(niri_config::LayoutPart {
-                border: Some(niri_config::BorderRule {
+            output_name: Some(2),
+            layout_config: Some(Box::new(swayward_config::LayoutPart {
+                border: Some(swayward_config::BorderRule {
                     on: true,
                     ..Default::default()
                 }),
@@ -3520,7 +1689,7 @@ fn set_width_fixed_negative() {
             params: TestWindowParams::new(3),
         },
         Op::ToggleWindowFloating { id: Some(3) },
-        Op::SetColumnWidth(SizeChange::SetFixed(-100)),
+        Op::SetFocusedWidth(SizeChange::SetFixed(-100)),
     ];
     check_ops(ops);
 }
@@ -3722,26 +1891,6 @@ fn set_first_workspace_name() {
 }
 
 #[test]
-fn set_first_workspace_name_ewaf() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::SetWorkspaceName {
-            new_ws_name: 0,
-            ws_name: None,
-        },
-    ];
-
-    let options = Options {
-        layout: niri_config::Layout {
-            empty_workspace_above_first: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    check_ops_with_options(options, ops);
-}
-
-#[test]
 fn set_last_workspace_name() {
     let ops = [
         Op::AddOutput(0),
@@ -3766,6 +1915,12 @@ fn move_workspace_to_same_monitor_doesnt_reorder() {
             new_ws_name: 0,
             ws_name: None,
         },
+        Op::AddNamedWorkspace {
+            ws_name: 1,
+            output_name: Some(0),
+            layout_config: None,
+        },
+        Op::FocusWorkspace(0),
         Op::AddWindow {
             params: TestWindowParams::new(0),
         },
@@ -3787,7 +1942,7 @@ fn move_workspace_to_same_monitor_doesnt_reorder() {
         .workspaces()
         .map(|(_, _, ws)| ws.windows().count())
         .collect();
-    assert_eq!(counts, &[1, 2, 0]);
+    assert_eq!(counts, &[1, 2]);
 }
 
 #[test]
@@ -3803,9 +1958,9 @@ fn removing_window_above_preserves_focused_window() {
         Op::AddWindow {
             params: TestWindowParams::new(2),
         },
-        Op::FocusColumnFirst,
-        Op::ConsumeWindowIntoColumn,
-        Op::ConsumeWindowIntoColumn,
+        Op::FocusFirstRootChild,
+        Op::NestFocusedWindow,
+        Op::NestFocusedWindow,
         Op::FocusWindowDown,
         Op::CloseWindow(0),
     ];
@@ -3813,652 +1968,6 @@ fn removing_window_above_preserves_focused_window() {
     let layout = check_ops(ops);
     let win = layout.focus().unwrap();
     assert_eq!(win.0.id, 1);
-}
-
-#[test]
-fn preset_column_width_fixed_correct_with_border() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SwitchPresetColumnWidth,
-    ];
-
-    let options = Options {
-        layout: niri_config::Layout {
-            preset_column_widths: vec![PresetSize::Fixed(500)],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut layout = check_ops_with_options(options, ops);
-
-    let win = layout.windows().next().unwrap().1;
-    assert_eq!(win.requested_size().unwrap().w, 500);
-
-    // Add border.
-    let options = Options {
-        layout: niri_config::Layout {
-            preset_column_widths: vec![PresetSize::Fixed(500)],
-            border: niri_config::Border {
-                off: false,
-                width: 5.,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    layout.update_options(options);
-
-    // With border, the window gets less size.
-    let win = layout.windows().next().unwrap().1;
-    assert_eq!(win.requested_size().unwrap().w, 490);
-
-    // However, preset fixed width will still work correctly.
-    layout.toggle_width(true);
-    let win = layout.windows().next().unwrap().1;
-    assert_eq!(win.requested_size().unwrap().w, 500);
-}
-
-#[test]
-fn preset_column_width_reset_after_set_width() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SwitchPresetColumnWidth,
-        Op::SetWindowWidth {
-            id: None,
-            change: SizeChange::AdjustFixed(-10),
-        },
-        Op::SwitchPresetColumnWidth,
-    ];
-
-    let options = Options {
-        layout: niri_config::Layout {
-            default_column_width: None,
-            preset_column_widths: vec![PresetSize::Fixed(500), PresetSize::Fixed(1000)],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let layout = check_ops_with_options(options, ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_eq!(win.requested_size().unwrap().w, 500);
-}
-
-#[test]
-fn preset_column_width_matches_for_new_window() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams {
-                // The max size is smaller than our 0.5 default proportion.
-                min_max_size: (Size::default(), Size::new(100, 100)),
-                ..TestWindowParams::new(0)
-            },
-        },
-        Op::SwitchPresetColumnWidth,
-    ];
-
-    let options = Options {
-        layout: niri_config::Layout {
-            default_column_width: Some(PresetSize::Proportion(0.5)),
-            preset_column_widths: vec![PresetSize::Proportion(0.5), PresetSize::Proportion(0.75)],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut layout = check_ops_with_options(options, ops);
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_eq!(removed.width, ColumnWidth::Proportion(0.75));
-}
-
-#[test]
-fn updating_config_doesnt_change_proportional_width() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
-        Op::UpdateConfig {
-            layout_config: Box::new(niri_config::LayoutPart {
-                // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
-                border: Some(niri_config::BorderRule {
-                    on: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_eq!(removed.width, ColumnWidth::Proportion(0.5));
-
-    let win = removed.tile.window();
-    assert_eq!(win.requested_size().unwrap().w, 482);
-}
-
-#[test]
-fn change_output_scale_with_proportional_width() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"616");
-
-    check_ops_on_layout(&mut layout, [Op::SetOutputScale { id: 0, scale: 2. }]);
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Proportion(0.5)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"296");
-}
-
-#[test]
-fn move_column_proportional_to_workspace_with_different_area() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
-        Op::AddNamedWorkspace {
-            ws_name: 1,
-            output_names: Vec::new(),
-            layout_config: Some(Box::new(niri_config::LayoutPart {
-                // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
-                border: Some(niri_config::BorderRule {
-                    on: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"616");
-
-    // The named workspace is above.
-    check_ops_on_layout(&mut layout, [Op::MoveColumnToWorkspaceUp(true)]);
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Proportion(0.5)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"482");
-}
-
-#[test]
-fn move_window_proportional_to_workspace_with_different_area() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
-        Op::AddNamedWorkspace {
-            ws_name: 1,
-            output_names: Vec::new(),
-            layout_config: Some(Box::new(niri_config::LayoutPart {
-                // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
-                border: Some(niri_config::BorderRule {
-                    on: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"616");
-
-    // The named workspace is above.
-    check_ops_on_layout(&mut layout, [Op::MoveWindowToWorkspaceUp(true)]);
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Proportion(0.5)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"482");
-}
-
-#[test]
-fn move_column_fixed_to_workspace_with_different_area() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetFixed(200)),
-        Op::AddNamedWorkspace {
-            ws_name: 1,
-            output_names: Vec::new(),
-            layout_config: Some(Box::new(niri_config::LayoutPart {
-                // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
-                border: Some(niri_config::BorderRule {
-                    on: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"200");
-
-    // The named workspace is above.
-    check_ops_on_layout(&mut layout, [Op::MoveColumnToWorkspaceUp(true)]);
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Fixed(200.0)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"192");
-}
-
-#[test]
-fn move_window_fixed_to_workspace_with_different_area() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetFixed(200)),
-        Op::AddNamedWorkspace {
-            ws_name: 1,
-            output_names: Vec::new(),
-            layout_config: Some(Box::new(niri_config::LayoutPart {
-                // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
-                border: Some(niri_config::BorderRule {
-                    on: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"200");
-
-    // The named workspace is above.
-    check_ops_on_layout(&mut layout, [Op::MoveWindowToWorkspaceUp(true)]);
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Fixed(200.0)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"192");
-}
-
-#[test]
-fn move_column_proportional_to_output_with_different_size() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
-        Op::AddScaledOutput {
-            id: 1,
-            scale: 2.,
-            layout_config: None,
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"616");
-
-    check_ops_on_layout(
-        &mut layout,
-        [Op::MoveColumnToOutput {
-            output_id: 1,
-            target_ws_idx: None,
-            activate: true,
-        }],
-    );
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Proportion(0.5)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"296");
-}
-
-#[test]
-fn move_window_proportional_to_output_with_different_size() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
-        Op::AddScaledOutput {
-            id: 1,
-            scale: 2.,
-            layout_config: None,
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"616");
-
-    check_ops_on_layout(
-        &mut layout,
-        [Op::MoveWindowToOutput {
-            window_id: None,
-            output_id: 1,
-            target_ws_idx: None,
-        }],
-    );
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Proportion(0.5)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"296");
-}
-
-#[test]
-fn interactive_move_window_proportional_to_output_with_different_size() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
-        Op::AddScaledOutput {
-            id: 1,
-            scale: 2.,
-            layout_config: None,
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"616");
-
-    check_ops_on_layout(
-        &mut layout,
-        [
-            Op::InteractiveMoveBegin {
-                window: 0,
-                output_idx: 0,
-                px: 0.,
-                py: 0.,
-            },
-            Op::InteractiveMoveUpdate {
-                window: 0,
-                dx: 2000.,
-                dy: 0.,
-                output_idx: 1,
-                px: 0.,
-                py: 0.,
-            },
-            Op::InteractiveMoveEnd { window: 0 },
-        ],
-    );
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Proportion(0.5)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"296");
-}
-
-#[test]
-fn move_column_fixed_to_output_with_different_size() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetFixed(200)),
-        Op::AddScaledOutput {
-            id: 1,
-            scale: 2.,
-            layout_config: None,
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"200");
-
-    check_ops_on_layout(
-        &mut layout,
-        [Op::MoveColumnToOutput {
-            output_id: 1,
-            target_ws_idx: None,
-            activate: true,
-        }],
-    );
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Fixed(200.0)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"200");
-}
-
-#[test]
-fn move_window_fixed_to_output_with_different_size() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetFixed(200)),
-        Op::AddScaledOutput {
-            id: 1,
-            scale: 2.,
-            layout_config: None,
-        },
-    ];
-
-    let mut layout = check_ops(ops);
-    let win = layout.windows().next().unwrap().1;
-    assert_snapshot!(win.requested_size().unwrap().w, @"200");
-
-    check_ops_on_layout(
-        &mut layout,
-        [Op::MoveWindowToOutput {
-            window_id: None,
-            output_id: 1,
-            target_ws_idx: None,
-        }],
-    );
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Fixed(200.0)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"200");
-}
-
-#[test]
-fn move_workspace_to_output_with_different_size() {
-    let ops = [
-        Op::AddOutput(0),
-        Op::AddWindow {
-            params: TestWindowParams::new(0),
-        },
-        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::SetColumnWidth(SizeChange::SetFixed(200)),
-    ];
-
-    let mut layout = check_ops(ops);
-    {
-        let mut windows = layout.windows();
-        let win = windows.next().unwrap().1;
-        assert_snapshot!(win.requested_size().unwrap().w, @"616");
-        let win = windows.next().unwrap().1;
-        assert_snapshot!(win.requested_size().unwrap().w, @"200");
-    }
-
-    check_ops_on_layout(
-        &mut layout,
-        [
-            Op::AddScaledOutput {
-                id: 1,
-                scale: 2.,
-                layout_config: None,
-            },
-            Op::MoveWorkspaceToOutput(1),
-        ],
-    );
-
-    let removed = layout.remove_window(&0, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Proportion(0.5)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"296");
-
-    let removed = layout.remove_window(&1, Transaction::new()).unwrap();
-    assert_compact_debug_snapshot!(removed.width, @"Fixed(200.0)");
-
-    let win = removed.tile.window();
-    assert_snapshot!(win.requested_size().unwrap().w, @"200");
-}
-
-#[test]
-fn move_column_to_workspace_unfocused_with_multiple_monitors() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::SetWorkspaceName {
-            new_ws_name: 101,
-            ws_name: None,
-        },
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::FocusWorkspaceDown,
-        Op::SetWorkspaceName {
-            new_ws_name: 102,
-            ws_name: None,
-        },
-        Op::AddWindow {
-            params: TestWindowParams::new(2),
-        },
-        Op::AddOutput(2),
-        Op::FocusOutput(2),
-        Op::SetWorkspaceName {
-            new_ws_name: 201,
-            ws_name: None,
-        },
-        Op::AddWindow {
-            params: TestWindowParams::new(3),
-        },
-        Op::AddWindow {
-            params: TestWindowParams::new(4),
-        },
-        Op::MoveColumnToOutput {
-            output_id: 1,
-            target_ws_idx: Some(0),
-            activate: false,
-        },
-        Op::FocusOutput(1),
-    ];
-
-    let layout = check_ops(ops);
-
-    assert_eq!(layout.active_workspace().unwrap().name().unwrap(), "ws102");
-
-    for (mon, win) in layout.windows() {
-        let mon = mon.unwrap();
-        let ws = mon
-            .workspaces
-            .iter()
-            .find(|w| w.has_window(win.id()))
-            .unwrap();
-
-        assert_eq!(
-            ws.name().unwrap(),
-            match win.id() {
-                1 | 4 => "ws101",
-                2 => "ws102",
-                3 => "ws201",
-                _ => unreachable!(),
-            }
-        );
-    }
-}
-
-#[test]
-fn move_column_to_workspace_down_focus_false_on_floating_window() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::AddWindow {
-            params: TestWindowParams::new(2),
-        },
-        Op::ToggleWindowFloating { id: None },
-        Op::MoveColumnToWorkspaceDown(false),
-    ];
-
-    let layout = check_ops(ops);
-
-    let MonitorSet::Normal { monitors, .. } = layout.monitor_set else {
-        unreachable!()
-    };
-
-    assert_eq!(monitors[0].active_workspace_idx, 0);
-}
-
-#[test]
-fn move_column_to_workspace_focus_false_on_floating_window() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::AddWindow {
-            params: TestWindowParams::new(2),
-        },
-        Op::ToggleWindowFloating { id: None },
-        Op::MoveColumnToWorkspace(1, false),
-    ];
-
-    let layout = check_ops(ops);
-
-    let MonitorSet::Normal { monitors, .. } = layout.monitor_set else {
-        unreachable!()
-    };
-
-    assert_eq!(monitors[0].active_workspace_idx, 0);
 }
 
 #[test]
@@ -4479,7 +1988,7 @@ fn restore_to_floating_persists_across_fullscreen_maximize() {
     let mut layout = check_ops(ops);
 
     // Unfullscreening should return the window to the maximized state.
-    let scrolling = layout.active_workspace().unwrap().scrolling();
+    let scrolling = layout.active_workspace().unwrap().tiling();
     assert!(scrolling.tiles().next().is_some());
 
     let ops = [
@@ -4489,7 +1998,7 @@ fn restore_to_floating_persists_across_fullscreen_maximize() {
     check_ops_on_layout(&mut layout, ops);
 
     // Unmaximize should return the window back to floating.
-    let scrolling = layout.active_workspace().unwrap().scrolling();
+    let scrolling = layout.active_workspace().unwrap().tiling();
     assert!(scrolling.tiles().next().is_none());
 }
 
@@ -4511,7 +2020,7 @@ fn unmaximize_during_fullscreen_does_not_float() {
     let mut layout = check_ops(ops);
 
     // Unmaximize shouldn't have changed the window state since it's fullscreen.
-    let scrolling = layout.active_workspace().unwrap().scrolling();
+    let scrolling = layout.active_workspace().unwrap().tiling();
     assert!(scrolling.tiles().next().is_some());
 
     let ops = [
@@ -4521,53 +2030,8 @@ fn unmaximize_during_fullscreen_does_not_float() {
     check_ops_on_layout(&mut layout, ops);
 
     // Unfullscreen should return the window back to floating.
-    let scrolling = layout.active_workspace().unwrap().scrolling();
+    let scrolling = layout.active_workspace().unwrap().tiling();
     assert!(scrolling.tiles().next().is_none());
-}
-
-#[test]
-fn move_column_to_workspace_maximize_and_fullscreen() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::MaximizeWindowToEdges { id: None },
-        Op::FullscreenWindow(1),
-        Op::MoveColumnToWorkspaceDown(true),
-        Op::FullscreenWindow(1),
-    ];
-
-    let layout = check_ops(ops);
-    let (_, win) = layout.windows().next().unwrap();
-
-    // Unfullscreening should return to maximized because the window was maximized before.
-    assert_eq!(win.pending_sizing_mode(), SizingMode::Maximized);
-}
-
-#[test]
-fn move_window_to_workspace_maximize_and_fullscreen() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::MaximizeWindowToEdges { id: None },
-        Op::FullscreenWindow(1),
-        Op::MoveWindowToWorkspaceDown(true),
-        Op::FullscreenWindow(1),
-    ];
-
-    let layout = check_ops(ops);
-    let (_, win) = layout.windows().next().unwrap();
-
-    // Unfullscreening should return to maximized because the window was maximized before.
-    //
-    // FIXME: it currently doesn't because windows themselves can only be either fullscreen or
-    // maximized. So when a window is fullscreen, whether it is also maximized or not is stored in
-    // the column. MoveWindowToWorkspace removes the window from the column and this information is
-    // forgotten.
-    assert_eq!(win.pending_sizing_mode(), SizingMode::Normal);
 }
 
 #[test]
@@ -4577,7 +2041,7 @@ fn tabs_with_different_border() {
         Op::AddWindow {
             params: TestWindowParams {
                 rules: Some(ResolvedWindowRules {
-                    border: niri_config::BorderRule {
+                    border: swayward_config::BorderRule {
                         on: true,
                         ..Default::default()
                     },
@@ -4587,15 +2051,15 @@ fn tabs_with_different_border() {
             },
         },
         Op::SwitchPresetWindowHeight { id: None },
-        Op::ToggleColumnTabbedDisplay,
+        Op::ToggleFocusedTabbedDisplay,
         Op::AddWindow {
             params: TestWindowParams::new(3),
         },
-        Op::ConsumeOrExpelWindowLeft { id: None },
+        Op::NestOrUnnestWindowLeft { id: None },
     ];
 
     let options = Options {
-        layout: niri_config::Layout {
+        layout: swayward_config::Layout {
             struts: Struts {
                 left: FloatOrInt(0.),
                 right: FloatOrInt(0.),
@@ -4619,19 +2083,19 @@ fn expel_pending_left_from_fullscreen_tabbed_column() {
         Op::FullscreenWindow(1),
         Op::Communicate(1),
         // 1 is now fullscreen, view_offset_to_restore is set.
-        Op::ToggleColumnTabbedDisplay,
+        Op::ToggleFocusedTabbedDisplay,
         Op::AddWindow {
             params: TestWindowParams::new(2),
         },
-        Op::ConsumeOrExpelWindowLeft { id: Some(2) },
+        Op::NestOrUnnestWindowLeft { id: Some(2) },
         // 2 is consumed into a fullscreen column, fullscreen is requested but not applied.
         //
         // Now, get it back out while keeping it focused.
         //
         // Importantly, we expel it *left*, which results in adding a new column with the exact
-        // same active_column_idx.
+        // same active root-child index.
         Op::FocusWindow(2),
-        Op::ConsumeOrExpelWindowLeft { id: None },
+        Op::NestOrUnnestWindowLeft { id: None },
     ];
 
     check_ops(ops);
@@ -4670,66 +2134,6 @@ fn workspace_render_geo_at_fractional_scale() {
         "active workspace must be at y = 0 exactly, \
          otherwise a pointer against the screen edge at y = 0 won't hit it"
     );
-}
-
-#[test]
-fn move_window_without_focus_during_tabbed_anim() {
-    let ops = [
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams::new(1),
-        },
-        Op::AddWindow {
-            params: TestWindowParams::new(2),
-        },
-        Op::ConsumeOrExpelWindowLeft { id: None },
-        Op::ToggleColumnTabbedDisplay,
-        Op::MoveWindowUp(false),
-    ];
-
-    check_ops(ops);
-}
-
-#[test]
-fn swap_without_focus_keeps_wide_window_in_view() {
-    let layout = check_ops([
-        Op::AddOutput(1),
-        Op::AddWindow {
-            params: TestWindowParams {
-                bbox: Rectangle::from_size(Size::from((1000, 200))),
-                ..TestWindowParams::new(1)
-            },
-        },
-        // Two small windows in a column.
-        Op::AddWindow {
-            params: TestWindowParams::new(2),
-        },
-        Op::AddWindow {
-            params: TestWindowParams::new(3),
-        },
-        Op::ConsumeOrExpelWindowLeft { id: None },
-        Op::CompleteAnimations,
-        // Swap with the big window.
-        Op::SwapWindowInDirection {
-            direction: ScrollDirection::Left,
-            focus: false,
-        },
-        // Don't communicate so the window remains wide for now.
-        Op::CompleteAnimations,
-    ]);
-
-    let ws = layout.active_workspace().unwrap();
-    assert_eq!(ws.active_window().unwrap().id(), &1);
-
-    let (tile, pos, _) = ws
-        .tiles_with_render_positions()
-        .find(|(tile, _, _)| tile.window().id() == &1)
-        .unwrap();
-
-    assert_snapshot!(ws.view_size().w, @"1280");
-    // These need to end up between 0 and view width.
-    assert_snapshot!(pos.x, @"264");
-    assert_snapshot!(pos.x + tile.animated_tile_size().w, @"1264");
 }
 
 fn parent_id_causes_loop(layout: &Layout<TestWindow>, id: usize, mut parent_id: usize) -> bool {
@@ -4793,14 +2197,6 @@ fn arbitrary_struts() -> impl Strategy<Value = Struts> {
         })
 }
 
-fn arbitrary_center_focused_column() -> impl Strategy<Value = CenterFocusedColumn> {
-    prop_oneof![
-        Just(CenterFocusedColumn::Never),
-        Just(CenterFocusedColumn::OnOverflow),
-        Just(CenterFocusedColumn::Always),
-    ]
-}
-
 fn arbitrary_tab_indicator_position() -> impl Strategy<Value = TabIndicatorPosition> {
     prop_oneof![
         Just(TabIndicatorPosition::Left),
@@ -4814,8 +2210,8 @@ prop_compose! {
     fn arbitrary_focus_ring()(
         off in any::<bool>(),
         width in prop::option::of(arbitrary_spacing().prop_map(FloatOrInt)),
-    ) -> niri_config::BorderRule {
-        niri_config::BorderRule {
+    ) -> swayward_config::BorderRule {
+        swayward_config::BorderRule {
             off,
             on: !off,
             width,
@@ -4828,8 +2224,8 @@ prop_compose! {
     fn arbitrary_border()(
         off in any::<bool>(),
         width in prop::option::of(arbitrary_spacing().prop_map(FloatOrInt)),
-    ) -> niri_config::BorderRule {
-        niri_config::BorderRule {
+    ) -> swayward_config::BorderRule {
+        swayward_config::BorderRule {
             off,
             on: !off,
             width,
@@ -4842,8 +2238,8 @@ prop_compose! {
     fn arbitrary_shadow()(
         off in any::<bool>(),
         softness in prop::option::of(arbitrary_spacing().prop_map(FloatOrInt)),
-    ) -> niri_config::ShadowRule {
-        niri_config::ShadowRule {
+    ) -> swayward_config::ShadowRule {
+        swayward_config::ShadowRule {
             off,
             on: !off,
             softness,
@@ -4862,8 +2258,8 @@ prop_compose! {
         length in prop::option::of((0f64..2f64)
             .prop_map(|x| TabIndicatorLength { total_proportion: Some(x) })),
         position in prop::option::of(arbitrary_tab_indicator_position()),
-    ) -> niri_config::TabIndicatorPart {
-        niri_config::TabIndicatorPart {
+    ) -> swayward_config::TabIndicatorPart {
+        swayward_config::TabIndicatorPart {
             off,
             on: !off,
             hide_when_single_tab,
@@ -4885,16 +2281,12 @@ prop_compose! {
         border in prop::option::of(arbitrary_border()),
         shadow in prop::option::of(arbitrary_shadow()),
         tab_indicator in prop::option::of(arbitrary_tab_indicator()),
-        center_focused_column in prop::option::of(arbitrary_center_focused_column()),
-        always_center_single_column in prop::option::of(any::<bool>().prop_map(Flag)),
-        empty_workspace_above_first in prop::option::of(any::<bool>().prop_map(Flag)),
-    ) -> niri_config::LayoutPart {
-        niri_config::LayoutPart {
+        default_orientation in prop::option::of(arbitrary_default_orientation()),
+    ) -> swayward_config::LayoutPart {
+        swayward_config::LayoutPart {
             gaps,
             struts,
-            center_focused_column,
-            always_center_single_column,
-            empty_workspace_above_first,
+            default_orientation,
             focus_ring,
             border,
             shadow,
@@ -4922,10 +2314,56 @@ proptest! {
     ) {
         // eprintln!("{ops:?}");
         let options = Options {
-            layout: niri_config::Layout::from_part(&layout_config),
+            layout: swayward_config::Layout::from_part(&layout_config),
             ..Default::default()
         };
 
         check_ops_with_options(options, ops);
     }
+
+    #[test]
+    fn floating_group_lifecycle_operations_preserve_reachability(
+        ops in floating_group_lifecycle_ops(),
+    ) {
+        let mut layout = Layout::default();
+        for op in ops {
+            let before = layout.windows().count();
+            let is_add = matches!(&op, Op::AddWindow { .. });
+            let is_close = matches!(&op, Op::CloseWindow(_));
+            op.apply(&mut layout);
+            layout.verify_invariants();
+            verify_layout_windows_reachable_once(&layout);
+            let after = layout.windows().count();
+            if is_add {
+                assert!(after == before || after == before + 1);
+            } else if is_close {
+                assert!(after == before || after + 1 == before);
+            } else {
+                assert_eq!(after, before);
+            }
+        }
+    }
+}
+
+#[test]
+fn floating_a_floating_fullscreen_view_beside_a_new_tiled_view_keeps_floating_active_consistent() {
+    // Proptest seed d17cdea7: a split floating view fullscreened, then a tiled
+    // view mapped beside the tiling focus, then the focus floated.
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams {
+                is_floating: true,
+                ..TestWindowParams::new(1)
+            },
+        },
+        Op::SplitFocused(tiling_tree::Layout::SplitH),
+        Op::FullscreenWindow(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::ToggleWindowFloating { id: None },
+    ];
+
+    check_ops(ops);
 }

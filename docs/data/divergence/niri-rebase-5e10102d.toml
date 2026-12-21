@@ -1,0 +1,11 @@
+[[edit]]
+migrated = false
+paths = [
+  "src/dbus/gnome_shell.rs",
+  "src/handlers/image_copy_capture.rs",
+  "src/handlers/virtual_keyboard.rs",
+  "src/protocols/xx_hotkey.rs",
+  "src/tests/pointer_warping.rs",
+]
+what = "adapt newly inherited upstream niri modules (GlobalShortcuts portal, ext-image-copy-capture, virtual keyboard keymap restore, xx-hotkey-v1, pointer warping) to swayward's crate/type names (`swayward_config`, `Swayward`, `State.swayward`) and swayward's `Bind` model: `gnome_shell.rs` and `xx_hotkey.rs` emit paired press (`release: false`) and release (`release: true`) `Bind`s (tracked per-keycode in `pending_protocol_release_binds`) instead of upstream's `BoundAction::Both`."
+why = "swayward renames `niri_config`/`Niri` to `swayward_config`/`Swayward` and keeps sway's `Bind` shape (single `Action` + `release` flag, `input_device`, `group`, `mouse_regions`) for sway/i3 keybind parity; upstream's `Suspended` XDG toplevel state, serverside `KeyRepeat`, multi-monitor/fractional portal screenshots, lock-screen IME/popups, `custom-shader` by path, `pinch-sensitivity`, `toggle-touchpad`, separate H/V scroll-bind tracking, and niri-syntax multi `open-on-output` on named workspaces are deferred."

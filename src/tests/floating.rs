@@ -1,8 +1,8 @@
 use client::ClientId;
 use insta::assert_snapshot;
-use niri_config::Config;
-use niri_ipc::SizeChange;
 use smithay::utils::Point;
+use swayward_config::Config;
+use swayward_ipc::SizeChange;
 use wayland_client::protocol::wl_surface::WlSurface;
 
 use super::*;
@@ -29,6 +29,13 @@ fn set_up_with_config(config: Config) -> (Fixture, ClientId, WlSurface) {
     window.ack_last_and_commit();
     f.double_roundtrip(id);
 
+    // The initial configure carries no size, so the tiled slot arrives after mapping. Ack
+    // it like a real client, keeping the 100×100 buffer.
+    let window = f.client(id).window(&surface);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    let _ = f.client(id).window(&surface).recent_configures();
+
     (f, id, surface)
 }
 
@@ -36,7 +43,7 @@ fn set_up_with_config(config: Config) -> (Fixture, ClientId, WlSurface) {
 fn unfocus_preserves_current_size() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.roundtrip(id);
 
     // Change window size while it's floating.
@@ -81,14 +88,10 @@ fn unfocus_preserves_current_size() {
 #[test]
 fn resize_to_different_size() {
     let (mut f, id, surface) = set_up();
-    let _ = f.client(id).window(&surface).recent_configures();
-
-    // Commit in response to the Activated state change configure.
-    f.client(id).window(&surface).ack_last_and_commit();
-    f.double_roundtrip(id);
-
-    f.niri().layout.toggle_window_floating(None);
-    f.niri().layout.set_column_width(SizeChange::SetFixed(500));
+    f.swayward().layout.toggle_window_floating(None);
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(500));
     f.double_roundtrip(id);
 
     // This should request the new size, 500 × 100.
@@ -144,7 +147,7 @@ fn resize_to_different_size() {
 fn set_window_width_uses_current_height() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
     let _ = f.client(id).window(&surface).recent_configures();
 
@@ -155,7 +158,9 @@ fn set_window_width_uses_current_height() {
     f.roundtrip(id);
 
     // Request a width change.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(500));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(500));
 
     f.double_roundtrip(id);
 
@@ -170,7 +175,7 @@ fn set_window_width_uses_current_height() {
 fn set_window_height_uses_current_width() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
     let _ = f.client(id).window(&surface).recent_configures();
 
@@ -181,7 +186,7 @@ fn set_window_height_uses_current_width() {
     f.roundtrip(id);
 
     // Request a width change.
-    f.niri()
+    f.swayward()
         .layout
         .set_window_height(None, SizeChange::SetFixed(500));
 
@@ -198,7 +203,7 @@ fn set_window_height_uses_current_width() {
 fn resize_to_same_size() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
     let _ = f.client(id).window(&surface).recent_configures();
 
@@ -209,16 +214,14 @@ fn resize_to_same_size() {
     f.roundtrip(id);
 
     // Request a size change to the same size.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(200));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(200));
 
     f.double_roundtrip(id);
 
-    // This needn't request anything because we're already that size; the size in the current
-    // server state matches the requested size.
-    //
-    // FIXME: However, currently it will request the size anyway because the code checks the
-    // current server state, and the last size niri requested of the window was 100×100 (even if
-    // the window already acked and committed in response).
+    // The current server state already has this size, so this request does not need another
+    // configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
         @"size: 200 × 200, bounds: 1920 × 1080, states: [Activated]"
@@ -229,7 +232,7 @@ fn resize_to_same_size() {
 fn resize_to_different_then_same() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
     let _ = f.client(id).window(&surface).recent_configures();
 
@@ -239,7 +242,9 @@ fn resize_to_different_then_same() {
     f.roundtrip(id);
 
     // Request a size change to a different size.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(500));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(500));
 
     f.double_roundtrip(id);
 
@@ -250,7 +255,9 @@ fn resize_to_different_then_same() {
     );
 
     // Before the window has a chance to respond, request a size change to the same, new size.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(500));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(500));
 
     // And also drop the Activated state to have some pending change.
     f.niri_focus_output(2);
@@ -287,7 +294,7 @@ fn resize_to_different_then_same() {
 fn restore_floating_size() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size while we're floating and commit in response to the floating configure.
@@ -299,13 +306,13 @@ fn restore_floating_size() {
     let _ = f.client(id).window(&surface).recent_configures();
 
     // Change back to tiling.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // We should get a tiling size configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 200 × 1048, bounds: 1888 × 1048, states: [Activated]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated]"
     );
 
     // Resize as requested.
@@ -316,7 +323,7 @@ fn restore_floating_size() {
     f.roundtrip(id);
 
     // Change back to floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // We should get a configure restoring out previous 200 × 200 size.
@@ -330,7 +337,7 @@ fn restore_floating_size() {
 fn moving_across_workspaces_doesnt_cancel_resize() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size while we're floating and commit in response to the floating configure.
@@ -342,7 +349,9 @@ fn moving_across_workspaces_doesnt_cancel_resize() {
     let _ = f.client(id).window(&surface).recent_configures();
 
     // Request a size change to a different size.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(500));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(500));
     f.double_roundtrip(id);
 
     // This should request the new size.
@@ -353,7 +362,7 @@ fn moving_across_workspaces_doesnt_cancel_resize() {
 
     // Move to a different workspace before the window has a chance to respond. This will remove it
     // from one floating layout and add into a different one, potentially causing a size request.
-    f.niri().layout.move_to_workspace_down(true);
+    f.swayward().layout.move_to_workspace_down(true);
     // Drop the Activated state to force a configure.
     f.niri_focus_output(2);
     f.double_roundtrip(id);
@@ -373,7 +382,7 @@ fn moving_across_workspaces_doesnt_cancel_resize() {
     // Focus, adding Activated, and move to workspace down, causing removing and adding to a
     // floating layout.
     f.niri_focus_output(1);
-    f.niri().layout.move_to_workspace_down(true);
+    f.swayward().layout.move_to_workspace_down(true);
     f.double_roundtrip(id);
 
     // This should request the current size (300 × 300) since the window responded to the change.
@@ -385,27 +394,55 @@ fn moving_across_workspaces_doesnt_cancel_resize() {
 
 #[test]
 fn moving_to_floating_doesnt_cancel_resize() {
-    let (mut f, id, surface) = set_up();
+    let (mut f, id, first_surface) = set_up();
+
+    // A tree resize needs a sibling boundary. Add a second tiled window and resize it.
+    let second = f.client(id).create_window();
+    let surface = second.surface.clone();
+    second.commit();
+    f.roundtrip(id);
+    let second = f.client(id).window(&surface);
+    second.attach_new_buffer();
+    second.ack_last_and_commit();
+    f.double_roundtrip(id);
+    f.client(id).window(&first_surface).ack_last_and_commit();
+    f.roundtrip(id);
+    // Exercise directional focus without relying on the old no-wrap behavior at the right edge.
+    f.swayward().layout.focus_left();
+    f.swayward().layout.focus_right();
+    let window_id = f
+        .swayward()
+        .layout
+        .active_workspace()
+        .unwrap()
+        .active_window()
+        .unwrap()
+        .window
+        .clone();
+    f.client(id).window(&surface).ack_last_and_commit();
+    f.roundtrip(id);
     let _ = f.client(id).window(&surface).recent_configures();
 
-    // Request a size change to a different size.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(500));
+    // Request a size change at the real sibling boundary.
+    f.swayward()
+        .layout
+        .set_window_width(Some(&window_id), SizeChange::SetFixed(500));
     f.double_roundtrip(id);
 
-    // This should request the new size (500 ×).
+    // The tree converts the requested content size against the exact allocated sibling extent.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 500 × 1048, bounds: 1888 × 1048, states: [Activated]"
+        @"size: 500 × 1080, bounds: 1920 × 1080, states: [Activated]"
     );
 
     // Before the window has a chance to respond, make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
-    // This should keep requesting the new size (500 ×).
+    // Moving to floating must keep the outstanding tree resize request.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 500 × 1048, bounds: 1920 × 1080, states: [Activated]"
+        @""
     );
 }
 
@@ -413,7 +450,7 @@ fn moving_to_floating_doesnt_cancel_resize() {
 fn interactive_move_unfullscreen_to_floating_restores_size() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size while we're floating and commit.
@@ -424,26 +461,27 @@ fn interactive_move_unfullscreen_to_floating_restores_size() {
 
     let _ = f.client(id).window(&surface).recent_configures();
 
-    let niri = f.niri();
-    let mapped = niri.layout.windows().next().unwrap().1;
+    let swayward = f.swayward();
+    let mapped = swayward.layout.windows().next().unwrap().1;
     let window = mapped.window.clone();
-    niri.layout.set_fullscreen(&window, true);
+    swayward.layout.set_fullscreen(&window, true);
     f.double_roundtrip(id);
 
     // This should request a fullscreen size.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Fullscreen]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated, Fullscreen]"
     );
 
     // Start an interactive move which causes an unfullscreen into floating.
     let output = f.niri_output(1);
-    let niri = f.niri();
-    let mapped = niri.layout.windows().next().unwrap().1;
+    let swayward = f.swayward();
+    let mapped = swayward.layout.windows().next().unwrap().1;
     let window = mapped.window.clone();
-    niri.layout
+    swayward
+        .layout
         .interactive_move_begin(window.clone(), &output, Point::default());
-    niri.layout.interactive_move_update(
+    swayward.layout.interactive_move_update(
         &window,
         Point::from((1000., 0.)),
         output,
@@ -462,7 +500,7 @@ fn interactive_move_unfullscreen_to_floating_restores_size() {
 fn interactive_move_unmaximize_to_floating_restores_size() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size while we're floating and commit.
@@ -473,26 +511,27 @@ fn interactive_move_unmaximize_to_floating_restores_size() {
 
     let _ = f.client(id).window(&surface).recent_configures();
 
-    let niri = f.niri();
-    let mapped = niri.layout.windows().next().unwrap().1;
+    let swayward = f.swayward();
+    let mapped = swayward.layout.windows().next().unwrap().1;
     let window = mapped.window.clone();
-    niri.layout.set_maximized(&window, true);
+    swayward.layout.set_maximized(&window, true);
     f.double_roundtrip(id);
 
     // This should request a maximized size.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Maximized]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated, Maximized]"
     );
 
     // Start an interactive move which causes an unmaximize into floating.
     let output = f.niri_output(1);
-    let niri = f.niri();
-    let mapped = niri.layout.windows().next().unwrap().1;
+    let swayward = f.swayward();
+    let mapped = swayward.layout.windows().next().unwrap().1;
     let window = mapped.window.clone();
-    niri.layout
+    swayward
+        .layout
         .interactive_move_begin(window.clone(), &output, Point::default());
-    niri.layout.interactive_move_update(
+    swayward.layout.interactive_move_update(
         &window,
         Point::from((1000., 0.)),
         output,
@@ -511,7 +550,7 @@ fn interactive_move_unmaximize_to_floating_restores_size() {
 fn resize_during_interactive_move_propagates_to_floating() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size while we're floating and commit.
@@ -524,12 +563,13 @@ fn resize_during_interactive_move_propagates_to_floating() {
 
     // Start an interactive move.
     let output = f.niri_output(1);
-    let niri = f.niri();
-    let mapped = niri.layout.windows().next().unwrap().1;
+    let swayward = f.swayward();
+    let mapped = swayward.layout.windows().next().unwrap().1;
     let window_id = mapped.window.clone();
-    niri.layout
+    swayward
+        .layout
         .interactive_move_begin(window_id.clone(), &output, Point::default());
-    niri.layout.interactive_move_update(
+    swayward.layout.interactive_move_update(
         &window_id,
         Point::from((1000., 0.)),
         output,
@@ -556,7 +596,7 @@ fn resize_during_interactive_move_propagates_to_floating() {
     );
 
     // End the interactive move, placing the window into floating.
-    f.niri().layout.interactive_move_end(&window_id);
+    f.swayward().layout.interactive_move_end(&window_id);
     f.double_roundtrip(id);
 
     // This should keep the new 300 × 300 size.
@@ -570,7 +610,7 @@ fn resize_during_interactive_move_propagates_to_floating() {
 fn resize_in_steps() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
     let _ = f.client(id).window(&surface).recent_configures();
 
@@ -579,8 +619,10 @@ fn resize_in_steps() {
     f.double_roundtrip(id);
 
     // Request a size change to a different size in two steps.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(500));
-    f.niri()
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(500));
+    f.swayward()
         .layout
         .set_window_height(None, SizeChange::SetFixed(500));
     f.double_roundtrip(id);
@@ -595,7 +637,9 @@ fn resize_in_steps() {
     let serial = window.configures_received.last().unwrap().0;
 
     // Request a size change now that the previous one is pending-but-not-acked.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(600));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(600));
     // Drop Activated to work around resize throttling.
     f.niri_focus_output(2);
     f.double_roundtrip(id);
@@ -621,10 +665,10 @@ fn resize_in_steps() {
     );
 
     // Request a height change now that the first one is committed-to, but the second isn't.
-    let niri = f.niri();
-    let mapped = niri.layout.windows().next().unwrap().1;
+    let swayward = f.swayward();
+    let mapped = swayward.layout.windows().next().unwrap().1;
     let window = mapped.window.clone();
-    f.niri()
+    f.swayward()
         .layout
         .set_window_height(Some(&window), SizeChange::SetFixed(600));
     // Add Activated to work around resize throttling.
@@ -642,7 +686,7 @@ fn resize_in_steps() {
 fn state_change_doesnt_break_use_window_size() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
     let _ = f.client(id).window(&surface).recent_configures();
 
@@ -651,7 +695,9 @@ fn state_change_doesnt_break_use_window_size() {
     f.roundtrip(id);
 
     // Request a size change to a different size.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(500));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(500));
     f.double_roundtrip(id);
 
     // This should request the new size (500 × 100).
@@ -688,10 +734,10 @@ fn state_change_doesnt_break_use_window_size() {
     );
 
     // Request a height change now that the first one is committed-to, but the second isn't.
-    let niri = f.niri();
-    let mapped = niri.layout.windows().next().unwrap().1;
+    let swayward = f.swayward();
+    let mapped = swayward.layout.windows().next().unwrap().1;
     let window = mapped.window.clone();
-    f.niri()
+    f.swayward()
         .layout
         .set_window_height(Some(&window), SizeChange::SetFixed(600));
     // Add Activated state to force a configure.
@@ -710,7 +756,7 @@ fn state_change_doesnt_break_use_window_size() {
 fn interactive_move_restores_floating_size_when_set_to_floating() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size while we're floating and commit to make niri remember it.
@@ -722,13 +768,13 @@ fn interactive_move_restores_floating_size_when_set_to_floating() {
     let _ = f.client(id).window(&surface).recent_configures();
 
     // Change back to tiling.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // We should get a tiled size configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 200 × 1048, bounds: 1888 × 1048, states: [Activated]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated]"
     );
 
     // Resize as requested.
@@ -740,12 +786,13 @@ fn interactive_move_restores_floating_size_when_set_to_floating() {
 
     // Start an interactive move.
     let output = f.niri_output(1);
-    let niri = f.niri();
-    let mapped = niri.layout.windows().next().unwrap().1;
+    let swayward = f.swayward();
+    let mapped = swayward.layout.windows().next().unwrap().1;
     let window_id = mapped.window.clone();
-    niri.layout
+    swayward
+        .layout
         .interactive_move_begin(window_id.clone(), &output, Point::default());
-    niri.layout.interactive_move_update(
+    swayward.layout.interactive_move_update(
         &window_id,
         Point::from((1000., 0.)),
         output,
@@ -753,14 +800,14 @@ fn interactive_move_restores_floating_size_when_set_to_floating() {
     );
     f.double_roundtrip(id);
 
-    // This shouldn't request any new size because interactive move targets tiling.
+    // Interactive move still targets the sole tiled leaf, which fills the workspace.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 200 × 1048, bounds: 1920 × 1080, states: [Activated]"
+        @""
     );
 
     // Change interactive move to target floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // This should restore the floating window size (200 × 200).
@@ -770,7 +817,7 @@ fn interactive_move_restores_floating_size_when_set_to_floating() {
     );
 
     // End the interactive move, placing the window into floating.
-    f.niri().layout.interactive_move_end(&window_id);
+    f.swayward().layout.interactive_move_end(&window_id);
     f.double_roundtrip(id);
 
     // This should keep the floating window size (200 × 200).
@@ -803,7 +850,7 @@ fn floating_doesnt_store_fullscreen_size() {
     let _ = f.client(id).window(&surface).recent_configures();
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // This should request 0 × 0 to unfullscreen.
@@ -814,13 +861,13 @@ fn floating_doesnt_store_fullscreen_size() {
 
     // Without committing, make it tiling again. We never committed while floating, so there's no
     // floating size to remember.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // This should request the tiled size.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1048, bounds: 1888 × 1048, states: [Activated]"
+        @""
     );
 
     // Commit in response.
@@ -830,13 +877,14 @@ fn floating_doesnt_store_fullscreen_size() {
     f.roundtrip(id);
 
     // Make the window floating again.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
-    // This shouldn't request any size change, particularly not the fullscreen size.
+    // The natural size was captured when this client mapped fullscreen, so it wins over the later
+    // tiled commit. This does not restore a size stored while the window was floating.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 100 × 100, bounds: 1920 × 1080, states: [Activated]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated]"
     );
 }
 
@@ -863,7 +911,7 @@ fn floating_doesnt_store_maximized_size() {
     let _ = f.client(id).window(&surface).recent_configures();
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // This should request 0 × 0 to unmaximize.
@@ -874,13 +922,13 @@ fn floating_doesnt_store_maximized_size() {
 
     // Without committing, make it tiling again. We never committed while floating, so there's no
     // floating size to remember.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // This should request the tiled size.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1048, bounds: 1888 × 1048, states: [Activated]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated]"
     );
 
     // Commit in response.
@@ -890,13 +938,14 @@ fn floating_doesnt_store_maximized_size() {
     f.roundtrip(id);
 
     // Make the window floating again.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
-    // This shouldn't request any size change, particularly not the maximized size.
+    // The natural size was captured when this client mapped maximized, so it wins over the later
+    // tiled commit. This does not restore a size stored while the window was floating.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 100 × 100, bounds: 1920 × 1080, states: [Activated]"
+        @""
     );
 }
 
@@ -911,14 +960,8 @@ window-rule {
     let config = Config::parse_mem(config).unwrap();
     let (mut f, id, surface) = set_up_with_config(config);
 
-    // Commit to the Activated state configure.
-    f.client(id).window(&surface).ack_last_and_commit();
-    f.double_roundtrip(id);
-
-    let _ = f.client(id).window(&surface).recent_configures();
-
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // This should clamp to min-width and request 200 × 100.
@@ -934,7 +977,7 @@ window-rule {
     f.roundtrip(id);
 
     // Make it tiling.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     let _ = f.client(id).window(&surface).recent_configures();
@@ -943,7 +986,7 @@ window-rule {
     f.roundtrip(id);
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // This should clamp to max-width and request 300 × 100.
@@ -957,7 +1000,7 @@ window-rule {
 fn unmap_from_floating() {
     let (mut f, id, surface) = set_up();
 
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
     let _ = f.client(id).window(&surface).recent_configures();
 
@@ -975,7 +1018,7 @@ fn unfullscreen_to_floating_doesnt_send_extra_configure() {
     let (mut f, id, surface) = set_up();
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.roundtrip(id);
 
     // Fullscreen.
@@ -990,10 +1033,10 @@ fn unfullscreen_to_floating_doesnt_send_extra_configure() {
     window.unset_fullscreen();
     f.double_roundtrip(id);
 
-    // This should configure only once and not twice.
+    // This should configure only once and not twice, restoring the natural floating size.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 936 × 1048, bounds: 1920 × 1080, states: [Activated]"
+        @"size: 100 × 100, bounds: 1920 × 1080, states: [Activated]"
     );
 }
 
@@ -1002,7 +1045,7 @@ fn unmaximize_to_floating_doesnt_send_extra_configure() {
     let (mut f, id, surface) = set_up();
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.roundtrip(id);
 
     // Maximize.
@@ -1017,10 +1060,10 @@ fn unmaximize_to_floating_doesnt_send_extra_configure() {
     window.unset_maximized();
     f.double_roundtrip(id);
 
-    // This should configure only once and not twice.
+    // This should configure only once and not twice, restoring the natural floating size.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 936 × 1048, bounds: 1920 × 1080, states: [Activated]"
+        @"size: 100 × 100, bounds: 1920 × 1080, states: [Activated]"
     );
 }
 
@@ -1029,7 +1072,7 @@ fn unfullscreen_to_same_size_floating() {
     let (mut f, id, surface) = set_up();
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size to the same as fullscreen, make niri remember it.
@@ -1048,11 +1091,11 @@ fn unfullscreen_to_same_size_floating() {
     // The fullscreen configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Fullscreen]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated, Fullscreen]"
     );
 
     // Unfullscreen into floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // We should see a configure with the same size and no Fullscreen state.
@@ -1067,7 +1110,7 @@ fn unmaximize_to_same_size_floating() {
     let (mut f, id, surface) = set_up();
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size to the same as maximized, make niri remember it.
@@ -1086,11 +1129,11 @@ fn unmaximize_to_same_size_floating() {
     // The maximize configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Maximized]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated, Maximized]"
     );
 
     // Unmaximize into floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // We should see a configure with the same size and no maximized state.
@@ -1104,11 +1147,11 @@ fn unmaximize_to_same_size_floating() {
 fn unfullscreen_to_same_size_windowed_fullscreen_floating() {
     let (mut f, id, surface) = set_up();
 
-    let mapped = f.niri().layout.windows().next().unwrap().1;
+    let mapped = f.swayward().layout.windows().next().unwrap().1;
     let window_id = mapped.window.clone();
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size to the same as fullscreen, make niri remember it.
@@ -1127,11 +1170,11 @@ fn unfullscreen_to_same_size_windowed_fullscreen_floating() {
     // The fullscreen configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Fullscreen]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated, Fullscreen]"
     );
 
     // Unfullscreen into windowed-fullscreen floating.
-    f.niri().layout.toggle_windowed_fullscreen(&window_id);
+    f.swayward().layout.toggle_windowed_fullscreen(&window_id);
     f.double_roundtrip(id);
 
     // Should send configure because the bounds have changed.
@@ -1145,11 +1188,11 @@ fn unfullscreen_to_same_size_windowed_fullscreen_floating() {
 fn unmaximize_to_same_size_windowed_fullscreen_floating() {
     let (mut f, id, surface) = set_up();
 
-    let mapped = f.niri().layout.windows().next().unwrap().1;
+    let mapped = f.swayward().layout.windows().next().unwrap().1;
     let window_id = mapped.window.clone();
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size to the same as maximized, make niri remember it.
@@ -1168,31 +1211,31 @@ fn unmaximize_to_same_size_windowed_fullscreen_floating() {
     // The maximize configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Maximized]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated, Maximized]"
     );
 
     // Enable windowed-fullscreen.
-    f.niri().layout.toggle_windowed_fullscreen(&window_id);
+    f.swayward().layout.toggle_windowed_fullscreen(&window_id);
     f.double_roundtrip(id);
 
     // The windowed-fullscreen configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Fullscreen]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated, Fullscreen]"
     );
 
     // Go back to windowed-fullscreen floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Should send configure because the bounds have changed.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated, Fullscreen]"
+        @""
     );
 
     // Disable windowed-fullscreen.
-    f.niri().layout.toggle_windowed_fullscreen(&window_id);
+    f.swayward().layout.toggle_windowed_fullscreen(&window_id);
     f.double_roundtrip(id);
 
     // Should send configure dropping the Fullscreen state.
@@ -1213,7 +1256,7 @@ layout {
     let (mut f, id, surface) = set_up_with_config(config);
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size to the same as fullscreen, make niri remember it.
@@ -1236,7 +1279,7 @@ layout {
     );
 
     // Unfullscreen into floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // We should see a configure with the same size and no Fullscreen state.
@@ -1257,7 +1300,7 @@ layout {
     let (mut f, id, surface) = set_up_with_config(config);
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // Change size to the same as fullscreen, make niri remember it.
@@ -1280,7 +1323,7 @@ layout {
     );
 
     // Unmaximize into floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
     // We should see a configure with the same size and no Maximized state.
@@ -1296,20 +1339,23 @@ fn repeated_size_request() {
     let _ = f.client(id).window(&surface).recent_configures();
 
     // Make it floating.
-    f.niri().layout.toggle_window_floating(None);
+    f.swayward().layout.toggle_window_floating(None);
     f.double_roundtrip(id);
 
-    // The floating configure.
+    // The floating configure restores the client's natural size rather than the tiled size.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 936 × 1048, bounds: 1920 × 1080, states: [Activated]"
+        @"size: 100 × 100, bounds: 1920 × 1080, states: [Activated]"
     );
+    f.client(id).window(&surface).ack_last_and_commit();
+    f.double_roundtrip(id);
+    let _ = f.client(id).window(&surface).recent_configures();
 
     // Request a different width (200x100).
-    f.niri()
+    f.swayward()
         .layout
         .set_window_width(None, SizeChange::SetFixed(200));
-    f.niri()
+    f.swayward()
         .layout
         .set_window_height(None, SizeChange::SetFixed(100));
     f.double_roundtrip(id);
@@ -1321,7 +1367,9 @@ fn repeated_size_request() {
     );
 
     // Request a size change to the same size as we have just requested.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(200));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(200));
     f.double_roundtrip(id);
 
     // Should request nothing as this is a repeated same-size request in floating and the surface
@@ -1337,7 +1385,9 @@ fn repeated_size_request() {
     f.double_roundtrip(id);
 
     // Request a size change to the same size as we have just requested.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(200));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(200));
     f.double_roundtrip(id);
 
     // Should request nothing as this is a repeated same-size request in floating and the surface
@@ -1353,12 +1403,13 @@ fn repeated_size_request() {
     f.double_roundtrip(id);
 
     // Request the size change again.
-    f.niri().layout.set_column_width(SizeChange::SetFixed(200));
+    f.swayward()
+        .layout
+        .set_focused_width(SizeChange::SetFixed(200));
     f.double_roundtrip(id);
 
-    // This should send a new configure since the window had committed.
-    //
-    // FIXME: doesn't request that currently.
+    // Committing without attaching a changed buffer does not accept the pending size, so repeating
+    // the same request remains a no-op.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
         @""

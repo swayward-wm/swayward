@@ -2,11 +2,6 @@ use std::cmp::max;
 use std::rc::Rc;
 use std::time::Duration;
 
-use niri_config::utils::MergeWith as _;
-use niri_config::{
-    CenterFocusedColumn, CornerRadius, OutputName, PresetSize, Workspace as WorkspaceConfig,
-};
-use niri_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::{layer_map_for_output, Window};
@@ -16,25 +11,30 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
+use swayward_config::{CornerRadius, OutputName, PresetSize, Workspace as WorkspaceConfig};
+use swayward_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
 
-use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
-use super::scrolling::{
-    Column, ColumnWidth, ScrollDirection, ScrollingSpace, ScrollingSpaceRenderElement,
+use super::floating_tree::{
+    apply_position_change, FloatingLayout, FloatingLayoutRenderElement, RemovedFloatingTree,
+    StackSlot,
 };
 use super::shadow::Shadow;
 use super::tile::{Tile, TileRenderSnapshot};
+use super::tiling_tree::{
+    DetachedSubtree, Direction, InsertTarget, NodeId, TilingTree, TilingTreeRenderElement,
+};
 use super::{
     ActivateWindow, HitType, InsertPosition, InteractiveResizeData, LayoutElement, Options,
     RemovedTile, SizeFrac,
 };
 use crate::animation::Clock;
 use crate::layout::RenderLayer;
-use crate::niri_render_elements;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::shadow::ShadowRenderElement;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::RenderCtx;
+use crate::swayward_render_elements;
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
 use crate::utils::{
@@ -45,20 +45,20 @@ use crate::window::ResolvedWindowRules;
 
 #[derive(Debug)]
 pub struct Workspace<W: LayoutElement> {
-    /// The scrollable-tiling layout.
-    scrolling: ScrollingSpace<W>,
+    /// The nested tiling layout.
+    tiling: TilingTree<W>,
 
     /// The floating layout.
-    floating: FloatingSpace<W>,
+    floating: FloatingLayout<W>,
 
-    /// Whether the floating layout is active instead of the scrolling layout.
+    /// Whether the floating layout is active instead of the tiling layout.
     floating_is_active: FloatingActive,
 
-    /// The original outputs of this workspace, in preference order.
-    ///
-    /// Most of the time this will be the workspace's current output, however, after an output
-    /// disconnection, they may remain pointing to disconnected outputs.
-    pub(super) original_outputs: Vec<OutputId>,
+    /// Sway's workspace output priority list (`ws->output_priority`): output names or
+    /// `make model serial` identifiers, highest priority first. Evacuation and output
+    /// re-enable place the workspace on the first entry naming an enabled output
+    /// (sway/sway/tree/workspace.c:770-819, sway/sway/tree/output.c:31-89, :206-249).
+    pub(super) output_priority: Vec<String>,
 
     /// Current output of this workspace.
     output: Option<Output>,
@@ -107,26 +107,39 @@ pub struct Workspace<W: LayoutElement> {
     /// Optional name of this workspace.
     pub(super) name: Option<String>,
 
+    /// Stable sway workspace number. Named workspaces have no number.
+    pub(super) number: Option<i32>,
+
+    /// Whether this workspace came from persistent configuration.
+    persistent: bool,
+
     /// Layout config overrides for this workspace.
-    layout_config: Option<niri_config::LayoutPart>,
+    layout_config: Option<swayward_config::LayoutPart>,
+
+    /// Gap defaults copied when this workspace was created or changed at runtime.
+    gaps: f64,
+    outer_gaps: swayward_config::OuterGaps,
 
     /// Unique ID of this workspace.
     id: WorkspaceId,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutputId(String);
-
-impl OutputId {
-    pub fn matches(&self, output: &Output) -> bool {
-        let output_name = output.user_data().get::<OutputName>().unwrap();
-        output_name.matches(&self.0)
-    }
+    /// This workspace's place in sway's one seat focus stack; see [`Self::focus_seq`].
+    focus_seq: i64,
 }
 
 static WORKSPACE_ID_COUNTER: IdCounter = IdCounter::new();
+static WORKSPACE_FOCUS_COUNTER: IdCounter = IdCounter::new();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Sway appends a new node to the tail of the seat focus stack (`seat_node_from_node`,
+/// sway/sway/input/seat.c:327-352): below every workspace already there, focused or not.
+fn creation_focus_seq() -> i64 {
+    -(WORKSPACE_FOCUS_COUNTER.next() as i64)
+}
+
+/// Ord follows the monotonic allocation counter, so comparing two ids compares
+/// creation order. The workspace sort relies on that to break ties the way
+/// sway's stable sort does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkspaceId(u64);
 
 impl WorkspaceId {
@@ -143,10 +156,10 @@ impl WorkspaceId {
     }
 }
 
-niri_render_elements! {
+swayward_render_elements! {
     WorkspaceRenderElement<R> => {
-        Scrolling = ScrollingSpaceRenderElement<R>,
-        Floating = FloatingSpaceRenderElement<R>,
+        Scrolling = TilingTreeRenderElement<R>,
+        Floating = FloatingLayoutRenderElement<R>,
     }
 }
 
@@ -169,10 +182,10 @@ pub enum ResolvedSize {
 /// Whether the floating space is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatingActive {
-    /// The scrolling space is active.
+    /// The tiling space is active.
     No,
-    /// The scrolling space is active, but the floating space should render on top, even if the
-    /// active scrolling window is fullscreen.
+    /// The tiling space is active, but the floating space should render on top, even if the active
+    /// tiled window is fullscreen.
     ///
     /// This is necessary for focus-follows-mouse that activates but doesn't raise the window to
     /// avoid being annoying.
@@ -191,13 +204,50 @@ pub enum WorkspaceAddWindowTarget<'a, W: LayoutElement> {
     NewColumnAt(usize),
     /// Next to this existing window.
     NextTo(&'a W::Id),
+    /// Moved here from another workspace.
+    Move,
 }
 
-impl OutputId {
-    pub fn new(output: &Output) -> Self {
-        let output_name = output.user_data().get::<OutputName>().unwrap();
-        Self(output_name.format_make_model_serial_or_connector())
-    }
+pub struct AddTileOptions {
+    pub activate: ActivateWindow,
+    pub is_floating: bool,
+}
+
+/// Sway's output identifier, `make model serial` with `Unknown` for a missing
+/// field (output_get_identifier, sway/sway/config/output.c:31-38).
+pub(super) fn sway_output_identifier(output: &Output) -> String {
+    output
+        .user_data()
+        .get::<OutputName>()
+        .unwrap()
+        .format_make_model_serial()
+}
+
+/// Sway's output_match_name_or_id (sway/sway/desktop/output.c:43-53).
+pub(super) fn sway_output_matches(output: &Output, name_or_id: &str) -> bool {
+    name_or_id == "*"
+        || sway_output_identifier(output).eq_ignore_ascii_case(name_or_id)
+        || output
+            .user_data()
+            .get::<OutputName>()
+            .unwrap()
+            .connector
+            .eq_ignore_ascii_case(name_or_id)
+}
+
+/// The configured outputs a new workspace prefers, before the output it is
+/// created on (workspace_create, sway/sway/tree/workspace.c:245-256).
+fn configured_output_priority(config: Option<&WorkspaceConfig>) -> Vec<String> {
+    config
+        .and_then(|c| {
+            c.sway_output_assignment
+                .clone()
+                .or_else(|| c.open_on_output.clone().map(|output| vec![output]))
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| name != "*")
+        .collect()
 }
 
 impl FloatingActive {
@@ -217,39 +267,36 @@ impl<W: LayoutElement> Workspace<W> {
         clock: Clock,
         base_options: Rc<Options>,
     ) -> Self {
-        let mut original_outputs: Vec<OutputId> = config
-            .as_ref()
-            .map(|c| c.open_on_output.iter().cloned().map(OutputId).collect())
-            .unwrap_or_default();
-        if original_outputs.is_empty() {
-            original_outputs.push(OutputId::new(&output));
-        } else {
-            Self::normalize_original_outputs(&mut original_outputs, &output);
-        }
+        let mut output_priority = configured_output_priority(config.as_ref());
+        output_priority::add(&mut output_priority, &output);
 
         let layout_config = config.as_mut().and_then(|c| c.layout.take().map(|x| x.0));
 
         let scale = output.current_scale();
-        let options = Rc::new(
-            Options::clone(&base_options)
-                .with_merged_layout(layout_config.as_ref())
-                .adjusted_for_scale(scale.fractional_scale()),
-        );
+        let options = Options::clone(&base_options).with_merged_layout(layout_config.as_ref());
+        let gaps = options.layout.gaps;
+        let outer_gaps = options.layout.outer_gaps;
+        let options = Rc::new(options.adjusted_for_scale(scale.fractional_scale()));
 
         let view_size = output_size(&output);
-        let working_area = compute_working_area(&output);
+        let output_area = compute_working_area(&output);
+        let working_area =
+            apply_outer_gaps(output_area, options.layout.outer_gaps, options.layout.gaps);
 
-        let scrolling = ScrollingSpace::new(
+        let tiling = TilingTree::new(
             view_size,
             working_area,
+            gaps_to_edge(output_area, working_area),
             scale.fractional_scale(),
             clock.clone(),
             options.clone(),
         );
 
-        let floating = FloatingSpace::new(
+        let floating = FloatingLayout::new(
             view_size,
             working_area,
+            output_area,
+            Some(output.current_location().to_f64()),
             scale.fractional_scale(),
             clock.clone(),
             options.clone(),
@@ -259,10 +306,10 @@ impl<W: LayoutElement> Workspace<W> {
             compute_workspace_shadow_config(options.overview.workspace_shadow, view_size);
 
         Self {
-            scrolling,
+            tiling,
             floating,
             floating_is_active: FloatingActive::No,
-            original_outputs,
+            output_priority,
             scale,
             transform: output.current_transform(),
             view_size,
@@ -273,9 +320,14 @@ impl<W: LayoutElement> Workspace<W> {
             clock,
             base_options,
             options,
+            persistent: config.is_some(),
             name: config.map(|c| c.name.0),
+            number: None,
             layout_config,
+            gaps,
+            outer_gaps,
             id: WorkspaceId::next(),
+            focus_seq: creation_focus_seq(),
         }
     }
 
@@ -284,34 +336,35 @@ impl<W: LayoutElement> Workspace<W> {
         clock: Clock,
         base_options: Rc<Options>,
     ) -> Self {
-        let original_outputs = config
-            .as_ref()
-            .map(|c| c.open_on_output.iter().cloned().map(OutputId).collect())
-            .unwrap_or_default();
+        let output_priority = configured_output_priority(config.as_ref());
 
         let layout_config = config.as_mut().and_then(|c| c.layout.take().map(|x| x.0));
 
         let scale = smithay::output::Scale::Integer(1);
-        let options = Rc::new(
-            Options::clone(&base_options)
-                .with_merged_layout(layout_config.as_ref())
-                .adjusted_for_scale(scale.fractional_scale()),
-        );
+        let options = Options::clone(&base_options).with_merged_layout(layout_config.as_ref());
+        let gaps = options.layout.gaps;
+        let outer_gaps = options.layout.outer_gaps;
+        let options = Rc::new(options.adjusted_for_scale(scale.fractional_scale()));
 
         let view_size = Size::from((1280., 720.));
-        let working_area = Rectangle::from_size(Size::from((1280., 720.)));
+        let output_area = Rectangle::from_size(view_size);
+        let working_area =
+            apply_outer_gaps(output_area, options.layout.outer_gaps, options.layout.gaps);
 
-        let scrolling = ScrollingSpace::new(
+        let tiling = TilingTree::new(
             view_size,
             working_area,
+            gaps_to_edge(output_area, working_area),
             scale.fractional_scale(),
             clock.clone(),
             options.clone(),
         );
 
-        let floating = FloatingSpace::new(
+        let floating = FloatingLayout::new(
             view_size,
             working_area,
+            output_area,
+            None,
             scale.fractional_scale(),
             clock.clone(),
             options.clone(),
@@ -321,13 +374,13 @@ impl<W: LayoutElement> Workspace<W> {
             compute_workspace_shadow_config(options.overview.workspace_shadow, view_size);
 
         Self {
-            scrolling,
+            tiling,
             floating,
             floating_is_active: FloatingActive::No,
             output: None,
             scale,
             transform: Transform::Normal,
-            original_outputs,
+            output_priority,
             view_size,
             working_area,
             shadow: Shadow::new(shadow_config),
@@ -335,9 +388,14 @@ impl<W: LayoutElement> Workspace<W> {
             clock,
             base_options,
             options,
+            persistent: config.is_some(),
             name: config.map(|c| c.name.0),
+            number: None,
             layout_config,
+            gaps,
+            outer_gaps,
             id: WorkspaceId::next(),
+            focus_seq: creation_focus_seq(),
         }
     }
 
@@ -349,16 +407,31 @@ impl<W: LayoutElement> Workspace<W> {
         self.id
     }
 
+    /// Rank in sway's seat focus stack, which is one list for every output: higher is
+    /// more recently focused (sway/sway/input/seat.c:1116-1128).
+    pub fn focus_seq(&self) -> i64 {
+        self.focus_seq
+    }
+
+    /// Moves this workspace to the head of the seat focus stack, as `seat_set_raw_focus`
+    /// does (sway/sway/input/seat.c:1116-1128).
+    pub fn mark_focused(&mut self) {
+        self.focus_seq = WORKSPACE_FOCUS_COUNTER.next() as i64;
+    }
+
+    /// Restores a rank saved from [`Self::focus_seq`].
+    pub(super) fn set_focus_seq(&mut self, seq: i64) {
+        self.focus_seq = seq;
+    }
+
     pub fn name(&self) -> Option<&String> {
         self.name.as_ref()
     }
 
     pub fn unname(&mut self) {
         self.name = None;
-    }
-
-    pub fn has_windows_or_name(&self) -> bool {
-        self.has_windows() || self.name.is_some()
+        self.number = None;
+        self.persistent = false;
     }
 
     pub fn scale(&self) -> smithay::output::Scale {
@@ -366,27 +439,30 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn advance_animations(&mut self) {
-        self.scrolling.advance_animations();
+        self.tiling.advance_animations();
         self.floating.advance_animations();
     }
 
     pub fn are_animations_ongoing(&self) -> bool {
-        self.scrolling.are_animations_ongoing() || self.floating.are_animations_ongoing()
+        self.tiling.are_animations_ongoing() || self.floating.are_animations_ongoing()
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
-        self.scrolling.are_transitions_ongoing() || self.floating.are_transitions_ongoing()
+        self.tiling.are_transitions_ongoing() || self.floating.are_transitions_ongoing()
     }
 
     pub fn update_render_elements(&mut self, is_active: bool, layer: RenderLayer) {
-        self.scrolling
+        self.tiling
             .update_render_elements(is_active && !self.floating_is_active.get(), layer);
 
         let view_rect = Rectangle::from_size(self.view_size);
+        // Focus on the workspace itself focuses its floating windows too.
+        let workspace_focused = self.is_workspace_focused();
         self.floating.update_render_elements(
-            is_active && self.floating_is_active.get(),
+            is_active && (self.floating_is_active.get() || workspace_focused),
             view_rect,
             layer,
+            workspace_focused,
         );
 
         if layer.is_normal() {
@@ -402,15 +478,22 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn update_config(&mut self, base_options: Rc<Options>) {
         let scale = self.scale.fractional_scale();
-        let options = Rc::new(
-            Options::clone(&base_options)
-                .with_merged_layout(self.layout_config.as_ref())
-                .adjusted_for_scale(scale),
-        );
+        let mut options =
+            Options::clone(&base_options).with_merged_layout(self.layout_config.as_ref());
+        options.layout.gaps = self.gaps;
+        options.layout.outer_gaps = self.outer_gaps;
+        let options = Rc::new(options.adjusted_for_scale(scale));
+        let output_area = self
+            .output
+            .as_ref()
+            .map(compute_working_area)
+            .unwrap_or_else(|| Rectangle::from_size(self.view_size));
+        self.working_area = self.gapped_working_area(&options, output_area);
 
-        self.scrolling.update_config(
+        self.tiling.update_config(
             self.view_size,
             self.working_area,
+            gaps_to_edge(output_area, self.working_area),
             self.scale.fractional_scale(),
             options.clone(),
         );
@@ -418,6 +501,8 @@ impl<W: LayoutElement> Workspace<W> {
         self.floating.update_config(
             self.view_size,
             self.working_area,
+            output_area,
+            self.output.as_ref().map(|o| o.current_location().to_f64()),
             self.scale.fractional_scale(),
             options.clone(),
         );
@@ -433,7 +518,28 @@ impl<W: LayoutElement> Workspace<W> {
         self.options = options;
     }
 
-    pub fn update_layout_config(&mut self, layout_config: Option<niri_config::LayoutPart>) {
+    /// Adopt a per-name layout configuration as this workspace's own gaps.
+    ///
+    /// [`Self::update_config`] pins `self.gaps` over the merged options, so that
+    /// a later change to the global defaults cannot disturb a live workspace.
+    /// That pin is set from the base options at construction, so merging a
+    /// layout part afterwards is not enough: the pinned values have to be
+    /// re-derived from the merge. Sway does the same thing at creation time by
+    /// seeding `ws->gaps_*` from the config and then overwriting from the
+    /// workspace config (`sway/sway/tree/workspace.c:224-243`).
+    ///
+    /// Only for a freshly created workspace. Use [`Self::update_layout_config`]
+    /// to re-apply configuration to an existing one.
+    pub fn adopt_configured_layout(&mut self, layout_config: Option<swayward_config::LayoutPart>) {
+        self.layout_config = layout_config;
+        let merged =
+            Options::clone(&self.base_options).with_merged_layout(self.layout_config.as_ref());
+        self.gaps = merged.layout.gaps;
+        self.outer_gaps = merged.layout.outer_gaps;
+        self.update_config(self.base_options.clone());
+    }
+
+    pub fn update_layout_config(&mut self, layout_config: Option<swayward_config::LayoutPart>) {
         if self.layout_config == layout_config {
             return;
         }
@@ -442,8 +548,55 @@ impl<W: LayoutElement> Workspace<W> {
         self.update_config(self.base_options.clone());
     }
 
+    pub fn update_gaps(
+        &mut self,
+        inner: bool,
+        sides: [bool; 4],
+        operation: swayward_ipc::command::GapOperation,
+        amount: i32,
+    ) {
+        let mut layout = self.layout_config.clone().unwrap_or_default();
+        let apply = |value: f64| match operation {
+            swayward_ipc::command::GapOperation::Set => f64::from(amount),
+            swayward_ipc::command::GapOperation::Plus => value + f64::from(amount),
+            swayward_ipc::command::GapOperation::Minus => value - f64::from(amount),
+            swayward_ipc::command::GapOperation::Toggle => {
+                if value == 0. {
+                    f64::from(amount)
+                } else {
+                    0.
+                }
+            }
+        };
+        if inner {
+            self.gaps = apply(self.gaps).max(0.);
+            layout.gaps = Some(swayward_config::FloatOrInt(self.gaps));
+        } else {
+            let current = self.outer_gaps;
+            let mut values = [current.left, current.right, current.top, current.bottom];
+            for (selected, value) in sides.into_iter().zip(&mut values) {
+                if selected {
+                    *value = apply(*value);
+                }
+            }
+            self.outer_gaps = swayward_config::OuterGaps {
+                left: values[0],
+                right: values[1],
+                top: values[2],
+                bottom: values[3],
+            };
+            layout.outer_gaps = Some(swayward_config::OuterGapsPart {
+                left: Some(swayward_config::FloatOrInt(values[0])),
+                right: Some(swayward_config::FloatOrInt(values[1])),
+                top: Some(swayward_config::FloatOrInt(values[2])),
+                bottom: Some(swayward_config::FloatOrInt(values[3])),
+            });
+        }
+        self.update_layout_config(Some(layout));
+    }
+
     pub fn update_shaders(&mut self) {
-        self.scrolling.update_shaders();
+        self.tiling.update_shaders();
         self.floating.update_shaders();
         self.shadow.update_shaders();
     }
@@ -452,44 +605,44 @@ impl<W: LayoutElement> Workspace<W> {
         self.tiles().map(Tile::window)
     }
 
+    pub(super) fn reset_empty_tiling_layout(&mut self) {
+        assert!(!self.has_windows());
+        self.tiling.reset_empty_layout();
+    }
+
     pub fn windows_mut(&mut self) -> impl Iterator<Item = &mut W> + '_ {
         self.tiles_mut().map(Tile::window_mut)
     }
 
     pub fn tiles(&self) -> impl Iterator<Item = &Tile<W>> + '_ {
-        let scrolling = self.scrolling.tiles();
+        let scrolling = self.tiling.tiles();
         let floating = self.floating.tiles();
         scrolling.chain(floating)
     }
 
     pub fn tiles_mut(&mut self) -> impl Iterator<Item = &mut Tile<W>> + '_ {
-        let scrolling = self.scrolling.tiles_mut();
+        let scrolling = self.tiling.tiles_mut();
         let floating = self.floating.tiles_mut();
         scrolling.chain(floating)
     }
 
     pub fn is_floating(&self, id: &W::Id) -> bool {
-        self.floating.has_window(id)
+        self.floating.window_is_floating_root(id)
     }
 
     pub fn current_output(&self) -> Option<&Output> {
         self.output.as_ref()
     }
 
-    pub(super) fn find_preferred_output<'a>(
-        &self,
-        outputs: impl Iterator<Item = &'a Output> + Clone,
-    ) -> Option<usize> {
-        self.original_outputs
-            .iter()
-            .find_map(|id| outputs.clone().position(|output| id.matches(output)))
-    }
-
     pub fn active_window(&self) -> Option<&W> {
         if self.floating_is_active.get() {
             self.floating.active_window()
         } else {
-            self.scrolling.active_window()
+            // With the workspace itself focused sway's seat focuses no view, so a view that
+            // never had focus does not receive keyboard focus (sway/tree/view.c:944-957).
+            self.tiling
+                .active_window()
+                .filter(|window| !self.is_workspace_focused() || window.focus_timestamp().is_some())
         }
     }
 
@@ -497,12 +650,12 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.active_window_mut()
         } else {
-            self.scrolling.active_window_mut()
+            self.tiling.active_window_mut()
         }
     }
 
     pub fn is_active_pending_fullscreen(&self) -> bool {
-        self.scrolling.is_active_pending_fullscreen()
+        self.tiling.is_active_pending_fullscreen()
     }
 
     pub fn set_output(&mut self, output: Option<Output>) {
@@ -518,33 +671,11 @@ impl<W: LayoutElement> Workspace<W> {
 
         self.output = output;
 
-        if let Some(output) = &self.output {
-            if self.original_outputs.is_empty() {
-                self.original_outputs.push(OutputId::new(output));
-            } else {
-                // Normalize original outputs: possibly replace connectors with make/model/serial.
-                Self::normalize_original_outputs(&mut self.original_outputs, output);
-            }
-
+        if self.output.is_some() {
             self.update_output_size();
 
             for win in self.windows() {
                 self.enter_output_for_window(win);
-            }
-        }
-    }
-
-    fn normalize_original_outputs(outputs: &mut Vec<OutputId>, output: &Output) {
-        for id in &mut *outputs {
-            if id.matches(output) {
-                *id = OutputId::new(output);
-            }
-        }
-
-        // Connector and make/model/serial candidates may resolve to the same output.
-        for idx in (0..outputs.len()).rev() {
-            if outputs[..idx].contains(&outputs[idx]) {
-                outputs.remove(idx);
             }
         }
     }
@@ -561,8 +692,19 @@ impl<W: LayoutElement> Workspace<W> {
         let scale = output.current_scale();
         let transform = output.current_transform();
         let view_size = output_size(output);
-        let working_area = compute_working_area(output);
-        self.set_view_size(scale, transform, view_size, working_area);
+        let output_area = compute_working_area(output);
+        // Sway re-runs `workspace_add_gaps` on the arrange an output change
+        // triggers (sway/sway/config/output.c:1090-1093, tree/arrange.c:306),
+        // so smart gaps are re-evaluated here as well.
+        let working_area = self.gapped_working_area(&self.options, output_area);
+        self.set_view_size(
+            scale,
+            transform,
+            view_size,
+            working_area,
+            output_area,
+            gaps_to_edge(output_area, working_area),
+        );
     }
 
     fn set_view_size(
@@ -571,6 +713,8 @@ impl<W: LayoutElement> Workspace<W> {
         transform: Transform,
         size: Size<f64, Logical>,
         working_area: Rectangle<f64, Logical>,
+        output_area: Rectangle<f64, Logical>,
+        gaps_to_edge: bool,
     ) {
         let scale_transform_changed = self.transform != transform
             || self.scale.integer_scale() != scale.integer_scale()
@@ -591,15 +735,18 @@ impl<W: LayoutElement> Workspace<W> {
             self.update_config(self.base_options.clone());
         } else {
             // Pass our existing options as is.
-            self.scrolling.update_config(
+            self.tiling.update_config(
                 size,
                 working_area,
+                gaps_to_edge,
                 scale.fractional_scale(),
                 self.options.clone(),
             );
             self.floating.update_config(
                 size,
                 working_area,
+                output_area,
+                self.output.as_ref().map(|o| o.current_location().to_f64()),
                 scale.fractional_scale(),
                 self.options.clone(),
             );
@@ -634,33 +781,106 @@ impl<W: LayoutElement> Workspace<W> {
 
     pub fn add_tile(
         &mut self,
+        tile: Tile<W>,
+        target: WorkspaceAddWindowTarget<W>,
+        options: AddTileOptions,
+    ) {
+        let id = tile.window().id().clone();
+        self.add_tile_inner(tile, target, options);
+        self.arrange_after_map(&id);
+    }
+
+    fn add_tile_inner(
+        &mut self,
         mut tile: Tile<W>,
         target: WorkspaceAddWindowTarget<W>,
-        activate: ActivateWindow,
-        width: ColumnWidth,
-        is_full_width: bool,
-        is_floating: bool,
-        anim: Option<niri_config::Animation>,
+        options: AddTileOptions,
     ) {
+        let AddTileOptions {
+            activate,
+            is_floating,
+        } = options;
         self.enter_output_for_window(tile.window());
         tile.restore_to_floating = is_floating;
+        // A slot in another workspace's floating stack means nothing here.
+        tile.floating_stamp = None;
 
         match target {
-            WorkspaceAddWindowTarget::Auto => {
-                // Don't steal focus from an active fullscreen window.
-                let activate = activate.map_smart(|| !self.is_active_pending_fullscreen());
+            WorkspaceAddWindowTarget::Auto | WorkspaceAddWindowTarget::Move => {
+                let insert = if matches!(target, WorkspaceAddWindowTarget::Move) {
+                    InsertTarget::MoveDestination
+                } else {
+                    InsertTarget::Focused
+                };
+                // Don't steal focus from an active fullscreen window, unless
+                // it is a global one sway no longer tracks after a `layout`
+                // wrap (`should_focus`, sway/tree/view.c:707-710).
+                let activate = activate.map_smart(|| {
+                    !self.is_active_pending_fullscreen() || self.tiling.global_fullscreen_orphaned()
+                });
+                // A fullscreen floating container is the workspace's fullscreen too, so a
+                // tiled view mapped under it is not focused (`should_focus`,
+                // sway/tree/view.c:707-710).
+                let floating_fullscreen = self.floating.fullscreen_mode();
 
-                // If the tile is pending maximized or fullscreen, open it in the scrolling layout
-                // where it can do that.
+                // If the tile is pending maximized or fullscreen, open it in the tiling layout,
+                // where it can enter those states.
                 if is_floating && tile.window().pending_sizing_mode().is_normal() {
                     self.floating.add_tile(tile, activate);
+                    // A floating view has no parent, so `view_map` arranges
+                    // the workspace (sway/tree/view.c:931-940).
+                    self.tiling.arrange_workspace();
 
-                    if activate || self.scrolling.is_empty() {
+                    if activate || self.tiling.is_empty() {
                         self.floating_is_active = FloatingActive::Yes;
                     }
                 } else {
-                    self.scrolling
-                        .add_tile(None, tile, activate, width, is_full_width, anim);
+                    // A new view whose focus-inactive container is inside a
+                    // floating group joins that group beside it; only a
+                    // focused floating root sends it to the tiling layer
+                    // (`view_map`, sway/tree/view.c:849-901). The placement ignores
+                    // `should_focus`, so an unfocused (`no_focus`) view joins it too.
+                    if matches!(insert, InsertTarget::Focused)
+                        && self.floating_is_active.get()
+                        && tile.window().pending_sizing_mode().is_normal()
+                        && self.floating.maps_into_focused_group()
+                    {
+                        self.floating.add_tile_to_focused_group(tile, activate);
+                        return;
+                    }
+                    let activate = activate && floating_fullscreen.is_none();
+                    // Only workspace fullscreen sets `workspace->fullscreen`, which limits the
+                    // map's `arrange_workspace` to the fullscreen container
+                    // (sway/tree/arrange.c:310-316).
+                    if floating_fullscreen
+                        == Some(crate::layout::tiling_tree::FullscreenMode::Workspace)
+                    {
+                        self.tiling.enter_floating_fullscreen();
+                    }
+                    // A fullscreen floating view stays floating in sway.
+                    let has_had_tile = self.tiling.has_had_tile();
+                    let keeps_workspace_focus = !activate && self.is_workspace_focused();
+                    let id = tile.window().id().clone();
+                    // From a focused floating view the new view is tiled beside the
+                    // most recent view under the focus-inactive tiling container
+                    // (sway/tree/view.c:851-866).
+                    let insert = match insert {
+                        InsertTarget::Focused if self.floating_is_active.get() => self
+                            .tiling
+                            .focus_inactive_view_under_focused_split()
+                            .map_or(insert, InsertTarget::Node),
+                        _ => insert,
+                    };
+                    self.tiling.add_tile_with_activation(tile, insert, activate);
+                    // An unfocused view leaves a focused workspace focused, even as its first
+                    // tiled view (sway/tree/view.c:944-957).
+                    if keeps_workspace_focus {
+                        self.tiling.focus_root_keeping_history();
+                    }
+                    if is_floating {
+                        self.tiling.restore_has_had_tile(has_had_tile);
+                        self.keep_floating_csd(&id);
+                    }
 
                     if activate {
                         self.floating_is_active = FloatingActive::No;
@@ -669,61 +889,51 @@ impl<W: LayoutElement> Workspace<W> {
             }
             WorkspaceAddWindowTarget::NewColumnAt(col_idx) => {
                 let activate = activate.map_smart(|| false);
-                self.scrolling
-                    .add_tile(Some(col_idx), tile, activate, width, is_full_width, anim);
+                let target = self
+                    .tiling
+                    .iter_depth_first()
+                    .filter_map(|(id, node)| {
+                        matches!(node, crate::layout::tiling_tree::TreeNode::Leaf { .. })
+                            .then_some(id)
+                    })
+                    .nth(col_idx)
+                    .map(InsertTarget::Node)
+                    .unwrap_or(InsertTarget::Focused);
+                self.tiling.add_tile_with_activation(tile, target, activate);
 
                 if activate {
                     self.floating_is_active = FloatingActive::No;
                 }
             }
             WorkspaceAddWindowTarget::NextTo(next_to) => {
-                let activate = activate.map_smart(|| self.active_window().unwrap().id() == next_to);
+                // With the workspace itself focused no window is active, so a window placed
+                // next to another does not take focus from it.
+                let activate = activate.map_smart(|| {
+                    self.active_window()
+                        .is_some_and(|window| window.id() == next_to)
+                });
 
                 let floating_has_window = self.floating.has_window(next_to);
 
                 if is_floating && tile.window().pending_sizing_mode().is_normal() {
-                    if floating_has_window {
-                        self.floating.add_tile_above(next_to, tile, activate);
-                    } else {
-                        // FIXME: use static pos
-                        let (next_to_tile, render_pos, _visible) = self
-                            .scrolling
-                            .tiles_with_render_positions()
-                            .find(|(tile, _, _)| tile.window().id() == next_to)
-                            .unwrap();
+                    // Sway centres a dialog on the workspace like any other
+                    // floating view, not over its parent
+                    // (`container_floating_resize_and_center`,
+                    // sway/tree/container.c:848-893).
+                    self.floating.add_tile(tile, activate);
 
-                        // Position the new tile in the center above the next_to tile. Think a
-                        // dialog opening on top of a window.
-                        let tile_size = tile.tile_size();
-                        let pos = render_pos
-                            + (next_to_tile.tile_size().to_point() - tile_size.to_point())
-                                .downscale(2.);
-                        let pos = self.floating.clamp_within_working_area(pos, tile_size);
-                        let pos = self.floating.logical_to_size_frac(pos);
-                        tile.floating_pos = Some(pos);
-
-                        self.floating.add_tile(tile, activate);
-                    }
-
-                    if activate || self.scrolling.is_empty() {
+                    if activate || self.tiling.is_empty() {
                         self.floating_is_active = FloatingActive::Yes;
                     }
                 } else if floating_has_window {
-                    self.scrolling
-                        .add_tile(None, tile, activate, width, is_full_width, anim);
+                    self.tiling
+                        .add_tile_with_activation(tile, InsertTarget::Focused, activate);
 
                     if activate {
                         self.floating_is_active = FloatingActive::No;
                     }
                 } else {
-                    self.scrolling.add_tile_right_of(
-                        next_to,
-                        tile,
-                        activate,
-                        width,
-                        is_full_width,
-                        anim,
-                    );
+                    self.tiling.add_tile_right_of(next_to, tile, activate);
 
                     if activate {
                         self.floating_is_active = FloatingActive::No;
@@ -733,87 +943,198 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
-    pub fn add_tile_to_column(
-        &mut self,
-        col_idx: usize,
-        tile_idx: Option<usize>,
-        tile: Tile<W>,
-        activate: bool,
-    ) {
-        self.enter_output_for_window(tile.window());
-        self.scrolling
-            .add_tile_to_column(col_idx, tile_idx, tile, activate);
-
-        if activate {
-            self.floating_is_active = FloatingActive::No;
-        }
-    }
-
-    pub fn add_column(
-        &mut self,
-        column: Column<W>,
-        activate: bool,
-        anim: Option<niri_config::Animation>,
-    ) {
-        for (tile, _) in column.tiles() {
-            self.enter_output_for_window(tile.window());
-        }
-
-        self.scrolling.add_column(None, column, activate, anim);
-
-        if activate {
-            self.floating_is_active = FloatingActive::No;
-        }
-    }
-
     fn update_focus_floating_tiling_after_removing(&mut self, removed_from_floating: bool) {
-        if removed_from_floating {
-            if self.floating.is_empty() {
-                self.floating_is_active = FloatingActive::No;
-            }
-        } else {
-            // Scrolling should remain focused if both are empty.
-            if self.scrolling.is_empty() && !self.floating.is_empty() {
-                self.floating_is_active = FloatingActive::Yes;
-            }
+        let floating = self
+            .floating
+            .tiles()
+            .filter_map(|tile| {
+                tile.window()
+                    .focus_timestamp()
+                    .map(|stamp| (stamp, tile.window().id().clone()))
+            })
+            .max_by_key(|(stamp, _)| *stamp);
+        if let Some((_, id)) = &floating {
+            self.floating.activate_window_without_raising(id);
         }
+        let tiling = self.tiling.active_window().and_then(|window| {
+            window
+                .focus_timestamp()
+                .map(|stamp| (stamp, window.id().clone()))
+        });
+        self.floating_is_active = match (floating, tiling) {
+            // No floating window carries a focus timestamp, which happens when
+            // one has never been focused. Falling straight to No breaks the
+            // invariant that floating must be active when the tiling space is
+            // empty but the floating space is not, so check for that case
+            // before deciding on timestamps.
+            (None, _) if self.tiling.is_empty() && !self.floating.is_empty() => FloatingActive::Yes,
+            (None, _) => FloatingActive::No,
+            (Some(_), None) => FloatingActive::Yes,
+            (Some((floating, _)), Some((tiling, _))) => match floating.cmp(&tiling) {
+                std::cmp::Ordering::Greater => FloatingActive::Yes,
+                std::cmp::Ordering::Less => {
+                    if removed_from_floating {
+                        FloatingActive::No
+                    } else {
+                        FloatingActive::NoButRaised
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    if removed_from_floating {
+                        FloatingActive::No
+                    } else {
+                        FloatingActive::Yes
+                    }
+                }
+            },
+        };
     }
 
     pub fn remove_tile(&mut self, id: &W::Id, transaction: Transaction) -> RemovedTile<W> {
+        self.remove_tile_inner(id, transaction, None)
+    }
+
+    /// Removes a window that moves to another workspace or the scratchpad, applying sway's
+    /// transfer focus rule rather than the close rule.
+    pub fn remove_tile_for_transfer(
+        &mut self,
+        id: &W::Id,
+        transaction: Transaction,
+    ) -> RemovedTile<W> {
+        self.remove_tile_inner(id, transaction, Some(false))
+    }
+
+    /// Removes a window that moves to the scratchpad; see
+    /// [`TilingTree::remove_tile_for_scratchpad`].
+    pub fn remove_tile_for_scratchpad(
+        &mut self,
+        id: &W::Id,
+        transaction: Transaction,
+    ) -> RemovedTile<W> {
+        self.remove_tile_inner(id, transaction, Some(true))
+    }
+
+    /// `transfer` is `None` for a close, else whether the window moves to the scratchpad.
+    fn remove_tile_inner(
+        &mut self,
+        id: &W::Id,
+        transaction: Transaction,
+        transfer: Option<bool>,
+    ) -> RemovedTile<W> {
         let mut from_floating = false;
+        let floating_root = self.floating.window_is_floating_root(id);
+        // Closing a view while the workspace itself holds the seat focus only refreshes
+        // focus_inactive and puts the old focus back on top (`handle_seat_node_destroy`,
+        // sway/input/seat.c:316-323), so the workspace stays focused.
+        let workspace_was_focused = transfer.is_none() && self.is_workspace_focused();
+        let removed_focus = self.floating_is_active.get()
+            && self
+                .floating
+                .active_window()
+                .is_some_and(|window| window.id() == id);
+        let keeps_workspace_focus = transfer.is_none()
+            && self
+                .tiling
+                .node_for_window(id)
+                .is_some_and(|node| self.tiling.close_keeps_workspace_focus(node));
+        // A focused tiled view moved away hands focus to the focus-inactive
+        // node under its old parent when that parent survives, which is never
+        // a floating view (`seat_get_focus_inactive(old_parent)`,
+        // sway/tree/root.c:128-140, sway/commands/move.c:598-608).
+        // Only sending a view with a parent to the scratchpad leaves the workspace unarranged
+        // (sway/tree/root.c:128-137).
+        let had_parent = transfer == Some(true)
+            && !self.floating.has_window(id)
+            && self
+                .tiling
+                .parent_of_window(id)
+                .is_some_and(|parent| !self.tiling.is_root(parent));
+        let keeps_tiling_focus = transfer.is_some()
+            && !self.floating_is_active.get()
+            && self
+                .tiling
+                .active_window()
+                .is_some_and(|window| window.id() == id)
+            && self.tiling.non_root_parent_for_window(id).is_some();
+        // A focused tiled view's close refocuses inside its parents before any floater
+        // (sway/input/seat.c:273-286).
+        let refocuses_tiled = transfer.is_none()
+            && !self.floating_is_active.get()
+            && !self.floating.has_window(id)
+            && self
+                .tiling
+                .active_tile()
+                .is_some_and(|tile| tile.window().id() == id)
+            && self.tiling.close_refocuses_within_parent(id);
         let removed = if self.floating.has_window(id) {
             from_floating = true;
-            self.floating.remove_tile(id)
+            self.floating.remove_tile(id, transaction)
         } else {
-            self.scrolling.remove_tile(id, transaction)
+            let tile = match transfer {
+                Some(true) => self.tiling.remove_tile_for_scratchpad(id, transaction),
+                Some(false) => self.tiling.remove_tile_for_transfer(id, transaction),
+                None => self.tiling.remove_tile(id, transaction),
+            }
+            .unwrap();
+            let is_floating = tile.restore_to_floating;
+            RemovedTile {
+                tile,
+                is_floating,
+                floating_working_area: None,
+            }
         };
 
         if let Some(output) = &self.output {
             removed.tile.window().output_leave(output);
         }
 
-        self.update_focus_floating_tiling_after_removing(from_floating);
-
-        removed
-    }
-
-    pub fn remove_active_column(&mut self) -> Option<Column<W>> {
-        let from_floating = self.floating_is_active.get();
-        if from_floating {
-            return None;
+        // Detaching a floater refreshes the workspace representation (`container_detach`,
+        // sway/tree/container.c:1461-1466), so a workspace that only ever held carried or
+        // floating views reports its empty layout from then on.
+        if floating_root || !from_floating && removed.is_floating {
+            self.tiling.restore_has_had_tile(true);
         }
-
-        let column = self.scrolling.remove_active_column()?;
-
-        if let Some(output) = &self.output {
-            for (tile, _) in column.tiles() {
-                tile.window().output_leave(output);
+        self.arrange_after_removal(had_parent);
+        self.update_focus_floating_tiling_after_removing(from_floating);
+        if keeps_tiling_focus && !self.tiling.is_empty() {
+            self.floating_is_active = FloatingActive::No;
+        }
+        if refocuses_tiled && self.floating_is_active == FloatingActive::Yes {
+            self.floating_is_active = FloatingActive::NoButRaised;
+        }
+        // The seat refuses a floating view the closing global fullscreen container still
+        // obstructs, as it does a tiled one (sway/input/seat.c:1148-1151).
+        if keeps_workspace_focus && self.floating_is_active.get() {
+            self.floating_is_active = FloatingActive::NoButRaised;
+        }
+        if workspace_was_focused && !self.is_workspace_focused() {
+            if self.tiling.is_empty() {
+                if !self.floating.is_empty() {
+                    self.floating_is_active = FloatingActive::NoButRaised;
+                }
+            } else {
+                self.floating_is_active = FloatingActive::No;
+                self.tiling.focus_root_keeping_history();
+            }
+        }
+        // Removing the focused floating window hands focus to the workspace's
+        // focus-inactive node (seat_get_focus_inactive(ws), as in
+        // root_scratchpad_hide, sway/tree/root.c:211-229), which is a view
+        // whenever the workspace has one. A `focus parent` up to the workspace
+        // before the floating window was focused must not leave the tiling
+        // focus on the root.
+        if removed_focus && !self.floating_is_active.get() && !keeps_workspace_focus {
+            if transfer.is_none() {
+                // Closing it focuses the workspace's most recent view, never a
+                // container (`handle_seat_node_destroy`, sway/input/seat.c:273-286).
+                self.tiling.focus_recent_view();
+            } else if self.tiling.root_is_focused() {
+                self.tiling.focus_child();
+                while self.tiling.focus_child() {}
             }
         }
 
-        self.update_focus_floating_tiling_after_removing(from_floating);
-
-        Some(column)
+        removed
     }
 
     pub fn resolve_default_width(
@@ -854,7 +1175,7 @@ impl<W: LayoutElement> Workspace<W> {
         let mut size = if is_floating {
             self.floating.new_window_size(width, height, rules)
         } else {
-            self.scrolling.new_window_size(width, height, rules)
+            self.tiling.new_window_size(height, rules)
         };
 
         // If the window has a fixed size, or we're picking some fixed size, apply min and max
@@ -895,15 +1216,11 @@ impl<W: LayoutElement> Workspace<W> {
         toplevel.with_pending_state(|state| {
             if state.states.contains(xdg_toplevel::State::Fullscreen) {
                 let size = self.view_size.to_i32_round();
-
-                // We ignore the window's requested min/max here, but still apply our own.
                 let size = rules.apply_max_size(size);
                 let size = rules.apply_min_size(size);
                 state.size = Some(size);
             } else if state.states.contains(xdg_toplevel::State::Maximized) {
                 let size = self.working_area.size.to_i32_round();
-
-                // We ignore the window's requested min/max here, but still apply our own.
                 let size = rules.apply_max_size(size);
                 let size = rules.apply_min_size(size);
                 state.size = Some(size);
@@ -916,39 +1233,16 @@ impl<W: LayoutElement> Workspace<W> {
             if is_floating {
                 state.bounds = Some(self.floating.new_window_toplevel_bounds(rules));
             } else {
-                state.bounds = Some(self.scrolling.new_window_toplevel_bounds(rules));
+                state.bounds = Some(self.tiling.new_window_toplevel_bounds(rules));
             }
         });
-    }
-
-    pub(super) fn resolve_scrolling_width(
-        &self,
-        window: &W,
-        width: Option<PresetSize>,
-    ) -> ColumnWidth {
-        let width = width.unwrap_or_else(|| PresetSize::Fixed(window.size().w));
-        match width {
-            PresetSize::Fixed(fixed) => {
-                let mut fixed = f64::from(fixed);
-
-                // Add border width since ColumnWidth includes borders.
-                let rules = window.rules();
-                let border = self.options.layout.border.merged_with(&rules.border);
-                if !border.off {
-                    fixed += border.width * 2.;
-                }
-
-                ColumnWidth::Fixed(fixed)
-            }
-            PresetSize::Proportion(prop) => ColumnWidth::Proportion(prop),
-        }
     }
 
     pub fn focus_left(&mut self) -> bool {
         if self.floating_is_active.get() {
             self.floating.focus_left()
         } else {
-            self.scrolling.focus_left()
+            self.tiling.focus_left()
         }
     }
 
@@ -956,57 +1250,15 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.focus_right()
         } else {
-            self.scrolling.focus_right()
+            self.tiling.focus_right()
         }
-    }
-
-    pub fn focus_column_first(&mut self) {
-        if self.floating_is_active.get() {
-            self.floating.focus_leftmost();
-        } else {
-            self.scrolling.focus_column_first();
-        }
-    }
-
-    pub fn focus_column_last(&mut self) {
-        if self.floating_is_active.get() {
-            self.floating.focus_rightmost();
-        } else {
-            self.scrolling.focus_column_last();
-        }
-    }
-
-    pub fn focus_column_right_or_first(&mut self) {
-        if !self.focus_right() {
-            self.focus_column_first();
-        }
-    }
-
-    pub fn focus_column_left_or_last(&mut self) {
-        if !self.focus_left() {
-            self.focus_column_last();
-        }
-    }
-
-    pub fn focus_column(&mut self, index: usize) {
-        if self.floating_is_active.get() {
-            self.focus_tiling();
-        }
-        self.scrolling.focus_column(index);
-    }
-
-    pub fn focus_window_in_column(&mut self, index: u8) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.focus_window_in_column(index);
     }
 
     pub fn focus_down(&mut self) -> bool {
         if self.floating_is_active.get() {
             self.floating.focus_down()
         } else {
-            self.scrolling.focus_down()
+            self.tiling.focus_down()
         }
     }
 
@@ -1014,7 +1266,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.focus_up()
         } else {
-            self.scrolling.focus_up()
+            self.tiling.focus_up()
         }
     }
 
@@ -1022,7 +1274,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.focus_down();
         } else {
-            self.scrolling.focus_down_or_left();
+            self.tiling.focus_down_or_left();
         }
     }
 
@@ -1030,7 +1282,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.focus_down();
         } else {
-            self.scrolling.focus_down_or_right();
+            self.tiling.focus_down_or_right();
         }
     }
 
@@ -1038,7 +1290,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.focus_up();
         } else {
-            self.scrolling.focus_up_or_left();
+            self.tiling.focus_up_or_left();
         }
     }
 
@@ -1046,7 +1298,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.focus_up();
         } else {
-            self.scrolling.focus_up_or_right();
+            self.tiling.focus_up_or_right();
         }
     }
 
@@ -1054,7 +1306,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.focus_topmost();
         } else {
-            self.scrolling.focus_top();
+            self.tiling.focus_top();
         }
     }
 
@@ -1062,7 +1314,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.focus_bottommost();
         } else {
-            self.scrolling.focus_bottom();
+            self.tiling.focus_bottom();
         }
     }
 
@@ -1078,121 +1330,63 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
-    pub fn move_left(&mut self, focus: bool) -> bool {
+    pub fn move_left(&mut self) -> bool {
         if self.floating_is_active.get() {
-            self.floating.move_left();
+            if self
+                .floating
+                .move_focused_tree_child(Direction::Left)
+                .is_none()
+            {
+                self.floating.move_left();
+            }
             true
         } else {
-            self.scrolling.move_left(focus)
+            self.tiling.move_left()
         }
     }
 
-    pub fn move_right(&mut self, focus: bool) -> bool {
+    pub fn move_right(&mut self) -> bool {
         if self.floating_is_active.get() {
-            self.floating.move_right();
+            if self
+                .floating
+                .move_focused_tree_child(Direction::Right)
+                .is_none()
+            {
+                self.floating.move_right();
+            }
             true
         } else {
-            self.scrolling.move_right(focus)
+            self.tiling.move_right()
         }
     }
 
-    pub fn move_column_to_first(&mut self, focus: bool) {
+    pub fn move_down(&mut self) -> bool {
         if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.move_column_to_first(focus);
-    }
-
-    pub fn move_column_to_last(&mut self, focus: bool) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.move_column_to_last(focus);
-    }
-
-    pub fn move_column_to_index(&mut self, index: usize, focus: bool) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.move_column_to_index(index, focus);
-    }
-
-    pub fn move_down(&mut self, focus: bool) -> bool {
-        if self.floating_is_active.get() {
-            self.floating.move_down();
+            if self
+                .floating
+                .move_focused_tree_child(Direction::Down)
+                .is_none()
+            {
+                self.floating.move_down();
+            }
             true
         } else {
-            self.scrolling.move_down(focus)
+            self.tiling.move_down()
         }
     }
 
-    pub fn move_up(&mut self, focus: bool) -> bool {
+    pub fn move_up(&mut self) -> bool {
         if self.floating_is_active.get() {
-            self.floating.move_up();
+            if self
+                .floating
+                .move_focused_tree_child(Direction::Up)
+                .is_none()
+            {
+                self.floating.move_up();
+            }
             true
         } else {
-            self.scrolling.move_up(focus)
-        }
-    }
-
-    pub fn consume_or_expel_window_left(&mut self, window: Option<&W::Id>) {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
-            return;
-        }
-        self.scrolling.consume_or_expel_window_left(window);
-    }
-
-    pub fn consume_or_expel_window_right(&mut self, window: Option<&W::Id>) {
-        if window.map_or(self.floating_is_active.get(), |id| {
-            self.floating.has_window(id)
-        }) {
-            return;
-        }
-        self.scrolling.consume_or_expel_window_right(window);
-    }
-
-    pub fn consume_into_column(&mut self) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.consume_into_column();
-    }
-
-    pub fn expel_from_column(&mut self) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.expel_from_column();
-    }
-
-    pub fn swap_window_in_direction(&mut self, direction: ScrollDirection, focus: bool) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.swap_window_in_direction(direction, focus);
-    }
-
-    pub fn toggle_column_tabbed_display(&mut self) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.toggle_column_tabbed_display();
-    }
-
-    pub fn set_column_display(&mut self, display: ColumnDisplay) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.set_column_display(display);
-    }
-
-    pub fn center_column(&mut self) {
-        if self.floating_is_active.get() {
-            self.floating.center_window(None);
-        } else {
-            self.scrolling.center_column();
+            self.tiling.move_up()
         }
     }
 
@@ -1201,23 +1395,14 @@ impl<W: LayoutElement> Workspace<W> {
             self.floating.has_window(id)
         }) {
             self.floating.center_window(id);
-        } else {
-            self.scrolling.center_window(id);
         }
-    }
-
-    pub fn center_visible_columns(&mut self) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.center_visible_columns();
     }
 
     pub fn toggle_width(&mut self, forwards: bool) {
         if self.floating_is_active.get() {
             self.floating.toggle_window_width(None, forwards);
         } else {
-            self.scrolling.toggle_width(forwards);
+            self.tiling.toggle_window_width(None, forwards);
         }
     }
 
@@ -1227,34 +1412,38 @@ impl<W: LayoutElement> Workspace<W> {
             // to be against the left edge of the working area while it is full-width.
             return;
         }
-        self.scrolling.toggle_full_width();
+        self.tiling.toggle_full_width();
     }
 
-    pub fn set_column_width(&mut self, change: SizeChange) {
-        if self.floating_is_active.get() {
-            self.floating.set_window_width(None, change, true);
-        } else {
-            self.scrolling.set_window_width(None, change);
-        }
-    }
-
-    pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
+    pub fn set_window_width(
+        &mut self,
+        window: Option<&W::Id>,
+        change: SizeChange,
+        automatic_maximum: Size<i32, Logical>,
+    ) -> bool {
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
-            self.floating.set_window_width(window, change, true);
+            self.floating
+                .set_window_width(window, change, true, automatic_maximum)
         } else {
-            self.scrolling.set_window_width(window, change);
+            self.tiling.set_window_width(window, change)
         }
     }
 
-    pub fn set_window_height(&mut self, window: Option<&W::Id>, change: SizeChange) {
+    pub fn set_window_height(
+        &mut self,
+        window: Option<&W::Id>,
+        change: SizeChange,
+        automatic_maximum: Size<i32, Logical>,
+    ) -> bool {
         if window.map_or(self.floating_is_active.get(), |id| {
             self.floating.has_window(id)
         }) {
-            self.floating.set_window_height(window, change, true);
+            self.floating
+                .set_window_height(window, change, true, automatic_maximum)
         } else {
-            self.scrolling.set_window_height(window, change);
+            self.tiling.set_window_height(window, change)
         }
     }
 
@@ -1264,7 +1453,7 @@ impl<W: LayoutElement> Workspace<W> {
         }) {
             return;
         }
-        self.scrolling.reset_window_height(window);
+        self.tiling.reset_window_height(window);
     }
 
     pub fn toggle_window_width(&mut self, window: Option<&W::Id>, forwards: bool) {
@@ -1273,7 +1462,7 @@ impl<W: LayoutElement> Workspace<W> {
         }) {
             self.floating.toggle_window_width(window, forwards);
         } else {
-            self.scrolling.toggle_window_width(window, forwards);
+            self.tiling.toggle_window_width(window, forwards);
         }
     }
 
@@ -1283,43 +1472,53 @@ impl<W: LayoutElement> Workspace<W> {
         }) {
             self.floating.toggle_window_height(window, forwards);
         } else {
-            self.scrolling.toggle_window_height(window, forwards);
+            self.tiling.toggle_window_height(window, forwards);
         }
-    }
-
-    pub fn expand_column_to_available_width(&mut self) {
-        if self.floating_is_active.get() {
-            return;
-        }
-        self.scrolling.expand_column_to_available_width();
     }
 
     pub fn set_fullscreen(&mut self, window: &W::Id, is_fullscreen: bool) {
+        self.set_fullscreen_mode(
+            window,
+            is_fullscreen.then_some(crate::layout::tiling_tree::FullscreenMode::Workspace),
+        );
+    }
+
+    /// `set_fullscreen` with sway's mode: `fullscreen global` on a floating
+    /// view sets `FULLSCREEN_GLOBAL` (sway/commands/fullscreen.c:47-52).
+    pub fn set_fullscreen_mode(
+        &mut self,
+        window: &W::Id,
+        mode: Option<crate::layout::tiling_tree::FullscreenMode>,
+    ) {
+        let is_fullscreen = mode.is_some();
         let mut restore_to_floating = false;
+        if self.floating.tree_root_for_window(window).is_some() {
+            self.floating.set_window_fullscreen(window, mode);
+            return;
+        }
         if self.floating.has_window(window) {
             if is_fullscreen {
                 restore_to_floating = true;
+                let has_had_tile = self.tiling.has_had_tile();
                 self.toggle_window_floating(Some(window));
+                self.tiling.restore_has_had_tile(has_had_tile);
             } else {
                 // Floating windows are never fullscreen, so this is an unfullscreen request for an
                 // already unfullscreen window.
                 return;
             }
         } else if !is_fullscreen {
-            // The window is in the scrolling layout and we're requesting an unfullscreen. If it is
+            // The window is tiled and we're requesting an unfullscreen. If it is
             // indeed fullscreen (i.e. this isn't a duplicate unfullscreen request), then we may
             // need to unfullscreen into floating.
-            let col = self
-                .scrolling
-                .columns()
-                .find(|col| col.contains(window))
-                .unwrap();
-
             // When going from fullscreen to maximized, don't consider restore_to_floating yet.
-            if col.is_pending_fullscreen() && !col.is_pending_maximized() {
-                let (tile, _) = col
+            if self.tiling.is_pending_fullscreen(window)
+                && !self.tiling.is_pending_maximized(window)
+            {
+                let tile = self
+                    .tiling
                     .tiles()
-                    .find(|(tile, _)| tile.window().id() == window)
+                    .find(|tile| tile.window().id() == window)
                     .unwrap();
                 if tile.restore_to_floating {
                     // Unfullscreen and float in one call so it has a chance to notice and request a
@@ -1330,23 +1529,67 @@ impl<W: LayoutElement> Workspace<W> {
             }
         }
 
-        let tile = self
-            .scrolling
+        // The window need not be in the tiling layout here. Moving a
+        // fullscreen window between workspaces can run this after the window
+        // has already left, and toggle_window_floating above is not guaranteed
+        // to have placed it in tiling either. Unwrapping crashed the
+        // compositor; there is simply nothing to fullscreen.
+        let Some(tile) = self
+            .tiling
             .tiles()
             .find(|tile| tile.window().id() == window)
-            .unwrap();
+        else {
+            return;
+        };
         let was_normal = tile.window().pending_sizing_mode().is_normal();
 
-        self.scrolling.set_fullscreen(window, is_fullscreen);
+        if let Some(id) = self.tiling.node_for_window(window) {
+            self.tiling.set_node_fullscreen(id, mode);
+            if restore_to_floating {
+                // Sway keeps a fullscreen floating view in the floating list
+                // and arranges only it (sway/tree/container.c:1186-1218,
+                // sway/tree/arrange.c:310-316), so it takes no share of the
+                // tiled split.
+                self.tiling.mark_fullscreen_arrived_and_relayout();
+            }
+        }
 
         // When going from normal to fullscreen, remember if we should unfullscreen to floating.
-        let tile = self
-            .scrolling
+        // A tile that arrived from another workspace already carries that answer
+        // (`restore_to_floating` from `add_tile`); only a window leaving the
+        // floating layer here sets it, and only a tiled one clears it.
+        let Some(tile) = self
+            .tiling
             .tiles_mut()
             .find(|tile| tile.window().id() == window)
-            .unwrap();
+        else {
+            return;
+        };
         if was_normal && !tile.window().pending_sizing_mode().is_normal() {
-            tile.restore_to_floating = restore_to_floating;
+            tile.restore_to_floating |= restore_to_floating;
+            if restore_to_floating {
+                // Sway fullscreens the view in the floating list and arranges
+                // only it, so its tiled siblings keep their boxes
+                // (`container_fullscreen_workspace`, sway/tree/container.c;
+                // `arrange_workspace`, sway/tree/arrange.c:310-316).
+                self.tiling.mark_fullscreen_arrived();
+            }
+        }
+        if restore_to_floating {
+            self.keep_floating_csd(window);
+        }
+    }
+
+    /// A fullscreen floating view stays in `ws->floating` in sway, so a CSD
+    /// view keeps its stored `csd` border while swayward parks it in the
+    /// tiling tree (container_set_floating, sway/tree/container.c:955-965).
+    fn keep_floating_csd(&mut self, window: &W::Id) {
+        if let Some(tile) = self
+            .tiling
+            .tiles_mut()
+            .find(|tile| tile.window().id() == window)
+        {
+            tile.set_sway_csd_floating(true);
         }
     }
 
@@ -1371,11 +1614,11 @@ impl<W: LayoutElement> Workspace<W> {
                 return;
             }
         } else if !maximize {
-            // The window is in the scrolling layout and we're requesting to unmaximize. If it is
+            // The window is tiled and we're requesting to unmaximize. If it is
             // indeed maximized (i.e. this isn't a duplicate unmaximize request), then we may
             // need to unmaximize into floating.
             let tile = self
-                .scrolling
+                .tiling
                 .tiles()
                 .find(|tile| tile.window().id() == window)
                 .unwrap();
@@ -1390,17 +1633,17 @@ impl<W: LayoutElement> Workspace<W> {
         }
 
         let tile = self
-            .scrolling
+            .tiling
             .tiles()
             .find(|tile| tile.window().id() == window)
             .unwrap();
         let was_normal = tile.window().pending_sizing_mode().is_normal();
 
-        self.scrolling.set_maximized(window, maximize);
+        self.tiling.set_maximized(window, maximize);
 
         // When going from normal to maximized, remember if we should unmaximize to floating.
         let tile = self
-            .scrolling
+            .tiling
             .tiles_mut()
             .find(|tile| tile.window().id() == window)
             .unwrap();
@@ -1410,78 +1653,168 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn toggle_maximized(&mut self, window: &W::Id) {
-        let mut current = false;
-
-        // We have to check the column property in case the window is in the scrolling layout and
-        // both maximized and fullscreen. In this case, only the column knows whether it's
-        // maximized.
-        //
-        // In the floating layout, windows cannot be maximized.
-        if let Some(col) = self.scrolling.columns().find(|col| col.contains(window)) {
-            current = col.is_pending_maximized();
-        }
+        // Pending maximize is compositor-side state and remains meaningful while fullscreen.
+        let current = self.tiling.is_pending_maximized(window);
 
         self.set_maximized(window, !current);
     }
 
     pub fn toggle_window_floating(&mut self, id: Option<&W::Id>) {
         let active_id = self.active_window().map(|win| win.id().clone());
-        let target_is_active = id.is_none_or(|id| Some(id) == active_id.as_ref());
+        // With the workspace itself focused no view is the seat focus, so the change keeps
+        // the workspace focused (`set_focus = focus == container`,
+        // sway/tree/container.c:946-949).
+        let workspace_focused = self.is_workspace_focused();
+        // A named view is the seat focus only when focus sits on the view itself: with a split
+        // focused, `active_window` is that split's focus-inactive view, which sway does not
+        // treat as `focus == container` (sway/tree/container.c:946-949).
+        let focus_is_view = self.floating_is_active.get() || self.tiling.active_tile().is_some();
+        let target_is_active = !workspace_focused
+            && id.is_none_or(|id| focus_is_view && Some(id) == active_id.as_ref());
         let Some(id) = id.cloned().or(active_id) else {
             return;
         };
 
-        let (_, render_pos, _) = self
+        if let Some(root) = self.floating.tree_root_for_window(&id) {
+            self.set_container_floating(root, false);
+            return;
+        }
+
+        let render_pos = self
             .tiles_with_render_positions()
-            .find(|(tile, _, _)| *tile.window().id() == id)
-            .unwrap();
+            .find_map(|(tile, pos, _)| (*tile.window().id() == id).then_some(pos))
+            .unwrap_or_default();
 
         if self.floating.has_window(&id) {
-            let removed = self.floating.remove_tile(&id);
-            // FIXME: compute closest pos?
-            self.scrolling.add_tile(
-                None,
-                removed.tile,
-                target_is_active,
-                removed.width,
-                removed.is_full_width,
-                None,
-            );
-            if target_is_active {
+            let mut removed = self.floating.remove_tile(&id, Transaction::new());
+            // The view is tiled now: a later move must not re-float it from the
+            // flag its floating map left behind (`container_move_to_workspace`
+            // tests `container_is_floating`, sway/commands/move.c:204-232).
+            removed.tile.restore_to_floating = false;
+            let rank = removed.tile.tiling_focus_rank;
+            let parent = removed.tile.tiling_parent;
+            if let Some(parent) = parent.filter(|parent| self.tiling.contains(*parent)) {
+                self.tiling
+                    .add_tile_to_existing_parent(removed.tile, parent, target_is_active);
+            } else {
+                self.tiling.add_tile_with_activation(
+                    removed.tile,
+                    InsertTarget::Focused,
+                    target_is_active,
+                );
+            }
+            if let Some(rank) = rank {
+                self.tiling.restore_focus_rank(&id, rank);
+            }
+            if target_is_active || self.floating.is_empty() {
                 self.floating_is_active = FloatingActive::No;
             }
         } else {
-            let mut removed = self.scrolling.remove_tile(&id, Transaction::new());
-            removed.tile.stop_move_animations();
+            let rank = self.tiling.focus_rank_for_window(&id);
+            let parent = self.tiling.non_root_parent_for_window(&id);
+            // A fullscreen floating view only passes through the tiling tree; sway keeps it in
+            // `ws->floating`, so leaving fullscreen moves no focus
+            // (`container_fullscreen_disable`, sway/tree/container.c:1246-1272).
+            let was_floating = self.tiling.is_pending_fullscreen(&id)
+                && self
+                    .tiling
+                    .tiles()
+                    .any(|tile| tile.window().id() == &id && tile.restore_to_floating);
+            // A view a `for_window` rule floats while it maps was never the seat focus:
+            // sway runs criteria before it focuses the view (sway/tree/view.c:943-956),
+            // so `set_focus` is false and the old parent keeps its place.
+            let never_focused = self
+                .tiling
+                .tiles()
+                .any(|tile| tile.window().id() == &id && tile.window().focus_timestamp().is_none());
+            if target_is_active && !was_floating && !never_focused {
+                self.tiling.remember_entries_of_departing(&id);
+            }
+            let mut tile = if parent.is_some() {
+                self.tiling.remove_tile_without_transaction(&id).unwrap()
+            } else if target_is_active
+                && !was_floating
+                && !never_focused
+                && self.tiling.float_leaves_workspace_level(&id)
+            {
+                self.tiling.remove_tile_keeping_focus_order(&id).unwrap()
+            } else if target_is_active && !was_floating && !never_focused {
+                self.tiling.remove_tile_reaping_singletons(&id).unwrap()
+            } else {
+                self.tiling.remove_tile(&id, Transaction::new()).unwrap()
+            };
+            // Floating the focused view raises its old parent to the tiling layer's
+            // focus-inactive node (`container_set_floating`, sway/tree/container.c:969-973).
+            if let Some(parent) = parent.filter(|parent| {
+                target_is_active && !was_floating && !never_focused && self.tiling.contains(*parent)
+            }) {
+                let stamp = tile.window().focus_timestamp();
+                self.tiling.set_focus_raised_by_departed(parent, stamp);
+            }
+            tile.tiling_focus_rank = rank;
+            tile.tiling_parent = parent;
+            tile.stop_move_animations();
 
-            // Come up with a default floating position close to the tile position.
-            let stored_or_default = self.floating.stored_or_default_tile_pos(&removed.tile);
-            if stored_or_default.is_none() {
-                let offset =
-                    if self.options.layout.center_focused_column == CenterFocusedColumn::Always {
-                        Point::from((0., 0.))
-                    } else {
-                        Point::from((50., 50.))
-                    };
-                let pos = render_pos + offset;
-                let size = removed.tile.tile_size();
-                let pos = self.floating.clamp_within_working_area(pos, size);
-                let pos = self.floating.logical_to_size_frac(pos);
-                removed.tile.floating_pos = Some(pos);
+            let natural_size = tile.window().natural_size();
+            if tile.floating_window_size.is_none()
+                && tile.window().pending_sizing_mode().is_normal()
+                && natural_size.w > 0
+                && natural_size.h > 0
+            {
+                // Sway floats the natural size clamped by `floating_minimum_size` and
+                // `floating_maximum_size` alone (`floating_natural_resize`,
+                // sway/tree/container.c:833-847), and keeps that content box until a
+                // commit changes the client's geometry (`handle_commit`,
+                // sway/desktop/xdg_shell.c:313-335). A client still at its map
+                // geometry commits nothing new, so a 1x1 view floats as 75x50.
+                let (minimum, maximum) = crate::layout::floating_tree::floating_constraints(
+                    self.options.layout.floating_minimum_size,
+                    self.options.layout.floating_maximum_size,
+                    self.view_size,
+                );
+                let content = Size::<f64, Logical>::from((
+                    f64::from(natural_size.w).min(maximum.w).max(minimum.w),
+                    f64::from(natural_size.h).min(maximum.h).max(minimum.h),
+                ));
+                if content != natural_size.to_f64() && tile.window().size() == natural_size {
+                    tile.floating_window_size = Some(content.to_i32_round());
+                    tile.set_floating_content(content);
+                } else if natural_size.w > 1 && natural_size.h > 1 {
+                    tile.floating_window_size = Some(natural_size);
+                }
             }
 
-            self.floating.add_tile(removed.tile, target_is_active);
+            // Come up with a default floating position close to the tile position.
+            // A view floated at its natural size is centered by the floating layout,
+            // as sway does (`container_floating_resize_and_center`,
+            // sway/tree/container.c:850-894).
+            let stored_or_default = self.floating.stored_or_default_tile_pos(&tile);
+            if stored_or_default.is_none() && tile.floating_window_size.is_none() {
+                let offset = Point::from((50., 50.));
+                let pos = if self.tiling.is_empty() {
+                    let size = tile.tile_size().to_point();
+                    (self.view_size.to_point() - size).downscale(2.)
+                } else {
+                    self.floating
+                        .clamp_within_working_area(render_pos + offset, tile.tile_size())
+                };
+                tile.floating_pos = Some(self.floating.logical_to_size_frac(pos));
+            }
+
+            self.floating.add_tile(tile, target_is_active);
             if target_is_active {
                 self.floating_is_active = FloatingActive::Yes;
+            } else if workspace_focused && self.tiling.is_empty() {
+                self.floating_is_active = FloatingActive::NoButRaised;
             }
         }
 
-        let (tile, new_render_pos) = self
+        if let Some((tile, new_render_pos)) = self
             .tiles_with_render_positions_mut(false)
             .find(|(tile, _)| *tile.window().id() == id)
-            .unwrap();
-
-        tile.animate_move_from(render_pos - new_render_pos);
+        {
+            tile.animate_move_from(render_pos - new_render_pos);
+        }
     }
 
     pub fn set_window_floating(&mut self, id: Option<&W::Id>, floating: bool) {
@@ -1496,23 +1829,45 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn focus_floating(&mut self) {
-        if !self.floating_is_active.get() {
-            self.switch_focus_floating_tiling();
+        let recent = self
+            .floating
+            .tiles()
+            .filter_map(|tile| {
+                tile.window()
+                    .focus_timestamp()
+                    .map(|stamp| (stamp, tile.window().id().clone()))
+            })
+            .max_by_key(|(stamp, _)| *stamp)
+            .map(|(_, id)| id);
+        if let Some(recent) = recent {
+            self.floating.activate_window_without_raising(&recent);
+            self.floating_is_active = FloatingActive::Yes;
         }
     }
 
     pub fn focus_tiling(&mut self) {
-        if self.floating_is_active.get() {
-            self.switch_focus_floating_tiling();
+        let recent = self
+            .tiling
+            .tiles()
+            .filter_map(|tile| {
+                tile.window()
+                    .focus_timestamp()
+                    .map(|stamp| (stamp, tile.window().id().clone()))
+            })
+            .max_by_key(|(stamp, _)| *stamp)
+            .map(|(_, id)| id);
+        if let Some(recent) = recent {
+            self.tiling.activate_window(&recent);
+            self.floating_is_active = FloatingActive::No;
         }
     }
 
     pub fn switch_focus_floating_tiling(&mut self) {
         if self.floating.is_empty() {
-            // If floating is empty, keep focus on scrolling.
+            // If floating is empty, keep focus on tiling.
             return;
-        } else if self.scrolling.is_empty() {
-            // If floating isn't empty but scrolling is, keep focus on floating.
+        } else if self.tiling.is_empty() {
+            // If floating isn't empty but tiling is, keep focus on floating.
             return;
         }
 
@@ -1537,11 +1892,11 @@ impl<W: LayoutElement> Workspace<W> {
         } else {
             // If the target tile isn't floating, set its stored floating position.
             let tile = if let Some(id) = id {
-                self.scrolling
+                self.tiling
                     .tiles_mut()
                     .find(|tile| tile.window().id() == id)
                     .unwrap()
-            } else if let Some(tile) = self.scrolling.active_tile_mut() {
+            } else if let Some(tile) = self.tiling.active_tile_mut() {
                 tile
             } else {
                 return;
@@ -1571,34 +1926,8 @@ impl<W: LayoutElement> Workspace<W> {
             let available_height = working_area.size.h;
             let working_area_loc = working_area.loc;
 
-            const MAX_F: f64 = 10000.;
-
-            match x {
-                PositionChange::SetFixed(x) => pos.x = x + working_area_loc.x,
-                PositionChange::SetProportion(prop) => {
-                    let prop = (prop / 100.).clamp(0., MAX_F);
-                    pos.x = available_width * prop + working_area_loc.x;
-                }
-                PositionChange::AdjustFixed(x) => pos.x += x,
-                PositionChange::AdjustProportion(prop) => {
-                    let current_prop = (pos.x - working_area_loc.x) / available_width.max(1.);
-                    let prop = (current_prop + prop / 100.).clamp(0., MAX_F);
-                    pos.x = available_width * prop + working_area_loc.x;
-                }
-            }
-            match y {
-                PositionChange::SetFixed(y) => pos.y = y + working_area_loc.y,
-                PositionChange::SetProportion(prop) => {
-                    let prop = (prop / 100.).clamp(0., MAX_F);
-                    pos.y = available_height * prop + working_area_loc.y;
-                }
-                PositionChange::AdjustFixed(y) => pos.y += y,
-                PositionChange::AdjustProportion(prop) => {
-                    let current_prop = (pos.y - working_area_loc.y) / available_height.max(1.);
-                    let prop = (current_prop + prop / 100.).clamp(0., MAX_F);
-                    pos.y = available_height * prop + working_area_loc.y;
-                }
-            }
+            pos.x = apply_position_change(pos.x, x, available_width, working_area_loc.x);
+            pos.y = apply_position_change(pos.y, y, available_height, working_area_loc.y);
 
             let pos = self.floating.logical_to_size_frac(pos);
             tile.floating_pos = Some(pos);
@@ -1624,7 +1953,7 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {
-        let scrolling = self.scrolling.tiles_with_render_positions();
+        let scrolling = self.tiling.tiles_with_render_positions();
 
         let floating = self.floating.tiles_with_render_positions();
         let visible = self.is_floating_visible();
@@ -1637,13 +1966,13 @@ impl<W: LayoutElement> Workspace<W> {
         &mut self,
         round: bool,
     ) -> impl Iterator<Item = (&mut Tile<W>, Point<f64, Logical>)> {
-        let scrolling = self.scrolling.tiles_with_render_positions_mut(round);
+        let scrolling = self.tiling.tiles_with_render_positions_mut(round);
         let floating = self.floating.tiles_with_render_positions_mut(round);
         floating.chain(scrolling)
     }
 
     pub fn tiles_with_ipc_layouts(&self) -> impl Iterator<Item = (&Tile<W>, WindowLayout)> {
-        let scrolling = self.scrolling.tiles_with_ipc_layouts();
+        let scrolling = self.tiling.tiles_with_ipc_layouts();
         let floating = self.floating.tiles_with_ipc_layouts();
         floating.chain(scrolling)
     }
@@ -1652,90 +1981,29 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating_is_active.get() {
             self.floating.active_window_visual_rectangle()
         } else {
-            self.scrolling.active_window_visual_rectangle()
+            self.tiling.active_window_visual_rectangle()
         }
     }
 
-    pub fn popup_target_rect(
-        &self,
-        window: &W::Id,
-        overflow: bool,
-    ) -> Option<Rectangle<f64, Logical>> {
+    pub fn popup_target_rect(&self, window: &W::Id) -> Option<Rectangle<f64, Logical>> {
         if self.floating.has_window(window) {
             self.floating.popup_target_rect(window)
         } else {
-            self.scrolling.popup_target_rect(window, overflow)
+            self.tiling.popup_target_rect(window)
         }
     }
+}
 
-    pub fn render_scrolling<R: NiriRenderer>(
-        &self,
-        ctx: RenderCtx<R>,
-        xray_pos: XrayPos,
-        focus_ring: bool,
-        layer: RenderLayer,
-        push: &mut dyn FnMut(WorkspaceRenderElement<R>),
-    ) {
-        let scrolling_focus_ring = focus_ring && !self.floating_is_active();
-        self.scrolling
-            .render(ctx, xray_pos, scrolling_focus_ring, layer, &mut |elem| {
-                push(elem.into())
-            });
-    }
+mod fullscreen;
+mod identity;
+mod ipc;
+mod output_priority;
+mod rendering;
+mod scratchpad;
+mod sticky;
+mod tree_commands;
 
-    pub fn render_floating<R: NiriRenderer>(
-        &self,
-        ctx: RenderCtx<R>,
-        xray_pos: XrayPos,
-        focus_ring: bool,
-        layer: RenderLayer,
-        push: &mut dyn FnMut(WorkspaceRenderElement<R>),
-    ) {
-        if !self.is_floating_visible() && layer.is_normal() {
-            return;
-        }
-
-        let view_rect = Rectangle::from_size(self.view_size);
-        let floating_focus_ring = focus_ring && self.floating_is_active();
-        self.floating.render(
-            ctx,
-            xray_pos,
-            view_rect,
-            floating_focus_ring,
-            layer,
-            &mut |elem| push(elem.into()),
-        );
-    }
-
-    pub fn render_shadow<R: NiriRenderer>(
-        &self,
-        renderer: &mut R,
-        push: &mut dyn FnMut(ShadowRenderElement),
-    ) {
-        self.shadow.render(renderer, Point::from((0., 0.)), push);
-    }
-
-    pub fn render_background(&self) -> SolidColorRenderElement {
-        SolidColorRenderElement::from_buffer(
-            &self.background_buffer,
-            Point::new(0., 0.),
-            1.,
-            Kind::Unspecified,
-        )
-    }
-
-    pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
-        self.scrolling.fullscreen_window_above_top_layer()
-    }
-
-    pub fn is_floating_visible(&self) -> bool {
-        // If the focus is on a fullscreen scrolling window, hide the floating windows.
-        matches!(
-            self.floating_is_active,
-            FloatingActive::Yes | FloatingActive::NoButRaised
-        ) || self.fullscreen_window_above_top_layer().is_none()
-    }
-
+impl<W: LayoutElement> Workspace<W> {
     pub fn store_unmap_snapshot_if_empty(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -1781,7 +2049,7 @@ impl<W: LayoutElement> Workspace<W> {
             self.floating
                 .start_close_animation_for_window(renderer, window, blocker);
         } else {
-            self.scrolling
+            self.tiling
                 .start_close_animation_for_window(renderer, window, blocker);
         }
     }
@@ -1799,25 +2067,53 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
-        self.scrolling.start_open_animation(id) || self.floating.start_open_animation(id)
+        self.tiling.start_open_animation(id) || self.floating.start_open_animation(id)
     }
 
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
         // This logic is consistent with tiles_with_render_positions().
         if self.is_floating_visible() {
-            if let Some(rv) = self
-                .floating
-                .tiles_with_render_positions()
-                .find_map(|(tile, tile_pos)| HitType::hit_tile(tile, tile_pos, pos))
-            {
+            if let Some(rv) = self.floating.window_under(pos) {
                 return Some(rv);
             }
         }
 
-        self.scrolling.window_under(pos)
+        self.tiling.window_under(pos)
+    }
+
+    /// The floating-group view under `pos`, with its tile, the tile's position and the
+    /// group root.
+    fn floating_group_tile_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(&Tile<W>, Point<f64, Logical>, NodeId)> {
+        let (window, _) = self.window_under(pos)?;
+        let root = self.floating.tree_root_for_window(window.id())?;
+        let (tile, tile_pos, _) = self
+            .floating
+            .tree(root)?
+            .tiles_with_render_positions()
+            .find(|(tile, _, visible)| *visible && tile.window().id() == window.id())?;
+        Some((tile, tile_pos, root))
     }
 
     pub fn resize_edges_under(&self, pos: Point<f64, Logical>) -> Option<ResizeEdge> {
+        // A modifier resize on a view in a floating group picks the quadrant of the
+        // toplevel floating ancestor (sway/input/seatop_default.c:476-487).
+        if let Some((_, _, root)) = self.floating_group_tile_under(pos) {
+            let rect = self.floating.tree_rect(root)?;
+            let mut edges = if pos.x > rect.loc.x + rect.size.w / 2. {
+                ResizeEdge::RIGHT
+            } else {
+                ResizeEdge::LEFT
+            };
+            edges |= if pos.y > rect.loc.y + rect.size.h / 2. {
+                ResizeEdge::BOTTOM
+            } else {
+                ResizeEdge::TOP
+            };
+            return Some(edges);
+        }
         self.tiles_with_render_positions()
             .find_map(|(tile, tile_pos, visible)| {
                 // This logic should be consistent with window_under() in when it returns Some vs.
@@ -1831,17 +2127,19 @@ impl<W: LayoutElement> Workspace<W> {
                 if tile.hit(pos_within_tile).is_some() {
                     let size = tile.tile_size().to_f64();
 
-                    let mut edges = ResizeEdge::empty();
-                    if pos_within_tile.x < size.w / 3. {
-                        edges |= ResizeEdge::LEFT;
-                    } else if 2. * size.w / 3. < pos_within_tile.x {
-                        edges |= ResizeEdge::RIGHT;
-                    }
-                    if pos_within_tile.y < size.h / 3. {
-                        edges |= ResizeEdge::TOP;
-                    } else if 2. * size.h / 3. < pos_within_tile.y {
-                        edges |= ResizeEdge::BOTTOM;
-                    }
+                    // Sway's modifier resize picks the corner of the quadrant
+                    // under the pointer, split at the strict half
+                    // (`sway/sway/input/seatop_default.c:413-417,477-481`).
+                    let mut edges = if pos_within_tile.x > size.w / 2. {
+                        ResizeEdge::RIGHT
+                    } else {
+                        ResizeEdge::LEFT
+                    };
+                    edges |= if pos_within_tile.y > size.h / 2. {
+                        ResizeEdge::BOTTOM
+                    } else {
+                        ResizeEdge::TOP
+                    };
                     return Some(edges);
                 }
 
@@ -1849,29 +2147,161 @@ impl<W: LayoutElement> Workspace<W> {
             })
     }
 
-    pub fn descendants_added(&mut self, id: &W::Id) -> bool {
-        self.floating.descendants_added(id)
+    /// The topmost window under `pos` and the border edges a plain left drag
+    /// resizes there, following sway's `find_resize_edge`
+    /// (`sway/sway/input/seatop_default.c:111-118`): floating windows resize
+    /// from any border edge, tiled windows only from an edge shared with a
+    /// sibling.
+    pub fn border_resize_edges_under(&self, pos: Point<f64, Logical>) -> Option<(&W, ResizeEdge)> {
+        // A view in a floating group is not floating itself (`container_is_floating`,
+        // sway/tree/container.c:1041-1050), so only an edge it shares with a sibling inside
+        // the group resizes. The group's outer edges are external: a container without a
+        // view has no border to grab (sway/tree/container.c:47,88-94), so they resize nothing.
+        if let Some((tile, tile_pos, root)) = self.floating_group_tile_under(pos) {
+            let pos_within_tile = pos - tile_pos;
+            if !matches!(tile.hit(pos_within_tile)?, HitType::Activate { .. }) {
+                return None;
+            }
+            let edges = tile.border_edges_at(pos_within_tile);
+            let window = tile.window();
+            let tree = self.floating.tree(root)?;
+            let resizable = if self.floating.window_is_tree_root(window.id()) {
+                !edges.is_empty()
+            } else {
+                tree.is_internal_edge(window.id(), edges)
+            };
+            return resizable.then_some((window, edges));
+        }
+        let (tile, pos_within_tile, hit) =
+            self.tiles_with_render_positions()
+                .find_map(|(tile, tile_pos, visible)| {
+                    // Consistent with window_under(): the first visible hit wins.
+                    if !visible {
+                        return None;
+                    }
+                    let pos_within_tile = pos - tile_pos;
+                    let hit = tile.hit(pos_within_tile)?;
+                    Some((tile, pos_within_tile, hit))
+                })?;
+        // The client surface keeps its own clicks.
+        if !matches!(hit, HitType::Activate { .. }) {
+            return None;
+        }
+        let edges = tile.border_edges_at(pos_within_tile);
+        if edges.is_empty() {
+            return None;
+        }
+        let window = tile.window();
+        if !self.floating.has_window(window.id())
+            && !self.tiling.is_internal_edge(window.id(), edges)
+        {
+            return None;
+        }
+        Some((window, edges))
+    }
+
+    /// The tiled window and edge a plain left press in the gap at `pos`
+    /// resizes, for `input { gap-resize }`. Sway has no such handle: its gaps
+    /// belong to the workspace. The rules are its border drag's
+    /// (`sway/sway/input/seatop_default.c:111-118`): only an edge shared
+    /// with a sibling counts, so outer gaps never resize.
+    pub fn gap_resize_edges_under(&self, pos: Point<f64, Logical>) -> Option<(&W, ResizeEdge)> {
+        let gap = self.options.layout.gaps;
+        if gap <= 0. || self.window_under(pos).is_some() {
+            return None;
+        }
+        self.tiling
+            .tiles_with_render_positions()
+            .filter(|(tile, _, visible)| *visible && tile.sizing_mode().is_normal())
+            .find_map(|(tile, tile_pos, _)| {
+                let size = tile.tile_size();
+                let grown = Rectangle::new(
+                    tile_pos - Point::from((gap, gap)),
+                    size + Size::from((gap * 2., gap * 2.)),
+                );
+                if !grown.contains(pos) {
+                    return None;
+                }
+                let local = pos - tile_pos;
+                // One edge per press, and only the edge the point lies
+                // beyond: a gap corner between four windows resizes nothing.
+                let edges = [
+                    (local.x < 0., ResizeEdge::LEFT),
+                    (local.x >= size.w, ResizeEdge::RIGHT),
+                    (local.y < 0., ResizeEdge::TOP),
+                    (local.y >= size.h, ResizeEdge::BOTTOM),
+                ];
+                let mut beyond = edges.iter().filter(|(hit, _)| *hit).map(|(_, edge)| *edge);
+                let edge = beyond.next()?;
+                if beyond.next().is_some() {
+                    return None;
+                }
+                let window = tile.window();
+                self.tiling
+                    .is_internal_edge(window.id(), edge)
+                    .then_some((window, edge))
+            })
     }
 
     pub fn update_window(&mut self, window: &W::Id, serial: Option<Serial>) {
         if !self.floating.update_window(window, serial) {
-            self.scrolling.update_window(window, serial);
+            self.tiling.update_window(window, serial);
+        }
+    }
+
+    /// Sway's `workspace_add_gaps` (sway/sway/tree/workspace.c:1007-1031):
+    /// `smart_gaps on` with one visible container drops every gap, and
+    /// `inverse_outer` with several drops only the outer part; the inner gap
+    /// is otherwise always added to each edge.
+    fn gapped_working_area(
+        &self,
+        options: &Options,
+        output_area: Rectangle<f64, Logical>,
+    ) -> Rectangle<f64, Logical> {
+        let layout = &options.layout;
+        let single = || self.tiling.visible_window_count() == 1;
+        match layout.smart_gaps {
+            swayward_config::SmartGaps::On if single() => output_area,
+            swayward_config::SmartGaps::InverseOuter if !single() => {
+                apply_outer_gaps(output_area, Default::default(), layout.gaps)
+            }
+            _ => apply_outer_gaps(output_area, layout.outer_gaps, layout.gaps),
         }
     }
 
     pub fn refresh(&mut self, is_active: bool, is_focused: bool) {
-        self.scrolling
+        // Sway re-runs `workspace_add_gaps` on every arrange, so a view leaving
+        // or entering the tiling layer re-evaluates smart gaps.
+        if self.options.layout.smart_gaps != swayward_config::SmartGaps::Off {
+            let output_area = self
+                .output
+                .as_ref()
+                .map(compute_working_area)
+                .unwrap_or_else(|| Rectangle::from_size(self.view_size));
+            if self.gapped_working_area(&self.options, output_area) != self.working_area {
+                self.update_config(self.base_options.clone());
+            }
+        }
+        self.sync_floating_arrange();
+        // A floating split took the fullscreen mode from a view parked in the tiling tree
+        // (`split_fullscreen_floating`); once it ends, sway arranges the whole workspace.
+        if self.floating.fullscreen_window().is_none() {
+            self.tiling.forget_floating_fullscreen();
+        }
+        // A group that gave the workspace fullscreen to a tiled container is arranged again
+        // once that fullscreen ends.
+        if self.fullscreen_window().is_none() {
+            self.floating.forget_yielded_fullscreen();
+        }
+        self.tiling
             .refresh(is_active && !self.floating_is_active.get(), is_focused);
         self.floating
             .refresh(is_active && self.floating_is_active.get(), is_focused);
-    }
-
-    pub fn scroll_amount_to_activate(&self, window: &W::Id) -> f64 {
-        if self.floating.has_window(window) {
-            return 0.;
+        if let Some(output) = &self.output {
+            let origin = output.current_location().to_f64();
+            let frozen = self.fullscreen_window().is_some();
+            self.floating.refresh_ipc_anchors(origin, frozen);
         }
-
-        self.scrolling.scroll_amount_to_activate(window)
     }
 
     pub fn is_urgent(&self) -> bool {
@@ -1882,7 +2312,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating.activate_window(window) {
             self.floating_is_active = FloatingActive::Yes;
             true
-        } else if self.scrolling.activate_window(window) {
+        } else if self.tiling.activate_window(window) {
             self.floating_is_active = FloatingActive::No;
             true
         } else {
@@ -1894,7 +2324,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating.activate_window_without_raising(window) {
             self.floating_is_active = FloatingActive::Yes;
             true
-        } else if self.scrolling.activate_window(window) {
+        } else if self.tiling.activate_window(window) {
             self.floating_is_active = match self.floating_is_active {
                 FloatingActive::No => FloatingActive::No,
                 FloatingActive::NoButRaised => FloatingActive::NoButRaised,
@@ -1907,78 +2337,91 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub(super) fn scrolling_insert_position(&self, pos: Point<f64, Logical>) -> InsertPosition {
-        self.scrolling.insert_position(pos)
+        match self.tiling.tiled_drop_target(pos) {
+            Some((target, edge)) if edge.is_empty() => InsertPosition::SwapWith(target),
+            Some((target, edge)) => InsertPosition::InsertAt(target, edge),
+            None => InsertPosition::NewColumn(self.tiling.windows().count()),
+        }
     }
 
     pub(super) fn insert_hint_area(
         &self,
         position: InsertPosition,
     ) -> Option<Rectangle<f64, Logical>> {
-        self.scrolling.insert_hint_area(position)
+        match position {
+            InsertPosition::NewColumn(index) => {
+                let positions = self
+                    .tiling
+                    .tiles_with_render_positions()
+                    .collect::<Vec<_>>();
+                let x = positions
+                    .get(index)
+                    .map(|(_, pos, _)| pos.x)
+                    .or_else(|| {
+                        positions
+                            .last()
+                            .map(|(tile, pos, _)| pos.x + tile.tile_size().w)
+                    })
+                    .unwrap_or(self.working_area.loc.x);
+                Some(Rectangle::new(
+                    Point::from((x - self.options.layout.gaps / 2., self.working_area.loc.y)),
+                    Size::from((self.options.layout.gaps.max(2.), self.working_area.size.h)),
+                ))
+            }
+            InsertPosition::InsertAt(target, edge) => {
+                let mut rect = self.tiling.node_geometry(target)?;
+                let thickness = rect.size.w.min(rect.size.h) * 0.3;
+                if edge == ResizeEdge::LEFT {
+                    rect.size.w = thickness;
+                } else if edge == ResizeEdge::RIGHT {
+                    rect.loc.x += rect.size.w - thickness;
+                    rect.size.w = thickness;
+                } else if edge == ResizeEdge::TOP {
+                    rect.size.h = thickness;
+                } else {
+                    rect.loc.y += rect.size.h - thickness;
+                    rect.size.h = thickness;
+                }
+                Some(rect)
+            }
+            InsertPosition::SwapWith(target) => self.tiling.node_geometry(target),
+            InsertPosition::Floating => None,
+        }
     }
 
-    pub fn view_offset_gesture_begin(&mut self, is_touchpad: bool) {
-        self.scrolling.view_offset_gesture_begin(is_touchpad);
-    }
+    /// The tiling tree has no view offset to scroll, so these keep niri's gesture plumbing
+    /// compiling while never starting or reporting a gesture.
+    pub fn view_offset_gesture_begin(&mut self, _is_touchpad: bool) {}
 
     pub fn view_offset_gesture_update(
         &mut self,
-        delta_x: f64,
-        timestamp: Duration,
-        is_touchpad: bool,
+        _delta_x: f64,
+        _timestamp: Duration,
+        _is_touchpad: bool,
     ) -> Option<bool> {
-        self.scrolling
-            .view_offset_gesture_update(delta_x, timestamp, is_touchpad)
+        None
     }
 
-    pub fn view_offset_gesture_end(&mut self, is_touchpad: Option<bool>) -> bool {
-        self.scrolling.view_offset_gesture_end(is_touchpad)
+    pub fn view_offset_gesture_end(&mut self, _is_touchpad: Option<bool>) -> bool {
+        false
     }
 
-    pub fn dnd_scroll_gesture_begin(&mut self) {
-        self.scrolling.dnd_scroll_gesture_begin();
+    /// The tiling tree has no view to scroll while dragging near an output edge, so the
+    /// per-workspace part of niri's DnD edge scroll is a no-op; the monitor-level workspace
+    /// scroll in Monitor::dnd_scroll_gesture_* is real.
+    pub fn dnd_scroll_gesture_begin(&mut self) {}
+
+    pub fn dnd_scroll_gesture_scroll(&mut self, _pos: Point<f64, Logical>, _speed: f64) -> bool {
+        false
     }
 
-    pub fn dnd_scroll_gesture_scroll(&mut self, pos: Point<f64, Logical>, speed: f64) -> bool {
-        let config = &self.options.gestures.dnd_edge_view_scroll;
-        let trigger_width = config.trigger_width;
-
-        // This working area intentionally does not include extra struts from Options.
-        let x = pos.x - self.working_area.loc.x;
-        let width = self.working_area.size.w;
-
-        let x = x.clamp(0., width);
-        let trigger_width = trigger_width.clamp(0., width / 2.);
-
-        let delta = if x < trigger_width {
-            -(trigger_width - x)
-        } else if width - x < trigger_width {
-            trigger_width - (width - x)
-        } else {
-            0.
-        };
-
-        let delta = if trigger_width < 0.01 {
-            // Sanity check for trigger-width 0 or small window sizes.
-            0.
-        } else {
-            // Normalize to [0, 1].
-            delta / trigger_width
-        };
-        let delta = delta * speed;
-
-        self.scrolling.dnd_scroll_gesture_scroll(delta)
-    }
-
-    pub fn dnd_scroll_gesture_end(&mut self) {
-        self.scrolling.dnd_scroll_gesture_end();
-    }
+    pub fn dnd_scroll_gesture_end(&mut self) {}
 
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
         if self.floating.has_window(&window) {
             self.floating.interactive_resize_begin(window, edges)
         } else {
-            self.scrolling.interactive_resize_begin(window, edges)
+            self.tiling.interactive_resize_begin(window, edges)
         }
     }
 
@@ -1990,7 +2433,7 @@ impl<W: LayoutElement> Workspace<W> {
         if self.floating.has_window(window) {
             self.floating.interactive_resize_update(window, delta)
         } else {
-            self.scrolling.interactive_resize_update(window, delta)
+            self.tiling.interactive_resize_update(window, delta)
         }
     }
 
@@ -1999,11 +2442,11 @@ impl<W: LayoutElement> Workspace<W> {
             if self.floating.has_window(window) {
                 self.floating.interactive_resize_end(Some(window));
             } else {
-                self.scrolling.interactive_resize_end(Some(window));
+                self.tiling.interactive_resize_end(Some(window));
             }
         } else {
             self.floating.interactive_resize_end(None);
-            self.scrolling.interactive_resize_end(None);
+            self.tiling.interactive_resize_end(None);
         }
     }
 
@@ -2018,24 +2461,75 @@ impl<W: LayoutElement> Workspace<W> {
         self.floating.logical_to_size_frac(logical_pos)
     }
 
+    pub fn adjust_floating_tree_size(
+        &mut self,
+        root: NodeId,
+        edge: Option<ResizeEdge>,
+        horizontal: bool,
+        amount: i32,
+        automatic_maximum: Size<f64, Logical>,
+    ) -> bool {
+        self.floating
+            .adjust_tree_size(root, edge, horizontal, amount, automatic_maximum)
+    }
+
+    /// See [`FloatingLayout::tree_root_resize_begin`].
+    pub fn floating_tree_resize_begin(
+        &mut self,
+        window: W::Id,
+        edges: ResizeEdge,
+        automatic_maximum: Size<f64, Logical>,
+    ) -> bool {
+        self.floating
+            .tree_root_resize_begin(window, edges, automatic_maximum)
+    }
+
+    /// The tiling tree of the floating group rooted at `root`, for commands
+    /// that address a split nested inside the group.
+    pub fn floating_tree_mut(&mut self, root: NodeId) -> Option<&mut TilingTree<W>> {
+        self.floating.tree_mut(root)
+    }
+
+    pub fn set_floating_tree_size(
+        &mut self,
+        root: NodeId,
+        width: Option<f64>,
+        height: Option<f64>,
+        automatic_maximum: Size<f64, Logical>,
+    ) -> bool {
+        self.floating
+            .set_tree_size(root, width, height, automatic_maximum)
+    }
+
     pub fn working_area(&self) -> Rectangle<f64, Logical> {
         self.working_area
     }
 
-    pub fn layout_config(&self) -> Option<&niri_config::LayoutPart> {
+    pub fn layout_config(&self) -> Option<&swayward_config::LayoutPart> {
         self.layout_config.as_ref()
     }
 
-    pub fn scrolling(&self) -> &ScrollingSpace<W> {
-        &self.scrolling
+    pub fn tiling(&self) -> &TilingTree<W> {
+        &self.tiling
     }
 
-    pub fn scrolling_mut(&mut self) -> &mut ScrollingSpace<W> {
-        &mut self.scrolling
+    /// Direct access to the tiling tree.
+    ///
+    /// Call tree operations through this rather than adding a `Workspace`
+    /// forwarder. Keep a `Workspace` wrapper only when it also maintains
+    /// workspace state: `floating_is_active`, output enter/leave for moved
+    /// windows, or option refreshes such as smart gaps.
+    pub fn tiling_mut(&mut self) -> &mut TilingTree<W> {
+        &mut self.tiling
     }
 
-    pub fn floating(&self) -> &FloatingSpace<W> {
+    pub fn floating(&self) -> &FloatingLayout<W> {
         &self.floating
+    }
+
+    #[cfg(test)]
+    pub fn floating_mut(&mut self) -> &mut FloatingLayout<W> {
+        &mut self.floating
     }
 
     #[cfg(test)]
@@ -2046,9 +2540,11 @@ impl<W: LayoutElement> Workspace<W> {
         assert!(scale > 0.);
         assert!(scale.is_finite());
 
-        let options = Options::clone(&self.base_options)
-            .with_merged_layout(self.layout_config.as_ref())
-            .adjusted_for_scale(scale);
+        let mut options =
+            Options::clone(&self.base_options).with_merged_layout(self.layout_config.as_ref());
+        options.layout.gaps = self.gaps;
+        options.layout.outer_gaps = self.outer_gaps;
+        let options = options.adjusted_for_scale(scale);
         assert_eq!(
             &*self.options, &options,
             "options must be base options adjusted for scale"
@@ -2063,11 +2559,11 @@ impl<W: LayoutElement> Workspace<W> {
             options.layout.background_color.to_array_unpremul(),
         );
 
-        assert_eq!(self.view_size, self.scrolling.view_size());
-        assert_eq!(self.working_area, self.scrolling.parent_area());
-        assert_eq!(&self.clock, self.scrolling.clock());
-        assert!(Rc::ptr_eq(&self.options, self.scrolling.options()));
-        self.scrolling.verify_invariants();
+        assert_eq!(self.view_size, self.tiling.view_size());
+        assert_eq!(self.working_area, self.tiling.parent_area());
+        assert_eq!(&self.clock, self.tiling.clock());
+        assert!(Rc::ptr_eq(&self.options, self.tiling.options()));
+        self.tiling.check_invariants();
 
         assert_eq!(self.view_size, self.floating.view_size());
         assert_eq!(self.working_area, self.floating.working_area());
@@ -2079,11 +2575,6 @@ impl<W: LayoutElement> Workspace<W> {
             assert!(
                 !self.floating_is_active.get(),
                 "when floating is empty it must never be active"
-            );
-        } else if self.scrolling.is_empty() {
-            assert!(
-                self.floating_is_active.get(),
-                "when scrolling is empty but floating isn't, floating should be active"
             );
         }
 
@@ -2113,19 +2604,56 @@ impl<W: LayoutElement> Workspace<W> {
     }
 }
 
-pub(super) fn compute_working_area(output: &Output) -> Rectangle<f64, Logical> {
+pub(crate) fn compute_working_area(output: &Output) -> Rectangle<f64, Logical> {
     layer_map_for_output(output).non_exclusive_zone().to_f64()
 }
 
+/// Sway's `gaps_to_edge` (sway/sway/tree/view.c:344-347) reads the workspace's
+/// `current_gaps`, which `workspace_add_gaps` has already reduced for smart gaps, so it
+/// compares the gapped working area rather than the configured outer gaps.
+fn gaps_to_edge(area: Rectangle<f64, Logical>, working_area: Rectangle<f64, Logical>) -> bool {
+    working_area != area
+}
+
+pub(super) fn apply_outer_gaps(
+    mut area: Rectangle<f64, Logical>,
+    outer: swayward_config::OuterGaps,
+    inner: f64,
+) -> Rectangle<f64, Logical> {
+    let mut left = (outer.left + inner).max(0.);
+    let mut right = (outer.right + inner).max(0.);
+    let mut top = (outer.top + inner).max(0.);
+    let mut bottom = (outer.bottom + inner).max(0.);
+
+    if area.size.w - left - right < 100. && left + right > 0. {
+        let total = (area.size.w - 100.).max(0.);
+        let left_fraction = left / (left + right);
+        left = (left_fraction * total).trunc();
+        right = total - left;
+    }
+    if area.size.h - top - bottom < 60. && top + bottom > 0. {
+        let total = (area.size.h - 60.).max(0.);
+        let top_fraction = top / (top + bottom);
+        top = (top_fraction * total).trunc();
+        bottom = total - top;
+    }
+
+    area.loc.x += left;
+    area.loc.y += top;
+    area.size.w -= left + right;
+    area.size.h -= top + bottom;
+    area
+}
+
 fn compute_workspace_shadow_config(
-    config: niri_config::WorkspaceShadow,
+    config: swayward_config::WorkspaceShadow,
     view_size: Size<f64, Logical>,
-) -> niri_config::Shadow {
+) -> swayward_config::Shadow {
     // Gaps between workspaces are a multiple of the view height, so shadow settings should also be
     // normalized to the view height to prevent them from overlapping on lower resolutions.
     let norm = view_size.h / 1080.;
 
-    let mut config = niri_config::Shadow::from(config);
+    let mut config = swayward_config::Shadow::from(config);
     config.softness *= norm;
     config.spread *= norm;
     config.offset.x.0 *= norm;

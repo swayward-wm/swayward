@@ -22,7 +22,7 @@ use smithay::wayland::virtual_keyboard::{
     VirtualKeyboardSpecialEvent,
 };
 
-use crate::niri::{SavedKeyboardState, State};
+use crate::swayward::{SavedKeyboardState, State};
 
 /// Virtual keyboard keymap (which temporarily replaces the shared seat one).
 #[derive(Debug)]
@@ -57,7 +57,7 @@ impl VirtualKeyboardHandler for State {
             }) => {
                 self.activate_virtual_keyboard_keymap(&device);
 
-                let keyboard = self.niri.seat.get_keyboard().unwrap();
+                let keyboard = self.swayward.seat.get_keyboard().unwrap();
                 keyboard.with_xkb_state(self, |mut context| {
                     context.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group);
                 });
@@ -72,7 +72,7 @@ impl VirtualKeyboardHandler for State {
                 // and not sent any key/modifier events afterwards before
                 // removing the device.
                 let active = self
-                    .niri
+                    .swayward
                     .virtual_keyboard_keymap
                     .as_ref()
                     .is_some_and(|active| active.device == device);
@@ -121,7 +121,7 @@ impl VirtualKeyboardHandler for State {
 impl State {
     /// Whether the virtual keyboard belongs to the input method that has grabbed the keyboard.
     pub fn is_input_method_virtual_keyboard(&self, device: &VirtualKeyboardDevice) -> bool {
-        let grab_client = self.niri.seat.input_method().keyboard_grab_client();
+        let grab_client = self.swayward.seat.input_method().keyboard_grab_client();
         grab_client.is_some() && grab_client == device.client()
     }
 
@@ -137,7 +137,7 @@ impl State {
 
         // The modifiers associated with the physical key went to the input method
         // rather than to the surface, so always send the current ones.
-        let keyboard = self.niri.seat.get_keyboard().unwrap();
+        let keyboard = self.swayward.seat.get_keyboard().unwrap();
         keyboard.input_forward_bypassing_grab(
             self,
             event.key_code(),
@@ -157,7 +157,7 @@ impl State {
             return;
         };
 
-        if let Some(active) = &mut self.niri.virtual_keyboard_keymap {
+        if let Some(active) = &mut self.swayward.virtual_keyboard_keymap {
             if active.keymap.id() == keymap.id() {
                 // Another virtual keyboard may have installed an identical
                 // keymap. Take ownership of it anyway, so that removing that
@@ -178,18 +178,18 @@ impl State {
         // Save the state from before the first virtual keyboard keymap, since
         // swapping keymaps resets it, and a virtual keyboard should neither
         // affect nor be affected by it.
-        let saved = match &self.niri.virtual_keyboard_keymap {
+        let saved = match &self.swayward.virtual_keyboard_keymap {
             Some(active) => active.saved,
             None => self.current_keyboard_state(),
         };
 
-        let keyboard = self.niri.seat.get_keyboard().unwrap();
+        let keyboard = self.swayward.seat.get_keyboard().unwrap();
         if let Err(err) = keyboard.set_keymap_from_keymap_file(self, keymap.clone()) {
             warn!("error setting virtual keyboard keymap: {err:?}");
             return;
         }
 
-        self.niri.virtual_keyboard_keymap = Some(VirtualKeyboardKeymap {
+        self.swayward.virtual_keyboard_keymap = Some(VirtualKeyboardKeymap {
             device: device.clone(),
             keymap,
             saved,
@@ -202,25 +202,29 @@ impl State {
     /// The configured keymap was saved as text before the virtual keyboard's replaced it, so this
     /// doesn't re-read the xkb file or recompile the xkb config unnecessarily.
     pub fn restore_configured_keymap(&mut self) {
-        let Some(active) = self.niri.virtual_keyboard_keymap.take() else {
+        let Some(active) = self.swayward.virtual_keyboard_keymap.take() else {
             return;
         };
 
-        let keyboard = self.niri.seat.get_keyboard().unwrap();
-        let restored = self.niri.configured_keymap.clone().is_some_and(|keymap| {
-            keyboard
-                .set_keymap_from_keymap_file(self, keymap)
-                .inspect_err(|err| warn!("error restoring configured keymap: {err:?}"))
-                .is_ok()
-        });
+        let keyboard = self.swayward.seat.get_keyboard().unwrap();
+        let restored = self
+            .swayward
+            .configured_keymap
+            .clone()
+            .is_some_and(|keymap| {
+                keyboard
+                    .set_keymap_from_keymap_file(self, keymap)
+                    .inspect_err(|err| warn!("error restoring configured keymap: {err:?}"))
+                    .is_ok()
+            });
 
         if !restored {
             // Shouldn't happen unless there's an xkbcommon bug or configured_keymap somehow ends
             // up none while a virtual keymap is active, but fall back to loading it from the
             // config.
             error!("failed to restore the configured keymap, reloading it from the config");
-            self.niri.virtual_keyboard_keymap = Some(active);
-            self.niri.configured_keymap = None;
+            self.swayward.virtual_keyboard_keymap = Some(active);
+            self.swayward.configured_keymap = None;
             self.load_configured_keymap();
             return;
         }
@@ -231,18 +235,18 @@ impl State {
 
     /// Returns the configured keymap as XKB_KEYMAP_FORMAT_TEXT_V1.
     fn configured_keymap(&mut self) -> KeymapFile {
-        if let Some(keymap) = &self.niri.configured_keymap {
+        if let Some(keymap) = &self.swayward.configured_keymap {
             return keymap.clone();
         }
 
         // The seat has the configured keymap while no virtual keyboard keymap is active.
-        if self.niri.virtual_keyboard_keymap.is_some() {
+        if self.swayward.virtual_keyboard_keymap.is_some() {
             error!("virtual_keyboard_keymap must be None when resetting configured_keymap");
         }
 
-        let keyboard = self.niri.seat.get_keyboard().unwrap();
+        let keyboard = self.swayward.seat.get_keyboard().unwrap();
         let keymap = keyboard.keymap_file();
-        self.niri.configured_keymap = Some(keymap.clone());
+        self.swayward.configured_keymap = Some(keymap.clone());
         keymap
     }
 }

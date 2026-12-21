@@ -1,142 +1,225 @@
-<h1 align="center"><img alt="niri" src="https://github.com/user-attachments/assets/07d05cd0-d5dc-4a28-9a35-51bae8f119a0"></h1>
-<p align="center">A scrollable-tiling Wayland compositor.</p>
-<p align="center">
-    <a href="https://matrix.to/#/#niri:matrix.org"><img alt="Matrix" src="https://img.shields.io/badge/matrix-%23niri-blue?logo=matrix"></a>
-    <a href="https://github.com/niri-wm/niri/blob/main/LICENSE"><img alt="GitHub License" src="https://img.shields.io/github/license/niri-wm/niri"></a>
-    <a href="https://github.com/niri-wm/niri/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/niri-wm/niri?logo=github"></a>
-</p>
+<p align="center"><img src="docs/wiki/logo/swayward-logo.svg" alt="swayward logo: a sapling drawn as a neon circuit tree on an isometric island" width="256"></p>
 
-<p align="center">
-    <a href="https://niri-wm.github.io/niri/Getting-Started.html">Getting Started</a> | <a href="https://niri-wm.github.io/niri/Configuration%3A-Introduction.html">Configuration</a> | <a href="https://github.com/niri-wm/niri/discussions/325">Setup&nbsp;Showcase</a>
-</p>
+# swayward
 
-<img width="1280" height="720" alt="niri with a few windows open" src="https://github.com/user-attachments/assets/dea5909e-1859-4aaa-9d88-d37f9663e00b" />
+An i3/sway-compatible tiling Wayland compositor, built in Rust on Smithay.
 
-## About
+swayward is a fork of [niri](https://github.com/YaLTeR/niri) that keeps niri's
+rendering, backend, protocol, and portal code, and replaces the scrollable
+strip with i3's nested container tree: splits inside splits, tabbed and stacked
+containers, marks, criteria, the scratchpad, and sway's IPC protocol on
+`SWAYSOCK`.
 
-Windows are arranged in columns on an infinite strip going to the right.
-Opening a new window never causes existing windows to resize.
+Waybar's sway modules, `swaymsg`, i3ipc-python, autotiling, Quickshell's I3
+model, and DankMaterialShell work unmodified for the surfaces tested in the
+[client coverage matrix](docs/SWAY_IPC_ECOSYSTEM.md).
 
-Every monitor has its own separate window strip.
-Windows can never "overflow" onto an adjacent monitor.
+Status: beta. Daily-driven on Fedora 45 (single-monitor with Waybar and kanshi,
+and dual-monitor with DankMaterialShell and Noctalia 5), and on a multi-monitor
+setup by a contributor. It is a compositor, so a crash takes your session.
 
-Workspaces are dynamic and arranged vertically.
-Every monitor has an independent set of workspaces, and there's always one empty workspace present all the way down.
+![Four windows tiled by swayward over a wallpaper, with Waybar across the top: a terminal on the left, and on the right a tabbed container whose visible tab splits a terminal above Yazi](docs/wiki/_assets/shots/readme-desktop-v2.png)
 
-The workspace arrangement is preserved across disconnecting and connecting monitors where it makes sense.
-When a monitor disconnects, its workspaces will move to another monitor, but upon reconnection they will move back to the original monitor.
+A `splitv` inside a tabbed container inside a `splith`, with Waybar across the
+top. See [Cult of the Tree](https://github.com/swayward-wm/swayward/wiki/Sway-School)
+for more examples, [who planted the tree](https://github.com/swayward-wm/swayward/wiki/Who-Planted-The-Tree)
+for the history, and the [FAQ](https://github.com/swayward-wm/swayward/wiki/FAQ#why-does-swayward-exist)
+for how swayward fits alongside sway, SwayFX, hy3, and niri. If you want a
+scrollable strip, use [niri](https://github.com/YaLTeR/niri) — swayward does
+not offer a scrollable mode.
 
-## Features
+## How compatibility is measured
 
-- Built from the ground up for scrollable tiling
-- [Dynamic workspaces](https://niri-wm.github.io/niri/Workspaces.html) like in GNOME
-- An [Overview](https://github.com/user-attachments/assets/379a5d1f-acdb-4c11-b36c-e85fd91f0995) that zooms out workspaces and windows
-- Built-in screenshot UI
-- Monitor and window screencasting through xdg-desktop-portal-gnome
-    - You can [block out](https://niri-wm.github.io/niri/Configuration%3A-Window-Rules.html#block-out-from) sensitive windows from screencasts
-    - [Dynamic cast target](https://niri-wm.github.io/niri/Screencasting.html#dynamic-screencast-target) that can change what it shows on the go
-- [Touchpad](https://github.com/niri-wm/niri/assets/1794388/946a910e-9bec-4cd1-a923-4a9421707515) and [mouse](https://github.com/niri-wm/niri/assets/1794388/8464e65d-4bf2-44fa-8c8e-5883355bd000) gestures
-- Group windows into [tabs](https://niri-wm.github.io/niri/Tabs.html)
-- Configurable layout: gaps, borders, struts, window sizes
-- [Gradient borders](https://niri-wm.github.io/niri/Configuration%3A-Layout.html#gradients) with Oklab and Oklch support
-- [Background blur](https://niri-wm.github.io/niri/Window-Effects.html) for windows and layer-shell surfaces
-- [Animations](https://github.com/niri-wm/niri/assets/1794388/ce178da2-af9e-4c51-876f-8709c241d95e) with support for [custom shaders](https://github.com/niri-wm/niri/assets/1794388/27a238d6-0a22-4692-b794-30dc7a626fad)
-- Live-reloading config
-- Works with [screen readers](https://niri-wm.github.io/niri/Accessibility.html)
+swayward is measured against sway 1.12 by the separate
+[sway IPC oracle](https://github.com/swayward-wm/sway-ipc-oracle), using the
+same black-box runners that record sway itself. Anyone can rerun it from a
+clean checkout.
 
-## Video Demo
+<!-- i3-suite-summary:sway-compat generated from the pinned oracle; do not edit by hand -->
+Swayward snapshot `swayward-fc39ac88` against sway 1.12, from oracle [`92945a6e`](https://github.com/swayward-wm/sway-ipc-oracle/tree/92945a6ea5137be392f0db677b45b822c9bb505b).
 
-https://github.com/niri-wm/niri/assets/1794388/bce834b0-f205-434e-a027-b373495f9729
+| Sway-compatibility corpus (reference: sway 1.12) | Match | Mismatch | Unstable |
+|---|---:|---:|---:|
+| Hand-picked state scenarios | 4,970 | 17 | 0 |
+| Event streams | 45 | 0 | 0 |
+| States reached by i3's test sequences | 4,151 | 9 | 0 |
+| Random 20-step sequences | 466 | 33 | 1 |
+| Malformed commands | 195 | 0 | 0 |
+| Broken IPC framing | 6 | 4 | 0 |
+<!-- end i3-suite-summary:sway-compat -->
 
-Also check out these videos that showcase a lot of the niri functionality:
+The oracle lists every mismatch with its reason. A random sequence records only
+its first difference, so one difference marks the whole run. The framing
+mismatches are deliberate: swayward disconnects or returns an error where sway
+waits.
 
-- [Niri Is My New Favorite Wayland Compositor](https://www.youtube.com/watch?v=DeYx2exm04M) by Brodie Robertson
-- [How Is niri This Good? Live Demo + Config](https://www.youtube.com/watch?v=7XmD5UyyhZQ) by Nick Janetakis
+Other checks (details in
+[Testing and conformance](https://github.com/swayward-wm/swayward/wiki/Testing-and-Conformance)):
 
-## Status
+- i3's own test suite runs unchanged through the oracle and in CI, where its
+  green files gate every push ([i3 suite results](docs/I3_SUITE_RESULTS.md)).
+- A randomized layout property suite runs on every push in release mode,
+  checking tree invariants after every operation.
+- A nightly live IPC soak drives a release build with command fuzz, wire fuzz,
+  and random commands with output hotplug; every request must get a reply and
+  the log must stay free of `ERROR` and panics.
+- The oracle's [results page](https://github.com/swayward-wm/sway-ipc-oracle/blob/main/docs/results.md)
+  measures i3, sway, and other sway-IPC compositors under the same rules.
 
-Niri is stable for day-to-day use and does most things expected of a Wayland compositor.
-Many people are daily-driving niri, and are happy to help in our [Matrix channel].
+## Beta feedback
 
-Give it a try!
-Follow the instructions on the [Getting Started](https://niri-wm.github.io/niri/Getting-Started.html) page.
-Grab a desktop shell like [Dux Modular Shell] or [Noctalia] (or build a more traditional setup): niri by itself is not a complete desktop environment.
-Also check out [awesome-niri], a list of niri-related links and projects.
+If you try it, the most helpful reports are: running your sway or i3 config
+through [`contrib/sway-to-kdl`](contrib/sway-to-kdl), differences from sway not
+already listed in
+[Differences from sway](https://github.com/swayward-wm/swayward/wiki/Differences-from-Sway),
+edge cases with deeply nested splits or scratchpad timing, and confusing docs.
+[Open an issue](https://github.com/swayward-wm/swayward/issues) with what you
+ran, what happened, and what you expected.
 
-Here are some points you may have questions about:
+## Install
 
-- **Multi-monitor**: yes, a core part of the design from the very start. Mixed DPI works.
-- **Fractional scaling**: yes, plus all niri UI stays pixel-perfect.
-- **NVIDIA**: seems to work fine.
-- **Floating windows**: yes, starting from niri 25.01.
-- **Input devices**: niri supports tablets, touchpads, and touchscreens.
-You can map the tablet to a specific monitor, or use [OpenTabletDriver].
-We have touchpad gestures, but no touchscreen gestures yet.
-- **Wlr protocols**: yes, we have most of the important ones like layer-shell, gamma-control, screencopy.
-You can check on [wayland.app](https://wayland.app) at the bottom of each protocol's page.
-- **Performance**: while I run niri on beefy machines, I try to stay conscious of performance.
-I've seen someone use it fine on an Eee PC 900 from 2008, of all things.
-- **Xwayland**: [integrated](https://niri-wm.github.io/niri/Xwayland.html#using-xwayland-satellite) via xwayland-satellite starting from niri 25.08.
+Prebuilt x86_64 packages are on the
+[release page](https://github.com/swayward-wm/swayward/releases):
 
-## Media
+| File | For |
+|---|---|
+| `swayward_VERSION_amd64.deb` | Ubuntu 24.04 |
+| `swayward-VERSION-fedora44-x86_64.rpm` | Fedora 44 |
+| `swayward-VERSION-fedora45-x86_64.rpm` | Fedora 45 |
+| `swayward-VERSION-arch-x86_64.pkg.tar.zst` | Arch |
+| `swayward-VERSION-ubuntu24.04-x86_64.tar.gz` | prebuilt binaries, with a `.sha256` |
 
-[niri: Making a Wayland compositor in Rust](https://youtu.be/Kmz8ODolnDg?list=PLRdS-n5seLRqrmWDQY4KDqtRMfIwU0U3T) · *December 2024*
+Each package is installed and executed in a clean container before release. The
+tarball targets Ubuntu 24.04 (GLIBC 2.39 and `libdisplay-info.so.1`). See
+[Getting started](https://github.com/swayward-wm/swayward/wiki/Getting-Started)
+for install commands. There is no COPR or AUR package yet.
 
-My talk from the 2024 Moscow RustCon about niri, and how I do randomized property testing and profiling, and measure input latency.
-The talk is in Russian, but I prepared full English subtitles that you can find in YouTube's subtitle language selector.
+Use a `swayward-v*` release tag or a `release/YY.MM` branch (such as
+`release/26.10`); `main` is the development branch
+([Release lifecycle](docs/UPSTREAM.md#release-lifecycle)).
 
-[An interview with Ivan, the developer behind Niri](https://www.trommelspeicher.de/podcast/special_the_developer_behind_niri) · *June 2025*
+With Nix, where `VERSION` is the release version:
 
-An interview by a German tech podcast Das Triumvirat (in English).
-We talk about niri development and history, and my experience building and maintaining niri.
+```sh
+nix profile install github:swayward-wm/swayward/swayward-vVERSION
+```
 
-[A tour of the niri scrolling-tiling Wayland compositor](https://lwn.net/Articles/1025866/) · *July 2025*
+The flake provides `swayward`, `swayward-debug`, `swayward-swaymsg-shim`, and a
+dev shell (`nix flake check` runs the tests that work in the Nix sandbox).
+Without Nix, see
+[Build swayward](docs/BUILDING.md) (needs Rust 1.88+ and standard Wayland
+compositor build dependencies).
 
-An LWN article with a nice overview and introduction to niri.
+## First run
 
-[How to test a Wayland compositor?](https://youtu.be/w44fYK5z418?list=PLK4NE4dSsLlw) · *October 2026*
+Pick **Swayward** from your display manager, or run it nested in a window:
 
-My talk about some testing techniques used in niri: property-based tests, snapshot tests, client-server tests.
-The first half overlaps with my RustCon talk, the second half is new.
-The talk is in Russian, but I prepared full English subtitles that you can find in YouTube's subtitle language selector.
+```sh
+swayward
+```
 
-## Contributing
+From a source checkout, `contrib/dev-run.sh --release` starts a nested session
+and `contrib/install-session.sh` installs a **Swayward (dev)** display-manager
+entry ([Getting started](https://github.com/swayward-wm/swayward/wiki/Getting-Started)).
 
-If you'd like to help with niri, there are plenty of both coding- and non-coding-related ways to do so.
-See [CONTRIBUTING.md](https://github.com/niri-wm/niri/blob/main/CONTRIBUTING.md) for an overview.
+Defaults: `Mod` is Super (Alt when nested), `Mod+Return` opens a terminal,
+`Mod+D` runs a launcher, `Mod+Shift+Q` closes a window, `Mod+Shift+E` exits,
+and `Mod+Shift+Slash` shows the hotkey overlay. The full default config is in
+[resources/default-config.kdl](resources/default-config.kdl).
 
-## Inspiration
+## Using it
 
-Niri is heavily inspired by [PaperWM] which implements scrollable tiling on top of GNOME Shell.
+swayward exports `SWAYSOCK` and speaks sway's binary IPC:
 
-One of the reasons that prompted me to try writing my own compositor is being able to properly separate the monitors.
-Being a GNOME Shell extension, PaperWM has to work against Shell's global window coordinate space to prevent windows from overflowing.
+```sh
+swaywardmsg -t get_tree
+swaywardmsg -t get_workspaces -p
+swaywardmsg 'workspace 3'
+swaywardmsg -t subscribe -m '["window"]'
+```
 
-## Tile Scrollably Elsewhere
+`swaywardmsg` ships with swayward; `swaymsg` works too if installed. For scripts
+that call `swaymsg` by name, add a symlink:
 
-Here are some other projects which implement a similar workflow:
+```sh
+mkdir -p ~/.local/bin && ln -s "$(command -v swaywardmsg)" ~/.local/bin/swaymsg
+```
 
-- [PaperWM]: scrollable tiling on top of GNOME Shell.
-- [karousel]: scrollable tiling on top of KDE.
-- [scroll](https://github.com/dawsers/scroll) and [papersway]: scrollable tiling on top of sway/i3.
-- [Hyprland](https://wiki.hypr.land/Configuring/Layouts/Scrolling-Layout/), [mango](https://mangowm.github.io/docs/wm/window-management/layouts#scroller-layout), [Umbriel](https://docs.noctalia.dev/umbriel/layout-scrolling/) have built-in scrolling layouts.
-- [Paneru] and [PaperWM.spoon]: scrollable tiling on top of macOS.
+Make sure `~/.local/bin` is on your `PATH`. With Nix, the flake's optional
+`swayward-swaymsg-shim` package installs the same symlink:
 
-## Contact
+```sh
+nix profile install github:swayward-wm/swayward#swayward-swaymsg-shim
+```
 
-Our main communication channel is a Matrix chat, feel free to join and ask a question: https://matrix.to/#/#niri:matrix.org
+The `swayward` package itself stays collision-free with `sway`, because it only
+installs `swaywardmsg`; the shim is a separate, optional package. Installing the
+shim alongside `sway` in the same Nix profile does collide, since both provide
+`bin/swaymsg`.
 
-We also have a community Discord server: https://discord.gg/vT8Sfjy7sx
+### Screen sharing and portals
 
-[PaperWM]: https://github.com/paperwm/PaperWM
-[waybar]: https://github.com/Alexays/Waybar
-[fuzzel]: https://codeberg.org/dnkl/fuzzel
-[awesome-niri]: https://github.com/niri-wm/awesome-niri
-[karousel]: https://github.com/peterfajdiga/karousel
-[papersway]: https://spwhitton.name/tech/code/papersway/
-[Paneru]: https://github.com/karinushka/paneru
-[PaperWM.spoon]: https://github.com/mogenson/PaperWM.spoon
-[Matrix channel]: https://matrix.to/#/#niri:matrix.org
-[OpenTabletDriver]: https://opentabletdriver.net/
-[Dux Modular Shell]: https://duxlabs.dev/
-[Noctalia]: https://noctalia.dev/
+swayward defaults to `xdg-desktop-portal-gnome` (GNOME window/monitor picker,
+PipeWire streams, dynamic cast target) rather than `xdg-desktop-portal-wlr`.
+Remote desktop and input injection are not implemented. See
+[Important software](https://github.com/swayward-wm/swayward/wiki/Important-Software)
+for required packages.
+
+Waybar 0.15.0 is smoke-tested unmodified. Mako, swaybg, swayidle, and swaylock
+use standard Wayland protocols. See
+[Sway compatibility](https://github.com/swayward-wm/swayward/wiki/Sway-Compatibility)
+for IPC script boundaries.
+
+### Configuration
+
+swayward is IPC-compatible with sway, not config-compatible. It uses typed KDL
+so it can keep niri's animation and rendering settings.
+
+Translate an existing sway config with the bundled converter:
+
+```sh
+swayward-sway-to-kdl ~/.config/sway/config >~/.config/swayward/config.kdl
+swayward validate -c ~/.config/swayward/config.kdl
+```
+
+Unsupported directives are reported instead of silently dropped. See
+[Migrate a sway config](docs/SWAY_CONFIG_MIGRATION.md).
+
+## What differs from sway
+
+See [Differences from sway](https://github.com/swayward-wm/swayward/wiki/Differences-from-Sway)
+for the full list with citations into sway's source. The main differences:
+
+- X11 identity is flattened: Xwayland runs through `xwayland-satellite`, which
+  presents ordinary `xdg_toplevel` surfaces, so separate X11 class, instance,
+  role, and XID do not cross the boundary.
+- No `bar {}` block: configure Waybar directly.
+- No in-place restart: config reload works; replacing the process while keeping
+  clients does not (sway has no runtime `restart` either).
+- Incomplete IPC surface: unimplemented requests, events, criteria, and command
+  forms return structured failures rather than pretending to succeed.
+
+## Developed with AI assistance
+
+swayward was built largely with AI assistance. A human reviews every change and
+is responsible for it, following the Linux kernel's rule that
+[AI does not sign off](https://www.kernel.org/doc/html/next/process/coding-assistants.html).
+Much of that effort went into the test machinery described above.
+
+## Credits
+
+swayward is forked from niri at commit `9e72e491` and keeps its git history
+([Fork base](docs/FORK-BASE.md)).
+
+- [niri](https://github.com/YaLTeR/niri) by Ivan Molodetskikh: the compositor
+  this is built on.
+- [Smithay](https://github.com/Smithay/smithay): the Wayland compositor toolkit
+  underneath.
+- [sway](https://github.com/swaywm/sway): the IPC protocol and reference
+  behaviour.
+- [i3](https://i3wm.org): the tree model and conformance suite.
+
+Licensed under GPL-3.0-or-later. The i3 tests in
+[sway-ipc-oracle](https://github.com/swayward-wm/sway-ipc-oracle) keep their
+upstream BSD licence. Code ported from sway carries sway's MIT notice in
+[`THIRD-PARTY.md`](THIRD-PARTY.md).

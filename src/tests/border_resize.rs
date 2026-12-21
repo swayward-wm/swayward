@@ -1,0 +1,519 @@
+//! A plain left drag on a window border resizes it, as sway does with no
+//! modifier held (`sway/sway/input/seatop_default.c:396-410`). Only an edge
+//! shared with a sibling counts for a tiled window; an edge against the
+//! workspace is left alone (`find_resize_edge`, `:111-118`).
+//!
+//! `input { gap-resize }` extends the same drag to the gap between two tiled
+//! windows, for borderless setups. Sway has no such handle.
+
+use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
+use smithay::utils::Point;
+use swayward_config::Config;
+use wayland_client::protocol::wl_pointer::ButtonState;
+use wayland_client::protocol::wl_surface::WlSurface;
+
+use super::client::ClientId;
+use super::*;
+
+const OUTPUT: (u16, u16) = (400, 200);
+const BTN_LEFT: u32 = 0x110;
+
+fn config(border_resize: bool) -> Config {
+    config_from(&format!(
+        r#"
+        input {{ border-resize {border_resize}; }}
+        layout {{
+            gaps 0
+            default-border "pixel" width=4
+            border {{ on; width 4; }}
+        }}
+        "#
+    ))
+}
+
+/// Borderless with a 10px gap, left and right edges at x 10 and 390, so the
+/// shared gap spans x in [195, 205).
+fn gap_config(gap_resize: bool) -> Config {
+    config_from(&format!(
+        r#"
+        input {{ gap-resize {gap_resize}; }}
+        layout {{
+            gaps 10
+            default-border "none"
+            border {{ off; }}
+        }}
+        "#
+    ))
+}
+
+fn config_from(extra: &str) -> Config {
+    Config::parse_mem(&format!("animations {{ off; }}\n{extra}")).unwrap()
+}
+
+fn commit_configured(f: &mut Fixture, id: ClientId, surface: &WlSurface) {
+    let window = f.client(id).window(surface);
+    let (serial, configure) = window.configures_received.last().unwrap();
+    if window.last_acked_configure == Some(*serial) {
+        return;
+    }
+    let size = configure.size;
+    window.set_size(size.0 as u16, size.1 as u16);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+}
+
+fn tile_widths(f: &mut Fixture) -> Vec<f64> {
+    let workspace = f.swayward().layout.active_workspace().unwrap();
+    let mut tiles: Vec<_> = workspace
+        .tiles_with_render_positions()
+        .map(|(tile, pos, _)| (pos.x, tile.tile_size().w))
+        .collect();
+    tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    tiles.into_iter().map(|(_, w)| w).collect()
+}
+
+struct Setup {
+    f: Fixture,
+    id: ClientId,
+    pointer: ZwlrVirtualPointerV1,
+    surfaces: [WlSurface; 2],
+}
+
+fn setup(border_resize: bool) -> Setup {
+    setup_with(config(border_resize), [200., 200.])
+}
+
+fn setup_with(config: Config, widths: [f64; 2]) -> Setup {
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, OUTPUT);
+    let id = f.add_client();
+    let left = windows::map_window(&mut f, id, windows::WindowSpec::sized(100, 100));
+    let right = windows::map_window(&mut f, id, windows::WindowSpec::sized(100, 100));
+    commit_configured(&mut f, id, &left);
+    commit_configured(&mut f, id, &right);
+    assert_eq!(tile_widths(&mut f), widths);
+
+    let pointer = {
+        let state = &f.client(id).state;
+        state
+            .virtual_pointer_manager
+            .as_ref()
+            .unwrap()
+            .create_virtual_pointer(state.seat.as_ref(), &state.qh, ())
+    };
+    Setup {
+        f,
+        id,
+        pointer,
+        surfaces: [left, right],
+    }
+}
+
+/// Presses at `x`, drags by `dx`, releases, all at mid-height, and lets both
+/// clients commit whatever size they were configured to.
+fn drag(s: &mut Setup, x: u32, dx: i32) {
+    let Setup {
+        f,
+        id,
+        pointer,
+        surfaces,
+    } = s;
+    let id = *id;
+    let (w, h) = (u32::from(OUTPUT.0), u32::from(OUTPUT.1));
+    pointer.motion_absolute(1, x, h / 2, w, h);
+    pointer.frame();
+    f.roundtrip(id);
+    pointer.button(2, BTN_LEFT, ButtonState::Pressed);
+    pointer.frame();
+    f.roundtrip(id);
+    pointer.motion(3, f64::from(dx), 0.);
+    pointer.frame();
+    f.roundtrip(id);
+    pointer.button(4, BTN_LEFT, ButtonState::Released);
+    pointer.frame();
+    f.double_roundtrip(id);
+    for surface in surfaces.iter() {
+        commit_configured(f, id, surface);
+    }
+}
+
+#[test]
+fn dragging_a_shared_border_resizes_both_neighbours() {
+    let mut s = setup(true);
+
+    // The left window's right border covers x in [196, 200).
+    drag(&mut s, 198, 50);
+
+    assert_eq!(tile_widths(&mut s.f), [250., 150.]);
+}
+
+#[test]
+fn an_outer_border_is_not_a_resize_handle() {
+    let mut s = setup(true);
+
+    // The left window's left border touches the workspace edge.
+    drag(&mut s, 1, 50);
+
+    assert_eq!(tile_widths(&mut s.f), [200., 200.]);
+}
+
+#[test]
+fn border_resize_false_leaves_the_border_inert() {
+    let mut s = setup(false);
+
+    drag(&mut s, 198, 50);
+
+    assert_eq!(tile_widths(&mut s.f), [200., 200.]);
+}
+
+#[test]
+fn dragging_the_gap_between_tiles_resizes_both_neighbours() {
+    let mut s = setup_with(gap_config(true), [185., 185.]);
+
+    drag(&mut s, 200, 50);
+
+    // The split is stored as fractions and each tile is rounded on its own,
+    // so the left tile may land a pixel short.
+    let widths = tile_widths(&mut s.f);
+    assert_eq!(widths[1], 135., "{widths:?}");
+    assert!((widths[0] - 235.).abs() <= 1., "{widths:?}");
+}
+
+#[test]
+fn an_outer_gap_is_not_a_resize_handle() {
+    let mut s = setup_with(gap_config(true), [185., 185.]);
+
+    drag(&mut s, 5, 50);
+
+    assert_eq!(tile_widths(&mut s.f), [185., 185.]);
+}
+
+#[test]
+fn gap_resize_is_off_by_default() {
+    let mut s = setup_with(gap_config(false), [185., 185.]);
+
+    drag(&mut s, 200, 50);
+
+    assert_eq!(tile_widths(&mut s.f), [185., 185.]);
+}
+
+/// `[tabbed: A B] | C`, with `visible` the shown tab and focused.
+fn tabbed_setup(visible: &str) -> (Setup, [WlSurface; 3]) {
+    let mut s = setup(true);
+    let id = s.id;
+    let f = &mut s.f;
+    let [a, c] = s.surfaces.clone();
+    f.client(id).window(&a).set_title("A");
+    f.client(id).window(&c).set_title("C");
+    assert!(f.swayward().layout.focus_left());
+    assert!(crate::command::execute(f.niri_state(), "splith")[0].success);
+    let b = windows::map_window(f, id, windows::WindowSpec::sized(100, 100));
+    f.client(id).window(&b).set_title("B");
+    assert!(crate::command::execute(f.niri_state(), "layout tabbed")[0].success);
+    if visible == "A" {
+        assert!(crate::command::execute(f.niri_state(), "focus left")[0].success);
+    }
+    let all = [a, b, c];
+    settle(f, id, &all);
+    assert_eq!(focused_title(f).as_deref(), Some(visible));
+    (s, all)
+}
+
+fn settle(f: &mut Fixture, id: ClientId, surfaces: &[WlSurface]) {
+    for _ in 0..3 {
+        for surface in surfaces {
+            commit_configured(f, id, surface);
+        }
+    }
+}
+
+fn focused_title(f: &mut Fixture) -> Option<String> {
+    use crate::layout::LayoutElement as _;
+    f.swayward().layout.focus().map(|mapped| mapped.title())
+}
+
+/// C's width: the tab container and C share the output, so it measures
+/// where the boundary between them sits.
+fn right_width(f: &mut Fixture) -> f64 {
+    use crate::layout::LayoutElement as _;
+    let ws = f.swayward().layout.active_workspace().unwrap();
+    ws.tiles_with_render_positions()
+        .find(|(tile, _, _)| tile.window().title() == "C")
+        .map(|(tile, _, _)| tile.tile_size().w)
+        .unwrap()
+}
+
+#[test]
+fn every_tab_resizes_from_the_border_it_shares_with_a_neighbour() {
+    // The first tab once found its tab siblings as a "neighbour" across its
+    // right edge, so the drag resized nothing. Sway only counts an exactly
+    // parallel split (`sway/sway/commands/resize.c:45-64`).
+    for visible in ["A", "B"] {
+        let (mut s, all) = tabbed_setup(visible);
+        drag(&mut s, 198, 50);
+        settle(&mut s.f, s.id, &all);
+
+        assert_eq!(right_width(&mut s.f), 150., "tab {visible} shown");
+        assert_eq!(focused_title(&mut s.f).as_deref(), Some(visible));
+    }
+}
+
+/// Recommits `surface` like a client drawing its own decorations: the buffer
+/// is `margin` larger on every side than the window geometry, and the
+/// default input region covers all of it.
+fn commit_with_csd_margin(f: &mut Fixture, id: ClientId, surface: &WlSurface, margin: i32) {
+    let window = f.client(id).window(surface);
+    let (w, h) = window.configures_received.last().unwrap().1.size;
+    window.set_size((w + margin * 2) as u16, (h + margin * 2) as u16);
+    window.xdg_surface.set_window_geometry(margin, margin, w, h);
+    window.commit();
+    f.double_roundtrip(id);
+}
+
+#[test]
+fn a_tiled_window_input_margin_does_not_cover_the_gap() {
+    // Sway clips a tiled view to its geometry, input included
+    // (`sway/sway/tree/view.c:1032-1062`), so the resize margin a client keeps
+    // around its own decorations never reaches into the gap.
+    let mut s = setup_with(gap_config(true), [185., 185.]);
+    let left = s.surfaces[0].clone();
+    commit_with_csd_margin(&mut s.f, s.id, &left, 10);
+
+    let output = s.f.niri_output(1);
+    let over_gap =
+        s.f.swayward()
+            .layout
+            .window_under(&output, (200., 100.).into());
+    assert!(over_gap.is_none(), "the margin takes the gap");
+
+    // `drag` recommits both windows at their configured size after the
+    // release, which only affects what happens afterwards.
+    drag(&mut s, 200, 50);
+    let widths = tile_widths(&mut s.f);
+    assert_eq!(widths[1], 135., "{widths:?}");
+}
+
+#[test]
+fn a_popup_over_the_gap_keeps_its_input() {
+    // Only the toplevel is clipped: a menu that opens across the gap still
+    // takes the click there, rather than the gap handle.
+    let mut s = setup_with(gap_config(true), [185., 185.]);
+    let right = s.surfaces[1].clone();
+    let parent = s.f.client(s.id).window(&right).xdg_surface.clone();
+    // A 100x100 popup centred on the right window's top-left corner, at
+    // (205, 10), spans the gap at x in [195, 205) from y 10 down.
+    let popup = s.f.client(s.id).create_popup(&parent).surface.clone();
+    popup.commit();
+    s.f.double_roundtrip(s.id);
+    // The test client acks popup configures itself.
+    let buffer = {
+        let window = s.f.client(s.id).window(&right);
+        window
+            .spbm
+            .create_u32_rgba_buffer(0, 0, 0, u32::MAX, &window.qh, ())
+    };
+    // Scale the single-pixel buffer up to the 100x100 the positioner asked for.
+    let viewport = {
+        let state = &s.f.client(s.id).state;
+        state
+            .viewporter
+            .as_ref()
+            .unwrap()
+            .get_viewport(&popup, &state.qh, ())
+    };
+    viewport.set_destination(100, 100);
+    popup.attach(Some(&buffer), 0, 0);
+    popup.commit();
+    s.f.double_roundtrip(s.id);
+
+    let output = s.f.niri_output(1);
+    let hit =
+        s.f.swayward()
+            .layout
+            .window_under(&output, (200., 30.).into())
+            .map(|(_, hit)| matches!(hit, crate::layout::HitType::Input { .. }));
+    assert_eq!(hit, Some(true), "the popup lost its input over the gap");
+}
+
+/// Three 200px columns `A | B | C` with animations left on.
+fn animated_columns() -> (Fixture, ClientId, ZwlrVirtualPointerV1, [WlSurface; 3]) {
+    let config = Config::parse_mem(
+        r#"
+        input { border-resize true; }
+        layout {
+            gaps 0
+            default-border "pixel" width=4
+            border { on; width 4; }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (600, 200));
+    let id = f.add_client();
+    let surfaces = ["A", "B", "C"].map(|title| {
+        windows::map_window(
+            &mut f,
+            id,
+            windows::WindowSpec::titled_size(title, 100, 100),
+        )
+    });
+    settle(&mut f, id, &surfaces);
+    // Let the opening and insertion animations finish, so only the resize is
+    // in flight below.
+    f.swayward().clock.set_complete_instantly(true);
+    f.swayward().layout.advance_animations();
+    f.swayward().clock.set_complete_instantly(false);
+    // Keep the resize at its first frame even while clients commit sizes.
+    f.swayward().clock.set_rate(0.);
+    assert_eq!(
+        rendered_edges(&mut f),
+        [(0., 200.), (200., 400.), (400., 600.)]
+    );
+
+    let pointer = {
+        let state = &f.client(id).state;
+        state
+            .virtual_pointer_manager
+            .as_ref()
+            .unwrap()
+            .create_virtual_pointer(state.seat.as_ref(), &state.qh, ())
+    };
+    (f, id, pointer, surfaces)
+}
+
+type ColumnEdges = [(f64, f64); 3];
+type EdgeSample = (u64, ColumnEdges);
+
+/// The left and right edge each of A, B and C is drawn at right now: the
+/// render position, move animation included, and the animated tile width.
+fn rendered_edges(f: &mut Fixture) -> ColumnEdges {
+    use crate::layout::LayoutElement as _;
+    let ws = f.swayward().layout.active_workspace().unwrap();
+    ["A", "B", "C"].map(|title| {
+        ws.tiles_with_render_positions()
+            .find(|(tile, _, _)| tile.window().title() == title)
+            .map(|(tile, pos, _)| (pos.x, pos.x + tile.animated_tile_size().w))
+            .unwrap()
+    })
+}
+
+/// Presses the border at `x`, drags it by `dx` and holds, lets every client
+/// commit its new size, then samples the rendered edges at several points of
+/// the animations the drag started.
+fn edges_during_drag(x: u32, dx: i32) -> Vec<EdgeSample> {
+    let (mut f, id, pointer, surfaces) = animated_columns();
+    pointer.motion_absolute(1, x, 100, 600, 200);
+    pointer.frame();
+    f.roundtrip(id);
+    pointer.button(2, BTN_LEFT, ButtonState::Pressed);
+    pointer.frame();
+    f.roundtrip(id);
+    pointer.motion(3, f64::from(dx), 0.);
+    pointer.frame();
+    f.double_roundtrip(id);
+    settle(&mut f, id, &surfaces);
+    sample_resize_edges(&mut f)
+}
+
+fn sample_resize_edges(f: &mut Fixture) -> Vec<EdgeSample> {
+    use crate::layout::LayoutElement as _;
+    let ws = f.swayward().layout.active_workspace().unwrap();
+    for (tile, _, _) in ws.tiles_with_render_positions() {
+        assert_eq!(
+            tile.render_offset(),
+            Point::default(),
+            "{} has a move offset after resize",
+            tile.window().title(),
+        );
+    }
+
+    // Resume the clock, then step it by hand without dispatching in between.
+    let clock = &mut f.swayward().clock;
+    let start = clock.now_unadjusted();
+    clock.now();
+    clock.set_rate(1.);
+    [0, 16, 50, 100, 200, 2000]
+        .into_iter()
+        .map(|ms| {
+            let state = f.swayward();
+            state
+                .clock
+                .set_unadjusted(start + std::time::Duration::from_millis(ms));
+            state.layout.advance_animations();
+            (ms, rendered_edges(f))
+        })
+        .collect()
+}
+
+fn assert_edge_stays(samples: &[EdgeSample], edge: &str, expected: f64) {
+    let (window, right) = match edge {
+        "A.left" => (0, false),
+        "B.left" => (1, false),
+        "B.right" => (1, true),
+        "C.right" => (2, true),
+        _ => unreachable!(),
+    };
+    for (ms, edges) in samples {
+        let (left_x, right_x) = edges[window];
+        let actual = if right { right_x } else { left_x };
+        assert!(
+            (actual - expected).abs() <= 1.,
+            "{edge} is drawn at {actual} instead of {expected}, {ms} ms into the resize: {samples:?}"
+        );
+    }
+}
+
+#[test]
+fn dragging_the_left_border_keeps_the_right_edge_still_while_animating() {
+    // Issue #57: the window slid to its new origin at its new width, so its
+    // right edge overlapped the neighbour until the slide finished. No IPC
+    // request reports a mid-animation render position, so no oracle row can
+    // observe this.
+    // Grab B's left border [200, 204), not A's right border.
+    let samples = edges_during_drag(201, -50);
+
+    let last = samples.last().unwrap().1;
+    assert_eq!(last, [(0., 150.), (150., 400.), (400., 600.)]);
+    assert_edge_stays(&samples, "A.left", 0.);
+    assert_edge_stays(&samples, "B.right", 400.);
+    assert_edge_stays(&samples, "C.right", 600.);
+}
+
+#[test]
+fn dragging_the_right_border_keeps_the_neighbours_far_edge_still_while_animating() {
+    // Issue #57, the other direction: the right neighbour shrank at once
+    // while still sliding, pulling its right edge off the output edge.
+    let samples = edges_during_drag(398, 50);
+
+    let last = samples.last().unwrap().1;
+    assert_eq!(last, [(0., 200.), (200., 450.), (450., 600.)]);
+    assert_edge_stays(&samples, "A.left", 0.);
+    assert_edge_stays(&samples, "B.left", 200.);
+    assert_edge_stays(&samples, "C.right", 600.);
+}
+
+#[test]
+fn resizing_with_a_command_does_not_slide_the_tiles() {
+    for (command, expected) in [
+        (
+            "resize grow right 50 px",
+            [(0., 200.), (200., 450.), (450., 600.)],
+        ),
+        (
+            "resize grow width 50 px",
+            [(0., 175.), (175., 425.), (425., 600.)],
+        ),
+    ] {
+        let (mut f, id, _pointer, surfaces) = animated_columns();
+        assert!(crate::command::execute(f.niri_state(), "focus left")[0].success);
+        assert_eq!(focused_title(&mut f).as_deref(), Some("B"));
+        assert!(crate::command::execute(f.niri_state(), command)[0].success);
+        f.double_roundtrip(id);
+        settle(&mut f, id, &surfaces);
+
+        for (ms, edges) in sample_resize_edges(&mut f) {
+            assert_eq!(edges, expected, "{command}: {ms} ms into the resize");
+        }
+    }
+}

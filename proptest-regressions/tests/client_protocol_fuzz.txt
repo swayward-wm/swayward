@@ -1,0 +1,2 @@
+# Seeds for Wayland client lifecycle failures. Proptest replays these before
+# generating new cases; add CI failure seeds here and pin shrunk cases by name.

@@ -1,17 +1,17 @@
 [workspace]
 members = [
-    "niri-config",
-    "niri-ipc",
-    "niri-visual-tests",
+    "swayward-config",
+    "swayward-ipc",
+    "swayward-visual-tests",
 ]
 
 [workspace.package]
-version = "26.4.0"
-description = "A scrollable-tiling Wayland compositor"
+version = "26.10.0-beta.4"
+description = "An i3-compatible Wayland compositor based on niri"
 authors = ["Ivan Molodetskikh <yalterz@gmail.com>"]
 license = "GPL-3.0-or-later"
 edition = "2021"
-repository = "https://github.com/niri-wm/niri"
+repository = "https://github.com/swayward-wm/swayward"
 rust-version = "1.88"
 
 [workspace.lints.clippy]
@@ -47,7 +47,7 @@ rev = "ac5991ed2ac4280bf2af99003f21279dc7a9275f"
 # path = "../smithay/smithay-drm-extras"
 
 [package]
-name = "niri"
+name = "swayward"
 version.workspace = true
 description.workspace = true
 authors.workspace = true
@@ -57,7 +57,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 readme = "README.md"
-keywords = ["wayland", "compositor", "tiling", "smithay", "wm"]
+keywords = ["wayland", "compositor", "tiling"]
 
 [dependencies]
 accesskit = { version = "0.25", optional = true }
@@ -78,15 +78,14 @@ directories = "6.0.0"
 drm-ffi = "0.9.1"
 fastrand = "2.5.0"
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
-git-version = "0.3.9"
 glam = "0.34"
 input = { version = "0.10.0", features = ["libinput_1_21"] }
 keyframe = { version = "1.1.1", default-features = false }
 libc = "0.2.189"
 libdisplay-info = "0.3.0"
 log = { version = "0.4", features = ["max_level_trace", "release_max_level_debug"] }
-niri-config = { version = "26.4.0", path = "niri-config" }
-niri-ipc = { version = "26.4.0", path = "niri-ipc", features = ["clap"] }
+swayward-config = { version = "26.10.0-beta.4", path = "swayward-config" }
+swayward-ipc = { version = "26.10.0-beta.4", path = "swayward-ipc", features = ["clap"] }
 ordered-float = "5"
 pango = { version = "0.21.5", features = ["v1_44"] }
 pangocairo = "0.21.5"
@@ -149,7 +148,10 @@ default = ["dbus", "systemd", "xdp-gnome-screencast"]
 dbus = ["dep:zbus", "dep:accesskit", "dep:accesskit_unix"]
 # Enables systemd integration (global environment, apps in transient scopes).
 systemd = ["dbus"]
-# Enables screencasting support through xdg-desktop-portal-gnome.
+# Enables the Mutter ScreenCast D-Bus interface and PipeWire streams used by
+# swayward's default xdg-desktop-portal-gnome backend. Keep this enabled for the
+# integrated window picker and dynamic cast target. xdg-desktop-portal-wlr is a
+# less integrated fallback that uses the always-available wlr-screencopy path.
 xdp-gnome-screencast = ["dbus", "pipewire"]
 # Enables the Tracy profiler instrumentation.
 profile-with-tracy = ["profiling/profile-with-tracy", "tracy-client/default", "smithay/tracy_gpu_profiling"]
@@ -168,7 +170,7 @@ debug = "line-tables-only"
 overflow-checks = true
 lto = "thin"
 
-[profile.release.package.niri-config]
+[profile.release.package.swayward-config]
 # knuffel with chomsky generates a metric ton of debuginfo.
 debug = false
 
@@ -176,34 +178,3 @@ debug = false
 insta.opt-level = 3
 similar.opt-level = 3
 png.opt-level = 3
-
-[package.metadata.generate-rpm]
-version = "26.04"
-assets = [
-    { source = "target/release/niri", dest = "/usr/bin/", mode = "755" },
-    { source = "resources/niri-session", dest = "/usr/bin/", mode = "755" },
-    { source = "resources/niri.desktop", dest = "/usr/share/wayland-sessions/", mode = "644" },
-    { source = "resources/niri-portals.conf", dest = "/usr/share/xdg-desktop-portal/", mode = "644" },
-    { source = "resources/niri.service", dest = "/usr/lib/systemd/user/", mode = "644" },
-    { source = "resources/niri-shutdown.target", dest = "/usr/lib/systemd/user/", mode = "644" },
-    { source = "resources/rs.bxt.niri.desktop", dest = "/usr/share/applications/rs.bxt.niri.desktop", mode = "644" },
-    { source = "resources/niri.png", dest = "/usr/share/icons/hicolor/256x256/apps/niri.png", mode = "644" },
-    { source = "resources/niri.svg", dest = "/usr/share/icons/hicolor/scalable/apps/niri.svg", mode = "644" },
-]
-[package.metadata.generate-rpm.requires]
-alacritty = "*"
-fuzzel = "*"
-
-[package.metadata.deb]
-depends = "alacritty, fuzzel"
-assets = [
-    ["target/release/niri", "usr/bin/", "755"],
-    ["resources/niri-session", "usr/bin/", "755"],
-    ["resources/niri.desktop", "/usr/share/wayland-sessions/", "644"],
-    ["resources/niri-portals.conf", "/usr/share/xdg-desktop-portal/", "644"],
-    ["resources/niri.service", "/usr/lib/systemd/user/", "644"],
-    ["resources/niri-shutdown.target", "/usr/lib/systemd/user/", "644"],
-    ["resources/rs.bxt.niri.desktop", "usr/share/applications/rs.bxt.niri.desktop", "644"],
-    ["resources/niri.png", "usr/share/icons/hicolor/256x256/apps/niri.png", "644"],
-    ["resources/niri.svg", "usr/share/icons/hicolor/scalable/apps/niri.svg", "644"],
-]

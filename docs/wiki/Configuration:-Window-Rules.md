@@ -8,15 +8,15 @@ This means that you can put more generic rules first, then override them for spe
 For example:
 
 ```kdl
-// Set open-maximized to true for all windows.
+// Set open-floating to true for all windows.
 window-rule {
-    open-maximized true
+    open-floating true
 }
 
-// Then, for Alacritty, set open-maximized back to false.
+// Then, for Alacritty, set open-floating back to false.
 window-rule {
     match app-id="Alacritty"
-    open-maximized false
+    open-floating false
 }
 ```
 
@@ -43,25 +43,28 @@ window-rule {
     default-window-height { fixed 500; }
     open-on-output "Some Company CoolMonitor 1234"
     open-on-workspace "chat"
+    open-on-workspace-number "3"
     open-maximized true
     open-maximized-to-edges true
     open-fullscreen true
     open-floating true
     open-focused false
+    sway-border "pixel"
+    sway-border-width 2
+    sway-floating-border "normal"
+    sway-floating-border-width 2
+    sway-for-window-command "mark --add example"
 
     // Properties that apply continuously.
     draw-border-with-background false
     opacity 0.5
     block-out-from "screencast"
     // block-out-from "screen-capture"
-    // block-out-from "screen-capture" kind="hide"
     variable-refresh-rate true
     default-column-display "tabbed"
     default-floating-position x=100 y=200 relative-to="bottom-left"
     scroll-factor 0.75
-    pinch-sensitivity 1.25
     on-xdg-activate "focus"
-    grab-mouse-when-focused false
 
     focus-ring {
         // off
@@ -103,7 +106,6 @@ window-rule {
     clip-to-geometry true
     tiled-state true
     baba-is-float true
-    offscreen-fps 5
 
     background-effect {
         xray true
@@ -173,7 +175,7 @@ window-rule {
 }
 ```
 
-Let's look at the matchers in more detail.
+The matchers:
 
 #### `title` and `app-id`
 
@@ -197,7 +199,7 @@ window-rule {
 }
 ```
 
-You can find the title and the app ID of a window by running `niri msg pick-window` and clicking on the window in question.
+Run `swaywardmsg -t get_tree -p` to inspect each window's `name` and `app_id`.
 
 > [!TIP]
 > Another way to find the window title and app ID is to configure the `wlr/taskbar` module in [Waybar](https://github.com/Alexays/Waybar) to include them in the tooltip:
@@ -213,8 +215,8 @@ You can find the title and the app ID of a window by running `niri msg pick-wind
 Can be `true` or `false`.
 Matches active windows (same windows that have the active border / focus ring color).
 
-Every workspace on the focused monitor will have one active window.
-This means that you will usually have multiple active windows (one per workspace), and when you switch between workspaces, you can see two active windows at once.
+The focused workspace has one active leaf. Inactive workspaces can retain an active
+leaf, but those workspaces are not visible.
 
 ```kdl
 window-rule {
@@ -242,10 +244,7 @@ window-rule {
 <sup>Since: 0.1.6</sup>
 
 Can be `true` or `false`.
-Matches the window that is the "active" window in its column.
-
-Contrary to `is-active`, there is always one `is-active-in-column` window in each column.
-It is the window that was last focused in the column, i.e. the one that will gain focus if this column is focused.
+This inherited matcher is `true` for the focused leaf in the container tree. It is kept for config compatibility; the name still refers to niri's removed column layout.
 
 <sup>Since: 25.01</sup> This rule will match `true` during the initial window opening.
 
@@ -330,12 +329,12 @@ window-rule {
 <sup>Since: 0.1.6</sup>
 
 Can be `true` or `false`.
-Matches during the first 60 seconds after starting niri.
+Matches during the first 60 seconds after starting swayward.
 
-This is useful for properties like `open-on-output` which you may want to apply only right after starting niri.
+This is useful for properties like `open-on-output` which you may want to apply only right after starting swayward.
 
 ```kdl
-// Open windows on the HDMI-A-1 monitor at niri startup, but not afterwards.
+// Open windows on the HDMI-A-1 monitor at swayward startup, but not afterwards.
 window-rule {
     match at-startup=true
     open-on-output "HDMI-A-1"
@@ -346,13 +345,11 @@ window-rule {
 
 These properties apply once, when a window first opens.
 
-To be precise, they apply at the point when niri sends the initial configure request to the window.
+To be precise, they apply at the point when swayward sends the initial configure request to the window.
 
 #### `default-column-width`
 
-Set the default width for the new window.
-
-This works for floating windows too, despite the word "column" in the name.
+This inherited setting is accepted for config compatibility. It affects the initial size of floating windows but does not constrain tiled nodes.
 
 ```kdl
 // Give Blender and GIMP some guaranteed width on opening.
@@ -392,8 +389,6 @@ If such an output does not exist, the window will open on the currently focused 
 
 If the window opens on an output that is not currently focused, the window will not be automatically focused.
 
-Note that `open-on-workspace` takes precedence over `open-on-output`.
-
 ```kdl
 // Open Firefox and Telegram (but not its Media Viewer)
 // on a specific monitor.
@@ -410,16 +405,6 @@ window-rule {
 
 <sup>Since: 0.1.9</sup> `open-on-output` can now use monitor manufacturer, model, and serial.
 Before, it could only use the connector name.
-
-<sup>Since: next release</sup> You can now write multiple `open-on-output` lines.
-If the first output is not connected, the window will open on the second output, and so on.
-
-```kdl
-window-rule {
-    open-on-output "DP-1"
-    open-on-output "DP-2" // fallback
-}
-```
 
 #### `open-on-workspace`
 
@@ -440,24 +425,35 @@ window-rule {
 }
 ```
 
-#### `open-maximized`
+#### `open-on-workspace-number`
 
-Make the window open as a maximized column.
+Make the window open on a workspace selected by sway's numeric workspace
+matching. Unlike `open-on-workspace`, this setting treats the argument as a
+workspace number and can resolve a named workspace whose number matches it. A
+later matching rule can replace a name assignment with a number assignment, or
+the reverse.
 
 ```kdl
-// Maximize Firefox by default.
 window-rule {
-    match app-id="firefox$"
-
-    open-maximized true
+    match app-id=r#"^org\.gnome\.Fractal$"#
+    open-on-workspace-number "3"
 }
 ```
+
+#### `open-maximized`
+
+niri's rule to open a window as a full-width column. Swayward parses it but
+ignores it, because the tree sets a tiled window's width. Use
+[`open-maximized-to-edges`](#open-maximized-to-edges) to open a window
+maximized.
 
 #### `open-maximized-to-edges`
 
 <sup>Since: 25.11</sup>
 
-Make the window open [maximized to edges](./Fullscreen-and-Maximize.md).
+Make the window open in the maximized state, as if the application had asked to
+be maximized. Without this rule, swayward follows the application's own initial
+request.
 
 ```kdl
 window-rule {
@@ -515,6 +511,37 @@ You can also set this to `false` to *prevent* a window from opening in the float
 // Open all windows in the tiling layout, overriding any auto-floating logic.
 window-rule {
     open-floating false
+}
+```
+
+#### `sway-border`, `sway-border-width`, `sway-floating-border`, and `sway-floating-border-width`
+
+These properties set the initial sway border style and width. `sway-border`
+applies when the window opens tiled, and `sway-floating-border` applies when it
+opens floating. Use the styles `"normal"`, `"pixel"`, or `"none"`; widths are
+logical pixels.
+
+```kdl
+window-rule {
+    match app-id="^foot$"
+    sway-border "pixel"
+    sway-border-width 2
+    sway-floating-border "normal"
+    sway-floating-border-width 3
+}
+```
+
+#### `sway-for-window-command`
+
+Run a sway command against the new window after it maps. Repeat the node to run
+multiple commands in order. Use this for map-time actions that have no typed
+window-rule property.
+
+```kdl
+window-rule {
+    match app-id=r#"^spotify$"#
+    sway-for-window-command "move scratchpad"
+    sway-for-window-command "mark --add music"
 }
 ```
 
@@ -609,34 +636,13 @@ window-rule {
 > It will work, but when switching from a sensitive tab to a regular tab, the contents of the sensitive tab **will show up on a screencast** for an instant.
 >
 > This is because window title (and app ID) are not double-buffered in the Wayland protocol, so they are not tied to specific window contents.
-> There's no robust way for Firefox to synchronize visibly showing a different tab and changing the window title.
-
-<sup>Since: next release</sup>
-You can set `kind="hide"` to hide the window completely instead of drawing a black rectangle.
-
-> [!WARNING]
->
-> With `kind="hide"`, it's easy to unintentionally show something on the screencast.
-> You could be looking at a blocked-out window that covers some sensitive data, but the screencast will be showing the sensitive data underneath, since the covering window is hidden from the screencast.
->
-> ![Blocked-out password manager covering a terminal where unbeknownst to the user, some sensitive information got shown.](./img/block-out-from-hide.jpg)
->
-> The default block-out kind doesn't have this problem because the screencast would show a black rectangle.
-
-```kdl
-// Hide a password manager entirely instead of showing a black rectangle.
-window-rule {
-    match app-id=r#"^org\.keepassxc\.KeePassXC$"#
-
-    block-out-from "screen-capture" kind="hide"
-}
-```
+> There's no reliable way for Firefox to synchronize visibly showing a different tab and changing the window title.
 
 #### `on-xdg-activate`
 
-<sup>Since: next release</sup>
+<sup>Since: unreleased niri</sup>
 
-Set what niri does when a window requests activation through [xdg-activation](https://wayland.app/protocols/xdg-activation-v1).
+Set what swayward does when a window requests activation through [xdg-activation](https://wayland.app/protocols/xdg-activation-v1).
 
 Values:
 
@@ -647,7 +653,7 @@ Values:
 The default behavior, when this rule is unset, picks between focusing and marking the window urgent based on the serial that the application provides when creating the activation token.
 Requests with a valid serial focus the target window, and requests without a serial mark it urgent.
 
-Requests with a set, but invalid, serial, are always ignored, which you can change with the [`honor-xdg-activation-with-invalid-serial`](https://niri-wm.github.io/niri/Configuration%3A-Debug-Options.html#honor-xdg-activation-with-invalid-serial) debug flag.
+Requests with a set, but invalid, serial, are always ignored, which you can change with the [`honor-xdg-activation-with-invalid-serial`](https://martintrojer.github.io/swayward/Configuration%3A-Debug-Options.html#honor-xdg-activation-with-invalid-serial) debug flag.
 
 This is useful for apps that steal focus on incoming messages or when opening popup windows like Picture-in-Picture.
 
@@ -658,22 +664,6 @@ window-rule {
 
     open-floating true
     on-xdg-activate "set-urgent"
-}
-```
-
-#### `grab-mouse-when-focused`
-
-<sup>Since: next release</sup>
-
-Forces your mouse to stay within the window while the window is in focus.
-Primarily intended for games that do not properly grab the mouse.
-
-```kdl
-// Grab focus when the game is focused.
-window-rule {
-    match app-id=r#"^com\.faultygrab\.game$"#
-
-    grab-mouse-when-focused true
 }
 ```
 
@@ -720,33 +710,14 @@ window-rule {
 }
 ```
 
-<sup>Since: next release</sup> You can set `variable-refresh-rate` to `"fullscreen-only"` to activate on-demand VRR only when this window is fullscreen on this output.
-The window must cover the entire screen (when niri hides the top layer-shell layer).
-
-This mode will work even when there are overlays over the fullscreen window.
-
-```kdl
-// Enable on-demand VRR when any window is fullscreen.
-window-rule {
-    variable-refresh-rate "fullscreen-only"
-}
-```
-
 #### `default-column-display`
 
 <sup>Since: 25.02</sup>
 
-Set the default display mode for columns created from this window.
-Can be `normal` or `tabbed`.
-
-This is used any time a window goes into its own column.
-For example:
-- Opening a new window.
-- Expelling a window into its own column.
-- Moving a window from the floating layout to the tiling layout.
+This inherited setting is accepted for config compatibility but does not affect the container tree. Valid values are `normal` and `tabbed`.
 
 ```kdl
-// Make Evince windows open as tabbed columns.
+// This compatibility setting currently has no effect.
 window-rule {
     match app-id="^evince$"
 
@@ -820,23 +791,6 @@ window-rule {
     match app-id="firefox$"
 
     scroll-factor 0.75
-}
-```
-
-#### `pinch-sensitivity`
-
-<sup>Since: next release</sup>
-
-Set the sensitivity of pinch gestures sent to a window.
-
-This will be multiplied with the pinch sensitivity set for your touchpad in the [input section](./Configuration:-Input.md#pointing-devices).
-
-```kdl
-// Make pinch gestures in Firefox more sensitive.
-window-rule {
-    match app-id="firefox$"
-
-    pinch-sensitivity 1.25
 }
 ```
 
@@ -1006,7 +960,7 @@ Informs the window that it is tiled.
 Usually, windows will react by becoming rectangular and hiding their client-side shadows.
 Windows that snap their size to a grid (e.g. terminals like [foot](https://codeberg.org/dnkl/foot)) will usually disable this snapping when they are tiled.
 
-By default, niri will set the tiled state to `true` together with [`prefer-no-csd`](./Configuration:-Miscellaneous.md#prefer-no-csd) in order to improve behavior for apps that don't support server-side decorations.
+By default, swayward will set the tiled state to `true` together with [`prefer-no-csd`](./Configuration:-Miscellaneous.md#prefer-no-csd) to improve behavior for apps that don't support server-side decorations.
 You can use this window rule to override this, for example to get rectangular windows with CSD.
 
 ```kdl
@@ -1039,28 +993,6 @@ window-rule {
 https://github.com/user-attachments/assets/3f4cb1a4-40b2-4766-98b7-eec014c19509
 
 </video>
-
-#### `offscreen-fps`
-
-<sup>Since: next release</sup>
-
-Keep a window redrawing even when it's invisible.
-
-Normally, niri (and other Wayland compositors) stop invisible windows from redrawing (when they're outside the view, or on a different workspace, or obscured by other windows).
-This helps conserve resources, and is actually required by some apps like Firefox to correctly detect when its window is occluded.
-
-However, it causes problems with some games that use VSync and aren't prepared to hang for a long time.
-In this case, you can set `offscreen-fps` to some low FPS value (up to 30; higher means more power drain).
-Then, niri will keep telling this window to draw new frames at roughly this FPS at all times.
-
-```kdl
-// Keep some game running at ~5 FPS even when the window is invisible.
-window-rule {
-    match app-id="^steam_app_12345$" // Some Steam game
-
-    offscreen-fps 5
-}
-```
 
 #### `background-effect`
 
@@ -1111,7 +1043,7 @@ Other properties apply independently.
 >
 > - Uses a wl-subsurface instead of an xdg-popup.
 > Common in older apps using GTK 3, notably Firefox still uses these for some menus.
-> Subsurfaces are an indivisible part of a surface and they aren't usually pop-ups, so it wouldn't make sense for niri to apply these rules to them.
+> Subsurfaces are an indivisible part of a surface and they aren't usually pop-ups, so it wouldn't make sense for swayward to apply these rules to them.
 >
 > These emulated pop-ups come with other downsides: they cannot reliably extend outside their window, and if the app tries to do that, they will be clipped by rules such as `clip-to-geometry`.
 > So most modern apps will correctly use xdg-popup, which is the intended way to show pop-ups on Wayland.
@@ -1156,13 +1088,13 @@ These pop-ups with custom shapes will need the app to implement the [ext-backgro
 You can amend the window's minimum and maximum size in logical pixels.
 
 Keep in mind that the window itself always has a final say in its size.
-These values instruct niri to never ask the window to be smaller than the minimum you set, or to be bigger than the maximum you set.
+These values instruct swayward to never ask the window to be smaller than the minimum you set, or to be bigger than the maximum you set.
 
 > [!NOTE]
 > `max-height` will only apply to automatically-sized windows if it is equal to `min-height`.
 > Either set it equal to `min-height`, or change the window height manually after opening it with `set-window-height`.
 >
-> This is a limitation of niri's window height distribution algorithm.
+> This is a limitation of swayward's window height distribution algorithm.
 
 ```kdl
 window-rule {
@@ -1182,21 +1114,6 @@ window-rule {
 }
 ```
 
-<sup>Since: next release</sup> Size override rules also apply to windows that are fullscreen and maximized-to-edges.
-This can be useful to letterbox games on ultrawide monitors.
+---
 
-```kdl
-// Make osu! fullscreen as 16:9 on an ultrawide 3840×1600 monitor.
-window-rule {
-    match app-id=r#"^sh\.ppy\.osu$"#
-    max-width 2844
-}
-
-// Also, map my 16:9 tablet to the focused window,
-// which will honor osu!'s window size.
-input {
-    tablet {
-        map-to-focused-window
-    }
-}
-```
+*This page is adapted from the niri documentation.*

@@ -1,64 +1,50 @@
-//! Window layout logic.
+//! Window, workspace, and output layout logic.
 //!
-//! Niri implements scrollable tiling with dynamic workspaces. The scrollable tiling is mostly
-//! orthogonal to any particular workspace system, though outputs living in separate coordinate
-//! spaces suggest per-output workspaces.
+//! Each output owns an ordered set of workspaces. Each workspace contains a nested
+//! [`tiling_tree::TilingTree`] and a [`floating_tree::FloatingLayout`]. Empty inactive workspaces
+//! are destroyed unless configuration makes them persistent; every output still keeps an active
+//! workspace. Some public names still use column and scrolling terminology for compatibility with
+//! the inherited configuration and legacy IPC schemas; the active layout model is the tiling tree.
 //!
-//! I chose a dynamic workspace system because I think it works very well. In particular, it works
-//! naturally across outputs getting added and removed, since workspaces can move between outputs
-//! as necessary.
-//!
-//! In the layout, one output (the first one to be added) is designated as *primary*. This is where
-//! workspaces from disconnected outputs will move. Currently, the primary output has no other
-//! distinction from other outputs.
-//!
-//! Where possible, niri tries to follow these principles with regards to outputs:
-//!
-//! 1. Disconnecting and reconnecting the same output must not change the layout.
-//!    * This includes both secondary outputs and the primary output.
-//! 2. Connecting an output must not change the layout for any workspaces that were never on that
-//!    output.
-//!
-//! Therefore, we implement the following logic: every workspace keeps track of its ordered
-//! original output candidates. When an output disconnects, its workspaces move to the first
-//! connected candidate or the (potentially new) primary output. When a higher-priority candidate
-//! connects, matching workspaces move to it.
-//!
-//! In order to avoid surprising behavior, if the user creates or moves any new windows onto a
-//! workspace, it forgets its original output, and its current output becomes its original output.
-//! Imagine a scenario: the user works with a laptop and a monitor at home, then takes their laptop
-//! with them, disconnecting the monitor, and keeps working as normal, using the second monitor's
-//! workspace just like any other. Then they come back, reconnect the second monitor, and now we
-//! don't want an unassuming workspace to end up on it.
+//! Outputs follow sway's workspace output priority. Each workspace keeps an ordered list of the
+//! outputs it belongs on. When an output disappears, each of its workspaces with non-sticky
+//! windows moves to the first enabled output on its list, or else to the first enabled output;
+//! workspaces without non-sticky windows are destroyed after their sticky windows move to that
+//! output's active workspace. Removing the last output keeps all workspaces in
+//! `MonitorSet::NoOutputs` until an output returns. Enabling an output takes back every workspace
+//! whose first enabled output it now is (sway/sway/tree/output.c:31-89, :206-249).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::rc::Rc;
 use std::time::Duration;
 
 use monitor::{InsertHint, InsertPosition, InsertWorkspace, MonitorAddWindowTarget};
-use niri_config::utils::MergeWith as _;
-use niri_config::{
-    Config, CornerRadius, LayoutPart, PresetSize, Workspace as WorkspaceConfig, WorkspaceReference,
-};
-use niri_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
-use scrolling::{Column, ColumnWidth};
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::utils::RescaleRenderElement;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::output::{self, Output};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
+use swayward_config::utils::MergeWith as _;
+use swayward_config::{
+    Config, CornerRadius, LayoutPart, PresetSize, Workspace as WorkspaceConfig, WorkspaceReference,
+};
+use swayward_ipc::{ColumnDisplay, PositionChange, SizeChange, WindowLayout};
 use tile::{Tile, TileRenderElement};
+use tiling_tree::NodeId;
 use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
 
+use self::monitor::Monitor;
 pub use self::monitor::MonitorRenderElement;
-use self::monitor::{Monitor, WorkspaceSwitch};
-use self::workspace::{OutputId, Workspace};
+pub use self::scratchpad::ScratchpadPlace;
+use self::workspace::Workspace;
+use self::workspace_naming::{
+    initial_workspace_names, sway_identity_from_name, sway_workspace_identity, sway_workspace_num,
+    workspace_matches_target, workspace_name_matches_number,
+};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
-use crate::layout::scrolling::ScrollDirection;
-use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
 use crate::render_helpers::offscreen::OffscreenData;
 use crate::render_helpers::renderer::NiriRenderer;
@@ -68,24 +54,32 @@ use crate::render_helpers::texture::TextureBuffer;
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{BakedBuffer, RenderCtx};
 use crate::rubber_band::RubberBand;
+use crate::swayward_render_elements;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
 use crate::utils::{
-    ensure_min_max_size_maybe_zero, output_matches_name, output_size,
+    ensure_min_max_size_maybe_zero, output_matches_name, output_size, round_logical_in_physical,
     round_logical_in_physical_max1, ResizeEdge,
 };
 use crate::window::ResolvedWindowRules;
 
 pub mod closing_window;
-pub mod floating;
+mod container_commands;
+pub mod floating_tree;
 pub mod focus_ring;
+mod fullscreen;
 pub mod insert_hint_element;
 pub mod monitor;
 pub mod opening_window;
-pub mod scrolling;
+mod scratchpad;
 pub mod shadow;
+mod subtree_transfer;
+mod sway_workspace;
 pub mod tab_indicator;
 pub mod tile;
+pub mod tiling_tree;
+mod titlebar;
 pub mod workspace;
+mod workspace_naming;
 
 #[cfg(test)]
 mod tests;
@@ -96,7 +90,7 @@ pub const RESIZE_ANIMATION_THRESHOLD: f64 = 10.;
 /// Pointer needs to move this far to pull a window from the layout.
 const INTERACTIVE_MOVE_START_THRESHOLD: f64 = 256. * 256.;
 
-/// Opacity of interactively moved tiles targeting the scrolling layout.
+/// Opacity of interactively moved tiles targeting the tiling layout.
 const INTERACTIVE_MOVE_ALPHA: f64 = 0.75;
 
 /// Amount of touchpad movement to toggle the overview.
@@ -110,7 +104,7 @@ const OVERVIEW_GESTURE_RUBBER_BAND: RubberBand = RubberBand {
 /// Size-relative units.
 pub struct SizeFrac;
 
-niri_render_elements! {
+swayward_render_elements! {
     LayoutElementRenderElement<R> => {
         Wayland = WaylandSurfaceRenderElement<R>,
         SolidColor = SolidColorRenderElement,
@@ -120,6 +114,13 @@ niri_render_elements! {
 
 pub type LayoutElementRenderSnapshot =
     RenderSnapshot<BakedBuffer<TextureBuffer<GlesTexture>>, BakedBuffer<SolidColorBuffer>>;
+
+pub(crate) type NodeRemap = Vec<(tiling_tree::NodeId, tiling_tree::NodeId)>;
+
+pub(crate) struct SwapRemap {
+    pub(crate) first: NodeRemap,
+    pub(crate) second: NodeRemap,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizingMode {
@@ -135,9 +136,23 @@ pub trait LayoutElement {
     /// Unique ID of this element.
     fn id(&self) -> &Self::Id;
 
+    /// Most recent time this element received keyboard focus.
+    fn focus_timestamp(&self) -> Option<Duration> {
+        None
+    }
+
     /// Updates the config for the element.
-    fn update_config(&mut self, blur_config: niri_config::Blur) {
+    fn update_config(&mut self, blur_config: swayward_config::Blur) {
         let _ = blur_config;
+    }
+
+    /// Title displayed in server-side decorations.
+    fn title(&self) -> String {
+        String::new()
+    }
+
+    fn marks(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Visual size of the element.
@@ -155,6 +170,14 @@ pub trait LayoutElement {
     ///
     /// The point is relative to the element's visual geometry.
     fn is_in_input_region(&self, point: Point<f64, Logical>) -> bool;
+
+    /// Checks whether a point is in the input region of one of the element's popups.
+    ///
+    /// The point is relative to the element's visual geometry. Popups are not clipped to a
+    /// tiled container, unlike the toplevel surface.
+    fn is_in_popup_input_region(&self, _point: Point<f64, Logical>) -> bool {
+        false
+    }
 
     /// Renders the element at the given visual location.
     ///
@@ -199,6 +222,7 @@ pub trait LayoutElement {
     }
 
     /// Renders the background effect behind the main surface of the element.
+    #[allow(clippy::too_many_arguments)]
     fn render_background_effect(
         &self,
         _ctx: RenderCtx<GlesRenderer>,
@@ -240,8 +264,23 @@ pub trait LayoutElement {
     fn set_activated(&mut self, active: bool);
     fn set_active_in_column(&mut self, active: bool);
     fn set_floating(&mut self, floating: bool);
+    /// Whether the window is a floating root, which sway configures without tiled edges
+    /// (`container_set_floating` and `container_split`, sway/tree/container.c:955-956,
+    /// 1535-1536).
+    fn set_untiled(&mut self, untiled: bool) {
+        let _ = untiled;
+    }
+    fn has_xdg_decoration(&self) -> bool {
+        false
+    }
+    fn request_server_decoration(&mut self, server_side: bool) {
+        let _ = server_side;
+    }
     fn set_bounds(&self, bounds: Size<i32, Logical>);
     fn is_ignoring_opacity_window_rule(&self) -> bool;
+    fn command_opacity(&self) -> f32 {
+        1.
+    }
 
     fn is_urgent(&self) -> bool;
 
@@ -260,6 +299,16 @@ pub trait LayoutElement {
 
     /// Size previously requested through [`LayoutElement::request_size()`].
     fn requested_size(&self) -> Option<Size<i32, Logical>>;
+
+    /// Client geometry captured when the window first mapped.
+    fn natural_size(&self) -> Size<i32, Logical> {
+        self.size()
+    }
+
+    /// Size to expose through IPC while a configure is pending.
+    fn ipc_size(&self) -> Size<i32, Logical> {
+        self.size()
+    }
 
     /// Non-fullscreen size that we expect this window has or will shortly have.
     ///
@@ -355,8 +404,16 @@ pub struct Layout<W: LayoutElement> {
     /// The workspace id does not necessarily point to a valid workspace. If it doesn't, then it is
     /// simply ignored.
     last_active_workspace_id: HashMap<String, WorkspaceId>,
+    /// Windows hidden on sway's synthetic scratchpad workspace.
+    scratchpad: VecDeque<RemovedTile<W>>,
+    /// Floating container roots hidden on sway's synthetic scratchpad workspace.
+    scratchpad_trees: VecDeque<floating_tree::RemovedFloatingTree<W>>,
+    /// All scratchpad windows, including the one currently shown.
+    scratchpad_windows: Vec<W::Id>,
     /// Ongoing interactive move.
     interactive_move: Option<InteractiveMoveState<W>>,
+    /// Ongoing pointer move of a floating group, started from one of its views.
+    floating_group_move: Option<FloatingGroupMove<W>>,
     /// Ongoing drag-and-drop operation.
     dnd: Option<DndData<W>>,
     /// Clock for driving animations.
@@ -372,6 +429,21 @@ pub struct Layout<W: LayoutElement> {
     overview_progress: Option<OverviewProgress>,
     /// Configurable properties of the layout.
     options: Rc<Options>,
+    /// Absolute workspace targets from default-mode binds, in declaration order.
+    initial_workspace_names: Vec<String>,
+    /// Workspace configuration used to resolve sway's ordered output assignments lazily.
+    workspace_configs: Vec<WorkspaceConfig>,
+    /// The workspace the seat last focused, with its name. Sway keeps this per seat, not per
+    /// output (`set_workspace`, sway/input/seat.c:1098-1113).
+    seat_workspace: Option<(WorkspaceId, Option<String>)>,
+    /// Sway's `seat->prev_workspace_name`: the workspace the seat focused before
+    /// `seat_workspace`, on any output.
+    previous_seat_workspace: Option<(WorkspaceId, Option<String>)>,
+    /// The active workspace when the seat was last synced. A command that moves the
+    /// focused view to another workspace without a seat focus change leaves the seat
+    /// behind (`cmd_move_in_direction`, sway/commands/move.c:672-745), so only a
+    /// change of the active workspace after this observation reaches the seat.
+    observed_active_workspace: Option<WorkspaceId>,
 }
 
 #[derive(Debug)]
@@ -394,15 +466,19 @@ enum MonitorSet<W: LayoutElement> {
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Options {
-    pub layout: niri_config::Layout,
-    pub animations: niri_config::Animations,
-    pub gestures: niri_config::Gestures,
-    pub overview: niri_config::Overview,
-    pub blur: niri_config::Blur,
+    pub layout: swayward_config::Layout,
+    pub animations: swayward_config::Animations,
+    pub gestures: swayward_config::Gestures,
+    pub overview: swayward_config::Overview,
+    pub blur: swayward_config::Blur,
     // Debug flags.
     pub disable_resize_throttling: bool,
     pub disable_transactions: bool,
     pub deactivate_unfocused_windows: bool,
+    /// Sway's `popup_during_fullscreen`; `smart` lets a view transient for the
+    /// fullscreen view take focus without leaving fullscreen
+    /// (`container_is_transient_for`, sway/tree/container.c:1566-1571).
+    pub popup_during_fullscreen: swayward_config::misc::PopupDuringFullscreen,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -431,12 +507,10 @@ struct InteractiveMoveData<W: LayoutElement> {
     pub(self) output: Output,
     /// Current pointer position within output.
     pub(self) pointer_pos_within_output: Point<f64, Logical>,
-    /// Window column width.
-    pub(self) width: ColumnWidth,
-    /// Whether the window column was full-width.
-    pub(self) is_full_width: bool,
     /// Whether the window targets the floating layout.
     pub(self) is_floating: bool,
+    /// Workspace that owned the tile before the move began.
+    pub(self) source_workspace: WorkspaceId,
     /// Pointer location within the visual window geometry as ratio from geometry size.
     ///
     /// This helps the pointer remain inside the window as it resizes.
@@ -444,13 +518,25 @@ struct InteractiveMoveData<W: LayoutElement> {
     /// Config overrides for the output where the window is currently located.
     ///
     /// Cached here to be accessible while an output is removed.
-    pub(self) output_config: Option<niri_config::LayoutPart>,
+    pub(self) output_config: Option<swayward_config::LayoutPart>,
     /// Config overrides for the workspace where the window is currently located.
     ///
     /// To avoid sudden window changes when starting an interactive move, it will remember the
     /// config overrides for the workspace where the move originated from. As soon as the window
     /// moves over some different workspace though, this override will reset.
-    pub(self) workspace_config: Option<(WorkspaceId, niri_config::LayoutPart)>,
+    pub(self) workspace_config: Option<(WorkspaceId, swayward_config::LayoutPart)>,
+}
+
+/// A pointer move of a floating group. Sway moves the toplevel floating ancestor of the
+/// view under the cursor, keeping the cursor's offset into it
+/// (`seatop_begin_move_floating(seat, container_toplevel_ancestor(cont))`,
+/// sway/input/seatop_default.c:459-463, and sway/input/seatop_move_floating.c:37-42,58-70).
+#[derive(Debug)]
+struct FloatingGroupMove<W: LayoutElement> {
+    /// The view the drag started on; the group is looked up through it.
+    window: W::Id,
+    /// Cursor position minus the group root's position, in workspace coordinates.
+    pointer_offset: Point<f64, Logical>,
 }
 
 #[derive(Debug)]
@@ -495,14 +581,13 @@ pub enum ConfigureIntent {
 }
 
 /// Tile that was just removed from the layout.
+#[derive(Debug)]
 pub struct RemovedTile<W: LayoutElement> {
     tile: Tile<W>,
-    /// Width of the column the tile was in.
-    width: ColumnWidth,
-    /// Whether the column the tile was in was full-width.
-    is_full_width: bool,
     /// Whether the tile was floating.
     is_floating: bool,
+    /// Working area whose coordinates the stored floating position uses.
+    floating_working_area: Option<Rectangle<f64, Logical>>,
 }
 
 /// Whether to activate a newly added window.
@@ -515,6 +600,19 @@ pub enum ActivateWindow {
     Smart,
     /// Do not activate.
     No,
+}
+
+/// Whether adding a window may switch the monitor's active workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceActivation {
+    Allow,
+    KeepCurrent,
+}
+
+impl WorkspaceActivation {
+    fn allowed(self) -> bool {
+        matches!(self, Self::Allow)
+    }
 }
 
 /// Where to put a newly added window.
@@ -606,7 +704,7 @@ impl<W: LayoutElement> InteractiveMoveState<W> {
 }
 
 impl<W: LayoutElement> InteractiveMoveData<W> {
-    fn tile_render_location(&self, zoom: f64) -> Point<f64, Logical> {
+    fn tile_location(&self, zoom: f64, render_offset: Point<f64, Logical>) -> Point<f64, Logical> {
         let scale = Scale::from(self.output.current_scale().fractional_scale());
         let window_size = self.tile.window_size();
         let pointer_offset_within_window = Point::from((
@@ -614,10 +712,13 @@ impl<W: LayoutElement> InteractiveMoveData<W> {
             window_size.h * self.pointer_ratio_within_window.1,
         ));
         let pos = self.pointer_pos_within_output
-            - (pointer_offset_within_window + self.tile.window_loc() - self.tile.render_offset())
-                .upscale(zoom);
+            - (pointer_offset_within_window + self.tile.window_loc() - render_offset).upscale(zoom);
         // Round to physical pixels.
         pos.to_physical_precise_round(scale).to_logical(scale)
+    }
+
+    fn tile_render_location(&self, zoom: f64) -> Point<f64, Logical> {
+        self.tile_location(zoom, self.tile.render_offset())
     }
 }
 
@@ -671,10 +772,11 @@ impl Options {
             disable_resize_throttling: config.debug.disable_resize_throttling,
             disable_transactions: config.debug.disable_transactions,
             deactivate_unfocused_windows: config.debug.deactivate_unfocused_windows,
+            popup_during_fullscreen: config.popup_during_fullscreen,
         }
     }
 
-    fn with_merged_layout(mut self, part: Option<&niri_config::LayoutPart>) -> Self {
+    fn with_merged_layout(mut self, part: Option<&swayward_config::LayoutPart>) -> Self {
         if let Some(part) = part {
             self.layout.merge_with(part);
         }
@@ -683,6 +785,12 @@ impl Options {
 
     fn adjusted_for_scale(mut self, scale: f64) -> Self {
         self.layout.gaps = round_logical_in_physical_max1(scale, self.layout.gaps);
+        self.layout.outer_gaps.left = round_logical_in_physical(scale, self.layout.outer_gaps.left);
+        self.layout.outer_gaps.right =
+            round_logical_in_physical(scale, self.layout.outer_gaps.right);
+        self.layout.outer_gaps.top = round_logical_in_physical(scale, self.layout.outer_gaps.top);
+        self.layout.outer_gaps.bottom =
+            round_logical_in_physical(scale, self.layout.outer_gaps.bottom);
         self
     }
 }
@@ -713,7 +821,13 @@ impl RenderLayer {
 
 impl<W: LayoutElement> Layout<W> {
     pub fn new(clock: Clock, config: &Config) -> Self {
-        Self::with_options_and_workspaces(clock, config, Options::from_config(config))
+        let initial_workspace_names = initial_workspace_names(config);
+        Self::with_options_and_workspaces(
+            clock,
+            config,
+            Options::from_config(config),
+            initial_workspace_names,
+        )
     }
 
     pub fn with_options(clock: Clock, options: Options) -> Self {
@@ -721,24 +835,43 @@ impl<W: LayoutElement> Layout<W> {
             monitor_set: MonitorSet::NoOutputs { workspaces: vec![] },
             is_active: true,
             last_active_workspace_id: HashMap::new(),
+            scratchpad: VecDeque::new(),
+            scratchpad_trees: VecDeque::new(),
+            scratchpad_windows: Vec::new(),
             interactive_move: None,
+            floating_group_move: None,
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
             overview_progress: None,
             options: Rc::new(options),
+            initial_workspace_names: Vec::new(),
+            workspace_configs: Vec::new(),
+            seat_workspace: None,
+            previous_seat_workspace: None,
+            observed_active_workspace: None,
         }
     }
 
-    fn with_options_and_workspaces(clock: Clock, config: &Config, options: Options) -> Self {
+    fn with_options_and_workspaces(
+        clock: Clock,
+        config: &Config,
+        options: Options,
+        initial_workspace_names: Vec<String>,
+    ) -> Self {
         let opts = Rc::new(options);
 
         let workspaces = config
             .workspaces
             .iter()
-            .map(|ws| {
-                Workspace::new_with_config_no_outputs(Some(ws.clone()), clock.clone(), opts.clone())
+            .filter(|workspace| workspace.sway_output_assignment.is_none())
+            .map(|workspace| {
+                Workspace::new_with_config_no_outputs(
+                    Some(workspace.clone()),
+                    clock.clone(),
+                    opts.clone(),
+                )
             })
             .collect();
 
@@ -746,134 +879,136 @@ impl<W: LayoutElement> Layout<W> {
             monitor_set: MonitorSet::NoOutputs { workspaces },
             is_active: true,
             last_active_workspace_id: HashMap::new(),
+            scratchpad: VecDeque::new(),
+            scratchpad_trees: VecDeque::new(),
+            scratchpad_windows: Vec::new(),
             interactive_move: None,
+            floating_group_move: None,
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
             overview_progress: None,
             options: opts,
+            initial_workspace_names,
+            workspace_configs: config.workspaces.clone(),
+            seat_workspace: None,
+            previous_seat_workspace: None,
+            observed_active_workspace: None,
         }
     }
 
+    /// Sway's output_enable (sway/sway/tree/output.c:150-183).
+    ///
+    /// restore_workspaces (:31-89) first takes from every other output each
+    /// workspace whose highest-priority enabled output is now this one, then
+    /// every workspace saved while no output was enabled. Only then, if this
+    /// output still has none, does it get a fresh default workspace.
     pub fn add_output(&mut self, output: Output, layout_config: Option<LayoutPart>) {
-        self.monitor_set = match mem::take(&mut self.monitor_set) {
-            MonitorSet::Normal {
-                mut monitors,
-                primary_idx,
-                active_monitor_idx,
-            } => {
-                let new_output_idx = monitors.len();
-                let mut workspaces = vec![];
-                for source_idx in 0..monitors.len() {
-                    let mut stopped_ws_switch = false;
-
-                    for i in (0..monitors[source_idx].workspaces.len()).rev() {
-                        let preferred = monitors[source_idx].workspaces[i].find_preferred_output(
-                            monitors
-                                .iter()
-                                .map(|monitor| &monitor.output)
-                                .chain(std::iter::once(&output)),
-                        ) == Some(new_output_idx);
-                        if !preferred {
-                            continue;
-                        }
-
-                        let source = &mut monitors[source_idx];
-                        let ws = source.workspaces.remove(i);
-
-                        // FIXME: this can be coded in a way that the workspace switch won't be
-                        // affected if the removed workspace is invisible. But this is good enough
-                        // for now.
-                        if source.workspace_switch.is_some() {
-                            source.workspace_switch = None;
-                            stopped_ws_switch = true;
-                        }
-
-                        // The user could've closed a window while remaining on this workspace, on
-                        // another monitor. However, we will add an empty workspace in the end
-                        // instead.
-                        if ws.has_windows_or_name() {
-                            workspaces.push(ws);
-                        }
-
-                        if i <= source.active_workspace_idx
-                            // Generally when moving the currently active workspace, we want to
-                            // fall back to the workspace above, so as not to end up on the last
-                            // empty workspace. However, with empty workspace above first, when
-                            // moving the workspace at index 1 (first non-empty), we want to stay
-                            // at index 1, so as once again not to end up on an empty workspace.
-                            //
-                            // This comes into play at compositor startup when having named
-                            // workspaces set up across multiple monitors. Without this check, the
-                            // first monitor to connect can end up with the first empty workspace
-                            // focused instead of the first named workspace.
-                            && !(source.options.layout.empty_workspace_above_first
-                                && source.active_workspace_idx == 1)
-                        {
-                            source.active_workspace_idx =
-                                source.active_workspace_idx.saturating_sub(1);
-                        }
-                    }
-
-                    let source = &mut monitors[source_idx];
-
-                    // If we stopped a workspace switch, then we might need to clean up workspaces.
-                    // Also if empty_workspace_above_first is set and there are only 2 workspaces
-                    // left, both will be empty and one of them needs to be removed.
-                    // clean_up_workspaces takes care of this.
-                    if stopped_ws_switch
-                        || (source.options.layout.empty_workspace_above_first
-                            && source.workspaces.len() == 2)
-                    {
-                        source.clean_up_workspaces();
-                    }
-                }
-                workspaces.reverse();
-
-                let ws_id_to_activate = self.last_active_workspace_id.remove(&output.name());
-
-                let mut monitor = Monitor::new(
-                    output,
-                    workspaces,
-                    ws_id_to_activate,
-                    self.clock.clone(),
-                    self.options.clone(),
-                    layout_config,
-                );
-                monitor.overview_open = self.overview_open;
-                monitor.set_overview_progress(self.overview_progress.as_ref());
-                monitors.push(monitor);
-
+        // Consult this output's assignments, as sway does: workspace_next_name
+        // takes the output name (sway/sway/tree/workspace.c:436) and is called
+        // from output_enable (sway/sway/tree/output.c:161-166).
+        let initial_workspace_name = self.next_initial_workspace_name_for_output(Some(&output));
+        let initial_workspace_number = initial_workspace_name
+            .is_none()
+            .then(|| {
+                self.next_free_workspace_identity_for_output(Some(&output))
+                    .1
+            })
+            .flatten();
+        let preserve_initial_auto_layout = self.workspaces().next().is_none();
+        let ws_id_to_activate = self.last_active_workspace_id.remove(&output.name());
+        let (mut monitors, primary_idx, active_monitor_idx, workspaces) =
+            match mem::take(&mut self.monitor_set) {
                 MonitorSet::Normal {
-                    monitors,
+                    mut monitors,
                     primary_idx,
-                    active_monitor_idx,
+                    mut active_monitor_idx,
+                } => {
+                    let focused_workspace =
+                        monitors[active_monitor_idx].active_workspace_ref().id();
+                    // `root->outputs` once this output is enabled: appended last.
+                    let enabled = monitors
+                        .iter()
+                        .map(|monitor| monitor.output.clone())
+                        .chain([output.clone()])
+                        .collect::<Vec<_>>();
+                    let mut workspaces = Vec::new();
+                    for monitor in &mut monitors {
+                        let reclaimed = monitor
+                            .sway_workspaces()
+                            .filter(|(_, ws)| {
+                                ws.highest_available_output(&enabled) == Some(&output)
+                            })
+                            .map(|(_, ws)| ws.id())
+                            .collect::<Vec<_>>();
+                        workspaces.extend(
+                            reclaimed
+                                .into_iter()
+                                .filter_map(|id| monitor.detach_workspace(id)),
+                        );
+                    }
+                    let restores_focused_workspace = workspaces
+                        .iter()
+                        .any(|workspace| workspace.id() == focused_workspace);
+                    workspaces.retain(Workspace::must_be_kept);
+                    if restores_focused_workspace {
+                        active_monitor_idx = monitors.len();
+                    }
+                    (monitors, primary_idx, active_monitor_idx, workspaces)
                 }
-            }
-            MonitorSet::NoOutputs { workspaces } => {
-                let ws_id_to_activate = self.last_active_workspace_id.remove(&output.name());
+                // Saved workspaces: everything the fallback output holds.
+                MonitorSet::NoOutputs { workspaces } => (Vec::new(), 0, 0, workspaces),
+            };
 
-                let mut monitor = Monitor::new(
-                    output,
-                    workspaces,
-                    ws_id_to_activate,
-                    self.clock.clone(),
-                    self.options.clone(),
-                    layout_config,
-                );
-                monitor.overview_open = self.overview_open;
-                monitor.set_overview_progress(self.overview_progress.as_ref());
+        let mut monitor = Monitor::new(monitor::MonitorInit {
+            output,
+            workspaces,
+            ws_id_to_activate,
+            initial_workspace_name,
+            initial_workspace_number,
+            preserve_initial_auto_layout,
+            clock: self.clock.clone(),
+            base_options: self.options.clone(),
+            layout_config,
+        });
+        monitor.overview_open = self.overview_open;
+        monitor.set_overview_progress(self.overview_progress.as_ref());
+        monitor.reap_empty_workspaces();
+        monitors.push(monitor);
+        self.monitor_set = MonitorSet::Normal {
+            monitors,
+            primary_idx,
+            active_monitor_idx,
+        };
 
-                MonitorSet::Normal {
-                    monitors: vec![monitor],
-                    primary_idx: 0,
-                    active_monitor_idx: 0,
-                }
+        // An output left without workspaces gets the next free name for it
+        // (sway/sway/tree/output.c:51-56). Names are chosen only now, once the
+        // reclaimed workspaces are back in the layout.
+        let emptied = self
+            .monitors()
+            .filter(|monitor| monitor.workspaces.is_empty())
+            .map(|monitor| monitor.output.clone())
+            .collect::<Vec<_>>();
+        for other in emptied {
+            let (identity, layout_config) = self.replacement_identity_for(Some(&other));
+            if let Some(monitor) = self.monitor_for_output_mut(&other) {
+                monitor.ensure_workspace(identity, layout_config);
             }
+        }
+        for monitor in self.monitors_mut() {
+            monitor.reap_empty_workspaces();
         }
     }
 
+    /// Sway's output_disable and output_evacuate
+    /// (sway/sway/tree/output.c:206-249, :276-297).
+    ///
+    /// Each workspace moves to its highest-priority enabled output, or else to
+    /// the first enabled output, which is added to its priority list. A
+    /// workspace holding only sticky windows hands them to the target's active
+    /// workspace and is destroyed. With no output left, the workspaces wait in
+    /// `MonitorSet::NoOutputs`, sway's fallback output.
     pub fn remove_output(&mut self, output: &Output) {
         self.monitor_set = match mem::take(&mut self.monitor_set) {
             MonitorSet::Normal {
@@ -886,11 +1021,12 @@ impl<W: LayoutElement> Layout<W> {
                     .position(|mon| &mon.output == output)
                     .expect("trying to remove non-existing output");
                 let monitor = monitors.remove(idx);
+                let removed_was_active = active_monitor_idx == idx;
+                let removed_active_workspace =
+                    monitor.workspaces[monitor.active_workspace_idx].id();
 
-                self.last_active_workspace_id.insert(
-                    monitor.output_name().clone(),
-                    monitor.workspaces[monitor.active_workspace_idx].id(),
-                );
+                self.last_active_workspace_id
+                    .insert(monitor.output_name().clone(), removed_active_workspace);
 
                 let mut workspaces = monitor.into_workspaces();
 
@@ -900,6 +1036,10 @@ impl<W: LayoutElement> Layout<W> {
                     for ws in &mut workspaces {
                         // Reset base options to layout ones.
                         ws.update_config(self.options.clone());
+                        // workspace_output_add_priority with the fallback
+                        // output, whose identifier is all Unknown
+                        // (sway/sway/tree/output.c:240, config/output.c:31-38).
+                        ws.add_output_priority_entry("Unknown Unknown Unknown".into());
                     }
 
                     MonitorSet::NoOutputs { workspaces }
@@ -916,17 +1056,112 @@ impl<W: LayoutElement> Layout<W> {
                         active_monitor_idx = active_monitor_idx.saturating_sub(1);
                     }
 
-                    for target_idx in 0..monitors.len() {
-                        let target_workspaces = workspaces
-                            .extract_if(.., |ws| {
-                                ws.find_preferred_output(
-                                    monitors.iter().map(|monitor| &monitor.output),
+                    let enabled = monitors
+                        .iter()
+                        .map(|monitor| monitor.output.clone())
+                        .collect::<Vec<_>>();
+                    let mut sticky_refocused = false;
+                    for mut workspace in workspaces {
+                        let target = workspace
+                            .highest_available_output(&enabled)
+                            .and_then(|target| enabled.iter().position(|o| o == target))
+                            .unwrap_or(0);
+                        let monitor = &mut monitors[target];
+                        if !workspace.has_non_sticky_windows() {
+                            // The seat focus stack still leads with a focused sticky
+                            // floater once evacuate_sticky moved it, so destroying the
+                            // workspace refocuses it on the new workspace
+                            // (sway/sway/tree/output.c:188-203, input/seat.c:242-256).
+                            let focused_sticky = (removed_was_active
+                                && workspace.id() == removed_active_workspace)
+                                .then(|| workspace.active_window().map(|w| w.id().clone()))
+                                .flatten()
+                                .filter(|id| workspace.is_window_sticky(id));
+                            let target_workspace = monitor.active_workspace();
+                            for removed in workspace.take_sticky_trees() {
+                                target_workspace.add_floating_tree(removed, true);
+                            }
+                            for mut removed in workspace.take_sticky_tiles() {
+                                target_workspace.remap_floating_position(
+                                    &mut removed.tile,
+                                    removed.floating_working_area,
+                                );
+                                target_workspace.add_tile(
+                                    removed.tile,
+                                    WorkspaceAddWindowTarget::Auto,
+                                    workspace::AddTileOptions {
+                                        activate: ActivateWindow::No,
+                                        is_floating: true,
+                                    },
+                                );
+                            }
+                            if let Some(id) = focused_sticky {
+                                sticky_refocused = true;
+                                if target_workspace.activate_window(&id) {
+                                    active_monitor_idx = target;
+                                }
+                            }
+                            continue;
+                        }
+                        workspace.add_output_priority(&monitor.output);
+                        let id = workspace.id();
+                        let end = monitor.workspaces.len();
+                        monitor.attach_workspace(workspace, end, false);
+                        monitor.sort_sway_workspaces();
+                        // An output's active workspace is its child highest in the seat
+                        // focus stack (output_get_active_workspace,
+                        // sway/sway/desktop/output.c:76-86), so a moved workspace focused
+                        // more recently than the target's active one replaces it. The
+                        // removed output's active workspace keeps the seat focus.
+                        let removed_active = removed_was_active && id == removed_active_workspace;
+                        let recent = monitor.idx_of_ws(id).filter(|&idx| {
+                            removed_active
+                                || monitor.workspaces[idx].focus_seq()
+                                    > monitor.active_workspace_ref().focus_seq()
+                        });
+                        if let Some(idx) = recent {
+                            let seq = monitor.workspaces[idx].focus_seq();
+                            monitor.activate_evacuated_workspace(idx);
+                            if !removed_active {
+                                // Evacuation does not focus it: later evacuees compare
+                                // against its old rank.
+                                monitor.workspaces[idx].set_focus_seq(seq);
+                            }
+                        }
+                        if removed_active {
+                            active_monitor_idx = target;
+                        }
+                        monitor.reap_empty_workspaces();
+                    }
+
+                    // An empty active workspace on the removed output is destroyed, and the
+                    // seat refocuses the head of its focus stack, which can be a workspace
+                    // evacuated to any surviving output (sway/sway/input/seat.c:242-256).
+                    let active_survived = monitors
+                        .iter()
+                        .any(|monitor| monitor.has_ws(removed_active_workspace));
+                    if removed_was_active && !active_survived && !sticky_refocused {
+                        let head = monitors
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(mon_idx, monitor)| {
+                                let active = monitor.active_workspace_ref().id();
+                                monitor.workspaces.iter().enumerate().filter_map(
+                                    move |(ws_idx, workspace)| {
+                                        (workspace.must_be_kept() || workspace.id() == active)
+                                            .then_some((workspace.focus_seq(), mon_idx, ws_idx))
+                                    },
                                 )
-                                .unwrap_or(primary_idx)
-                                    == target_idx
                             })
-                            .collect();
-                        monitors[target_idx].append_workspaces(target_workspaces);
+                            .max();
+                        if let Some((_, mon_idx, ws_idx)) = head {
+                            let monitor = &mut monitors[mon_idx];
+                            if monitor.active_workspace_idx != ws_idx {
+                                monitor.activate_evacuated_workspace(ws_idx);
+                                monitor.reap_empty_workspaces();
+                            }
+                            active_monitor_idx = mon_idx;
+                        }
                     }
 
                     MonitorSet::Normal {
@@ -942,11 +1177,11 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
-    pub fn add_column_by_idx(
+    pub fn add_tiling_tile_by_idx(
         &mut self,
         monitor_idx: usize,
         workspace_idx: usize,
-        column: Column<W>,
+        tile: Tile<W>,
         activate: bool,
     ) {
         let MonitorSet::Normal {
@@ -958,7 +1193,7 @@ impl<W: LayoutElement> Layout<W> {
             panic!()
         };
 
-        monitors[monitor_idx].add_column(workspace_idx, column, activate, None);
+        monitors[monitor_idx].add_tiling_tile(workspace_idx, tile, activate);
 
         if activate {
             *active_monitor_idx = monitor_idx;
@@ -968,18 +1203,20 @@ impl<W: LayoutElement> Layout<W> {
     /// Adds a new window to the layout.
     ///
     /// Returns an output that the window was added to, if there were any outputs.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_window(
         &mut self,
         window: W,
-        target: AddWindowTarget<W>,
-        width: Option<PresetSize>,
+        mut target: AddWindowTarget<W>,
         height: Option<PresetSize>,
-        is_full_width: bool,
         is_floating: bool,
         activate: ActivateWindow,
     ) -> Option<&Output> {
         let scrolling_height = height.map(SizeChange::from);
         let id = window.id().clone();
+        if matches!(target, AddWindowTarget::NextTo(parent) if self.is_scratchpad_hidden(parent)) {
+            target = AddWindowTarget::Auto;
+        }
 
         match &mut self.monitor_set {
             MonitorSet::Normal {
@@ -1040,20 +1277,17 @@ impl<W: LayoutElement> Layout<W> {
                         }
                     }
                 };
+                // Only a view mapped into the focused workspace may take focus
+                // (`should_focus`, sway/tree/view.c:712-715). Another output's
+                // active workspace is not focused, so its focus stays put.
+                let activate = match activate {
+                    ActivateWindow::Smart if mon_idx != *active_monitor_idx => ActivateWindow::No,
+                    activate => activate,
+                };
                 let mon = &mut monitors[mon_idx];
 
-                let (ws_idx, _) = mon.resolve_add_window_target(target);
-                let ws = &mon.workspaces[ws_idx];
-                let scrolling_width = ws.resolve_scrolling_width(&window, width);
-
-                mon.add_window(
-                    window,
-                    target,
-                    activate,
-                    scrolling_width,
-                    is_full_width,
-                    is_floating,
-                );
+                mon.add_window(window, target, activate, is_floating);
+                mark_mapped_into_tiling(mon.workspaces.iter_mut(), &id);
 
                 if activate.map_smart(|| false) {
                     *active_monitor_idx = mon_idx;
@@ -1067,7 +1301,11 @@ impl<W: LayoutElement> Layout<W> {
                             .iter_mut()
                             .find(|ws| ws.has_window(&id))
                             .unwrap();
-                        ws.set_window_height(Some(&id), change);
+                        ws.set_window_height(
+                            Some(&id),
+                            change,
+                            output_size(&mon.output).to_i32_round(),
+                        );
                     }
                 }
 
@@ -1125,23 +1363,21 @@ impl<W: LayoutElement> Layout<W> {
                 };
                 let ws = &mut workspaces[ws_idx];
 
-                let scrolling_width = ws.resolve_scrolling_width(&window, width);
-
                 let tile = ws.make_tile(window);
                 ws.add_tile(
                     tile,
                     target,
-                    activate,
-                    scrolling_width,
-                    is_full_width,
-                    is_floating,
-                    None,
+                    workspace::AddTileOptions {
+                        activate,
+                        is_floating,
+                    },
                 );
+                mark_mapped_into_tiling(std::iter::once(&mut *ws), &id);
 
                 // Set the default height for scrolling windows.
                 if !is_floating {
                     if let Some(change) = scrolling_height {
-                        ws.set_window_height(Some(&id), change);
+                        ws.set_window_height(Some(&id), change, Size::from((1280, 720)));
                     }
                 }
 
@@ -1155,6 +1391,62 @@ impl<W: LayoutElement> Layout<W> {
         window: &W::Id,
         transaction: Transaction,
     ) -> Option<RemovedTile<W>> {
+        let (removed, source_workspace) = self.detach_window(window, transaction)?;
+        if let Some(source_workspace) = source_workspace {
+            self.clean_up_removed_window_workspace(source_workspace);
+        }
+        Some(removed)
+    }
+
+    fn detach_window(
+        &mut self,
+        window: &W::Id,
+        transaction: Transaction,
+    ) -> Option<(RemovedTile<W>, Option<WorkspaceId>)> {
+        // A closing scratchpad container leaves the scratchpad; a split
+        // outlives its closing child (`container_begin_destroy`,
+        // sway/tree/container.c:495-497).
+        let siblings = self.scratchpad_split_siblings(window);
+        let detached = self.detach_window_inner(window, transaction, false)?;
+        self.pass_scratchpad_place_to_sibling(window, &siblings);
+        Some(detached)
+    }
+
+    fn detach_window_inner(
+        &mut self,
+        window: &W::Id,
+        transaction: Transaction,
+        scratchpad: bool,
+    ) -> Option<(RemovedTile<W>, Option<WorkspaceId>)> {
+        if let Some(index) = self
+            .scratchpad
+            .iter()
+            .position(|removed| removed.tile.window().id() == window)
+        {
+            self.scratchpad_windows.retain(|id| id != window);
+            return self.scratchpad.remove(index).map(|removed| (removed, None));
+        }
+        if let Some(index) = self
+            .scratchpad_trees
+            .iter()
+            .position(|removed| removed.contains_window(window))
+        {
+            let removed = self.scratchpad_trees[index].remove_window(window, transaction)?;
+            self.scratchpad_windows.retain(|id| id != window);
+            if self.scratchpad_trees[index].window_ids().is_empty() {
+                self.scratchpad_trees.remove(index);
+            }
+            return Some((removed, None));
+        }
+
+        if self
+            .floating_group_move
+            .as_ref()
+            .is_some_and(|move_| &move_.window == window)
+        {
+            self.floating_group_move = None;
+        }
+
         if let Some(state) = &self.interactive_move {
             match state {
                 InteractiveMoveState::Starting { window_id, .. } => {
@@ -1179,12 +1471,14 @@ impl<W: LayoutElement> Layout<W> {
                             ws.dnd_scroll_gesture_end();
                         }
 
-                        return Some(RemovedTile {
-                            tile: move_.tile,
-                            width: move_.width,
-                            is_full_width: move_.is_full_width,
-                            is_floating: false,
-                        });
+                        return Some((
+                            RemovedTile {
+                                tile: move_.tile,
+                                is_floating: false,
+                                floating_working_area: None,
+                            },
+                            None,
+                        ));
                     }
                 }
             }
@@ -1193,51 +1487,35 @@ impl<W: LayoutElement> Layout<W> {
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
-                    for (idx, ws) in mon.workspaces.iter_mut().enumerate() {
-                        if ws.has_window(window) {
-                            let removed = ws.remove_tile(window, transaction);
-
-                            // Clean up empty workspaces that are not active and not last.
-                            if !ws.has_windows_or_name()
-                                && idx != mon.active_workspace_idx
-                                && idx != mon.workspaces.len() - 1
-                                && mon.workspace_switch.is_none()
-                            {
-                                mon.workspaces.remove(idx);
-
-                                if idx < mon.active_workspace_idx {
-                                    mon.active_workspace_idx -= 1;
-                                }
-                            }
-
-                            // Special case handling when empty_workspace_above_first is set and all
-                            // workspaces are empty.
-                            if mon.options.layout.empty_workspace_above_first
-                                && mon.workspaces.len() == 2
-                                && mon.workspace_switch.is_none()
-                            {
-                                assert!(!mon.workspaces[0].has_windows_or_name());
-                                assert!(!mon.workspaces[1].has_windows_or_name());
-                                mon.workspaces.remove(1);
-                                mon.active_workspace_idx = 0;
-                            }
-                            return Some(removed);
+                    if let Some(ws) = mon
+                        .workspaces
+                        .iter_mut()
+                        .find(|workspace| workspace.has_window(window))
+                    {
+                        let source_workspace = ws.id();
+                        if !scratchpad && self.scratchpad_windows.contains(window) {
+                            ws.tiling_mut()
+                                .release_global_fullscreen_before_close(window);
                         }
+                        let removed = if scratchpad {
+                            ws.remove_tile_for_scratchpad(window, transaction)
+                        } else {
+                            ws.remove_tile(window, transaction)
+                        };
+                        return Some((removed, Some(source_workspace)));
                     }
                 }
             }
             MonitorSet::NoOutputs { workspaces, .. } => {
-                for (idx, ws) in workspaces.iter_mut().enumerate() {
-                    if ws.has_window(window) {
-                        let removed = ws.remove_tile(window, transaction);
-
-                        // Clean up empty workspaces.
-                        if !ws.has_windows_or_name() {
-                            workspaces.remove(idx);
-                        }
-
-                        return Some(removed);
+                if let Some(idx) = workspaces
+                    .iter()
+                    .position(|workspace| workspace.has_window(window))
+                {
+                    let removed = workspaces[idx].remove_tile(window, transaction);
+                    if !workspaces[idx].must_be_kept() {
+                        workspaces.remove(idx);
                     }
+                    return Some((removed, None));
                 }
             }
         }
@@ -1245,14 +1523,40 @@ impl<W: LayoutElement> Layout<W> {
         None
     }
 
-    pub fn descendants_added(&mut self, id: &W::Id) -> bool {
-        for ws in self.workspaces_mut() {
-            if ws.descendants_added(id) {
-                return true;
+    /// Drops the empty, non-persistent workspaces held while no output exists.
+    ///
+    /// Sway destroys such a workspace as soon as nothing retains it
+    /// (workspace_consider_destroy, sway/tree/workspace.c:313-332), and
+    /// `Monitor::new` adopts the outputless list assuming every entry must be
+    /// kept.
+    fn reap_outputless_workspaces(&mut self) {
+        if let MonitorSet::NoOutputs { workspaces } = &mut self.monitor_set {
+            workspaces.retain(Workspace::must_be_kept);
+        }
+    }
+
+    fn clean_up_removed_window_workspace(&mut self, source_workspace: WorkspaceId) {
+        let Some(monitor) = self
+            .monitors_mut()
+            .find(|monitor| monitor.has_ws(source_workspace))
+        else {
+            self.reap_outputless_workspaces();
+            return;
+        };
+        monitor.workspace_switch = None;
+        monitor.consider_destroy_workspace(source_workspace);
+        if monitor
+            .workspaces
+            .iter()
+            .filter(|workspace| !workspace.has_windows())
+            .count()
+            > 1
+        {
+            if let Some(previous) = monitor.previous_workspace_id() {
+                monitor.consider_destroy_workspace(previous);
             }
         }
-
-        false
+        monitor.reap_empty_workspaces();
     }
 
     pub fn update_window(&mut self, window: &W::Id, serial: Option<Serial>) {
@@ -1290,6 +1594,12 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    pub fn workspace_id_at(&self, output: &Output, index: usize) -> Option<WorkspaceId> {
+        self.monitor_for_output(output)
+            .and_then(|monitor| monitor.workspaces.get(index))
+            .map(Workspace::id)
+    }
+
     pub fn find_workspace_by_id(&self, id: WorkspaceId) -> Option<(usize, &Workspace<W>)> {
         match &self.monitor_set {
             MonitorSet::Normal { ref monitors, .. } => {
@@ -1312,14 +1622,29 @@ impl<W: LayoutElement> Layout<W> {
         None
     }
 
+    pub fn find_workspace_by_number(&self, number: &str) -> Option<(usize, &Workspace<W>)> {
+        // Prefer a named workspace when duplicate numeric identities exist.
+        let mut candidates = self
+            .workspaces()
+            .filter(|(_, _, workspace)| {
+                workspace
+                    .sway_name()
+                    .is_some_and(|name| workspace_name_matches_number(&name, number))
+            })
+            .map(|(_, index, workspace)| (index, workspace))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(_, workspace)| workspace.name().is_none());
+        candidates.into_iter().next()
+    }
+
     pub fn find_workspace_by_name(&self, workspace_name: &str) -> Option<(usize, &Workspace<W>)> {
         match &self.monitor_set {
             MonitorSet::Normal { ref monitors, .. } => {
                 for mon in monitors {
                     if let Some((index, workspace)) =
-                        mon.workspaces.iter().enumerate().find(|(_, w)| {
-                            w.name
-                                .as_ref()
+                        mon.workspaces.iter().enumerate().find(|(_, workspace)| {
+                            workspace
+                                .sway_name()
                                 .is_some_and(|name| name.eq_ignore_ascii_case(workspace_name))
                         })
                     {
@@ -1328,17 +1653,30 @@ impl<W: LayoutElement> Layout<W> {
                 }
             }
             MonitorSet::NoOutputs { workspaces } => {
-                if let Some((index, workspace)) = workspaces.iter().enumerate().find(|(_, w)| {
-                    w.name
-                        .as_ref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(workspace_name))
-                }) {
+                if let Some((index, workspace)) =
+                    workspaces.iter().enumerate().find(|(_, workspace)| {
+                        workspace
+                            .sway_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(workspace_name))
+                    })
+                {
                     return Some((index, workspace));
                 }
             }
         }
 
         None
+    }
+
+    pub fn ensure_sway_workspace(&mut self, workspace_name: &str) {
+        if self.find_workspace_by_name(workspace_name).is_some() {
+            return;
+        }
+        let (name, number) = sway_identity_from_name(workspace_name.to_owned());
+        // An outputless layout has nowhere to create it; sway would use its
+        // fallback output, and the assigned window lands on the active
+        // workspace instead.
+        let _ = self.create_sway_workspace(name, number);
     }
 
     pub fn find_workspace_by_ref(
@@ -1400,6 +1738,20 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn find_window_and_output(&self, wl_surface: &WlSurface) -> Option<(&W, Option<&Output>)> {
+        if let Some(window) = self
+            .scratchpad
+            .iter()
+            .map(|removed| removed.tile.window())
+            .chain(
+                self.scratchpad_trees
+                    .iter()
+                    .flat_map(|removed| removed.tree.windows().map(|(_, window)| window)),
+            )
+            .find(|window| window.is_wl_surface(wl_surface))
+        {
+            return Some((window, None));
+        }
+
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().is_wl_surface(wl_surface) {
                 return Some((move_.tile.window(), Some(&move_.output)));
@@ -1432,6 +1784,20 @@ impl<W: LayoutElement> Layout<W> {
         &mut self,
         wl_surface: &WlSurface,
     ) -> Option<(&mut W, Option<&Output>)> {
+        if let Some(window) = self
+            .scratchpad
+            .iter_mut()
+            .map(|removed| removed.tile.window_mut())
+            .chain(
+                self.scratchpad_trees
+                    .iter_mut()
+                    .flat_map(|removed| removed.tree.tiles_mut().map(|tile| tile.window_mut())),
+            )
+            .find(|window| window.is_wl_surface(wl_surface))
+        {
+            return Some((window, None));
+        }
+
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().is_wl_surface(wl_surface) {
                 return Some((move_.tile.window_mut(), Some(&move_.output)));
@@ -1463,39 +1829,22 @@ impl<W: LayoutElement> Layout<W> {
     /// Computes the window-geometry-relative target rect for popup unconstraining.
     ///
     /// We will try to fit popups inside this rect.
-    ///
-    /// If `overflow` is true, prefer to return the working area region even for the scrolling
-    /// layout where popups are normally kept constrained to the column width. This is used for
-    /// IME popups where this is a more expected behavior.
-    pub fn popup_target_rect(&self, window: &W::Id, overflow: bool) -> Rectangle<f64, Logical> {
+    pub fn popup_target_rect(&self, window: &W::Id) -> Rectangle<f64, Logical> {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == window {
-                // Follow the scrolling layout logic.
-                let output_size = output_size(&move_.output);
-                let tile_pos = move_.tile_render_location(1.);
-
-                let target = if overflow {
-                    let mut target = Rectangle::from_size(output_size);
-                    target.loc -= tile_pos;
-                    target.loc -= move_.tile.window_loc();
-                    target
-                } else {
-                    let width = move_.tile.window_size().w;
-                    let height = output_size.h;
-                    let mut target = Rectangle::from_size(Size::from((width, height)));
-                    // FIXME: ideally this shouldn't include the tile render offset, but the code
-                    // duplication would be a bit annoying for this edge case.
-                    target.loc.y -= tile_pos.y;
-                    target.loc.y -= move_.tile.window_loc().y;
-                    target
-                };
-
+                // Follow the tiling-layout logic and fit the popup horizontally within the window
+                // geometry.
+                let width = move_.tile.window_size().w;
+                let height = output_size(&move_.output).h;
+                let mut target = Rectangle::from_size(Size::from((width, height)));
+                target.loc.y -= move_.tile_location(1., Point::default()).y;
+                target.loc.y -= move_.tile.window_loc().y;
                 return target;
             }
         }
 
         self.workspaces()
-            .find_map(|(_, _, ws)| ws.popup_target_rect(window, overflow))
+            .find_map(|(_, _, ws)| ws.popup_target_rect(window))
             .unwrap()
     }
 
@@ -1510,22 +1859,15 @@ impl<W: LayoutElement> Layout<W> {
         mon.update_output_size();
     }
 
-    pub fn scroll_amount_to_activate(&self, window: &W::Id) -> f64 {
-        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
-            if move_.tile.window().id() == window {
-                return 0.;
-            }
-        }
+    pub fn scroll_tab_indicator(&mut self, window: &W::Id, steps: i32) -> Option<W::Id> {
+        self.workspaces_mut()
+            .find(|workspace| workspace.has_window(window))?
+            .scroll_tab_indicator(window, steps)
+    }
 
-        for mon in self.monitors() {
-            for ws in &mon.workspaces {
-                if ws.has_window(window) {
-                    return ws.scroll_amount_to_activate(window);
-                }
-            }
-        }
-
-        0.
+    pub fn tab_indicator_focus_target(&self, window: &W::Id) -> Option<&W> {
+        self.workspaces()
+            .find_map(|(_, _, workspace)| workspace.tiling().tab_indicator_focus_target(window))
     }
 
     pub fn should_trigger_focus_follows_mouse_on(&self, window: &W::Id) -> bool {
@@ -1555,15 +1897,96 @@ impl<W: LayoutElement> Layout<W> {
             })
             .unwrap();
 
-        // During a gesture, focus-follows-mouse does not cause any unintended workspace switches.
-        if let Some(WorkspaceSwitch::Gesture(_)) = mon.workspace_switch {
-            return true;
-        }
-
         ws_idx == mon.active_workspace_idx
     }
 
+    /// `container_is_transient_for` against the workspace's fullscreen view: only
+    /// under `popup_during_fullscreen smart`, and only when the fullscreen
+    /// container is a view, not a split (sway/tree/container.c:1566-1571). The
+    /// toplevel parent chain is walked as in sway/desktop/xdg_shell.c:237-250.
+    fn is_transient_for_fullscreen(&self, workspace: &Workspace<W>, window: &W::Id) -> bool {
+        if self.options.popup_during_fullscreen
+            != swayward_config::misc::PopupDuringFullscreen::Smart
+        {
+            return false;
+        }
+        // The view holds the mode itself, so the fullscreen container is that view.
+        let Some(fullscreen) = workspace.fullscreen_window().filter(|fullscreen| {
+            workspace
+                .tiling()
+                .node_for_window(fullscreen)
+                .and_then(|node| workspace.tiling().fullscreen_mode(node))
+                .or_else(|| workspace.floating().window_own_fullscreen_mode(fullscreen))
+                .is_some()
+        }) else {
+            return false;
+        };
+        let find = |id: &W::Id| {
+            self.windows()
+                .map(|(_, win)| win)
+                .find(|win| win.id() == id)
+        };
+        let Some(mut current) = find(window) else {
+            return false;
+        };
+        // A parent chain longer than the window count has a cycle.
+        for _ in 0..self.windows().count() {
+            let Some(parent) = self
+                .windows()
+                .map(|(_, win)| win)
+                .find(|candidate| current.is_child_of(candidate))
+            else {
+                return false;
+            };
+            if parent.id() == fullscreen {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
     pub fn activate_window(&mut self, window: &W::Id) {
+        // A global fullscreen view sway no longer tracks as
+        // `root->fullscreen_global` obstructs nothing
+        // (`container_obstructing_fullscreen_container`,
+        // sway/tree/container.c:570-590).
+        let global = self.workspaces().find_map(|(_, _, workspace)| {
+            (workspace.fullscreen_mode() == Some(tiling_tree::FullscreenMode::Global)
+                && !workspace.global_fullscreen_orphaned())
+            .then(|| workspace.id())
+        });
+        if let Some(workspace_id) = global {
+            let target_is_inside = self.workspaces().any(|(_, _, candidate)| {
+                candidate.id() == workspace_id && candidate.has_window(window)
+            });
+            if !target_is_inside {
+                if let Some(workspace) = self.workspace_mut(workspace_id) {
+                    workspace.disable_fullscreen();
+                }
+            }
+        }
+        // `container_obstructing_fullscreen_container`: a workspace fullscreen
+        // container, tiled or floating, hides every view outside it except one
+        // transient for it (sway/tree/container.c:570-579).
+        let obstructing = self
+            .workspaces()
+            .find(|(_, _, workspace)| workspace.has_window(window))
+            .filter(|(_, _, workspace)| !workspace.global_fullscreen_orphaned())
+            .filter(|(_, _, workspace)| {
+                workspace.fullscreen_mode().is_some()
+                    && !workspace.fullscreen_contains_window(window)
+                    && !self.is_transient_for_fullscreen(workspace, window)
+            })
+            .map(|(_, _, workspace)| workspace.id());
+        // `container_fullscreen_disable` returns a fullscreen floating view to
+        // the floating layer (sway/commands/focus.c:389-394,
+        // sway/tree/container.c:1246-1258).
+        if let Some(workspace_id) = obstructing {
+            if let Some(workspace) = self.workspace_mut(workspace_id) {
+                workspace.disable_fullscreen();
+            }
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == window {
                 return;
@@ -1583,16 +2006,7 @@ impl<W: LayoutElement> Layout<W> {
             for (workspace_idx, ws) in mon.workspaces.iter_mut().enumerate() {
                 if ws.activate_window(window) {
                     *active_monitor_idx = monitor_idx;
-
-                    // If currently in the middle of a vertical swipe between the target workspace
-                    // and some other, don't switch the workspace.
-                    match &mon.workspace_switch {
-                        Some(WorkspaceSwitch::Gesture(gesture))
-                            if gesture.current_idx.floor() == workspace_idx as f64
-                                || gesture.current_idx.ceil() == workspace_idx as f64 => {}
-                        _ => mon.switch_workspace(workspace_idx, true),
-                    }
-
+                    mon.switch_workspace(workspace_idx);
                     return;
                 }
             }
@@ -1619,16 +2033,7 @@ impl<W: LayoutElement> Layout<W> {
             for (workspace_idx, ws) in mon.workspaces.iter_mut().enumerate() {
                 if ws.activate_window_without_raising(window) {
                     *active_monitor_idx = monitor_idx;
-
-                    // If currently in the middle of a vertical swipe between the target workspace
-                    // and some other, don't switch the workspace.
-                    match &mon.workspace_switch {
-                        Some(WorkspaceSwitch::Gesture(gesture))
-                            if gesture.current_idx.floor() == workspace_idx as f64
-                                || gesture.current_idx.ceil() == workspace_idx as f64 => {}
-                        _ => mon.switch_workspace(workspace_idx, true),
-                    }
-
+                    mon.switch_workspace(workspace_idx);
                     return;
                 }
             }
@@ -1727,6 +2132,11 @@ impl<W: LayoutElement> Layout<W> {
             f(move_.tile.window(), Some(&move_.output), None, layout);
         }
 
+        for removed in &self.scratchpad {
+            let layout = removed.tile.ipc_layout_template();
+            f(removed.tile.window(), None, None, layout);
+        }
+
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -1750,6 +2160,17 @@ impl<W: LayoutElement> Layout<W> {
     pub fn with_windows_mut(&mut self, mut f: impl FnMut(&mut W, Option<&Output>)) {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             f(move_.tile.window_mut(), Some(&move_.output));
+        }
+
+        for removed in &mut self.scratchpad {
+            f(removed.tile.window_mut(), None);
+        }
+        // A hidden scratchpad split holds views too; `windows()` lists them,
+        // so per-view state such as urgency must reach them as well.
+        for removed in &mut self.scratchpad_trees {
+            for tile in removed.tree.tiles_mut() {
+                f(tile.window_mut(), None);
+            }
         }
 
         match &mut self.monitor_set {
@@ -1808,6 +2229,22 @@ impl<W: LayoutElement> Layout<W> {
         monitors.iter()
     }
 
+    fn output_layout_size(&self) -> Size<i32, Logical> {
+        let mut left = 0;
+        let mut top = 0;
+        let mut right = 0;
+        let mut bottom = 0;
+        for monitor in self.monitors() {
+            let location = monitor.output().current_location();
+            let size = output_size(monitor.output()).to_i32_round();
+            left = left.min(location.x);
+            top = top.min(location.y);
+            right = right.max(location.x.saturating_add(size.w));
+            bottom = bottom.max(location.y.saturating_add(size.h));
+        }
+        Size::from((right.saturating_sub(left), bottom.saturating_sub(top)))
+    }
+
     pub fn monitors_mut(&mut self) -> impl Iterator<Item = &mut Monitor<W>> + '_ {
         let monitors = if let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set {
             &mut monitors[..]
@@ -1828,9 +2265,9 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn monitor_for_workspace(&self, workspace_name: &str) -> Option<&Monitor<W>> {
         self.monitors().find(|monitor| {
-            monitor.workspaces.iter().any(|ws| {
-                ws.name
-                    .as_ref()
+            monitor.workspaces.iter().any(|workspace| {
+                workspace
+                    .sway_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case(workspace_name))
             })
         })
@@ -1840,92 +2277,119 @@ impl<W: LayoutElement> Layout<W> {
         self.monitors().map(|mon| &mon.output)
     }
 
-    pub fn move_left(&mut self, focus: bool) {
+    pub fn move_left(&mut self) -> bool {
+        let Some(workspace) = self.active_workspace_mut() else {
+            return false;
+        };
+        workspace.move_left()
+    }
+
+    pub fn move_right(&mut self) -> bool {
+        let Some(workspace) = self.active_workspace_mut() else {
+            return false;
+        };
+        workspace.move_right()
+    }
+
+    pub fn move_window_in_direction(
+        &mut self,
+        window: &W::Id,
+        direction: tiling_tree::Direction,
+        pixels: f64,
+    ) -> bool {
+        self.workspaces_mut()
+            .find(|workspace| workspace.has_window(window))
+            .is_some_and(|workspace| workspace.move_window_in_direction(window, direction, pixels))
+    }
+
+    pub fn move_tiling_node_in_direction(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        node: tiling_tree::NodeId,
+        direction: tiling_tree::Direction,
+    ) -> bool {
+        self.workspace_mut(workspace_id)
+            .is_some_and(|workspace| workspace.tiling_mut().move_node_direction(node, direction))
+    }
+
+    pub fn move_focused_root_child_to_first(&mut self) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_left(focus);
+        workspace.move_focused_root_child_to_first();
     }
 
-    pub fn move_right(&mut self, focus: bool) {
+    pub fn move_focused_root_child_to_last(&mut self) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_right(focus);
+        workspace.move_focused_root_child_to_last();
     }
 
-    pub fn move_column_to_first(&mut self, focus: bool) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.move_column_to_first(focus);
-    }
-
-    pub fn move_column_to_last(&mut self, focus: bool) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.move_column_to_last(focus);
-    }
-
-    pub fn move_column_left_or_to_output(&mut self, output: &Output) -> bool {
+    pub fn move_left_or_to_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.move_left(true) {
+            if workspace.move_left() {
                 return false;
             }
         }
 
-        self.move_column_to_output(output, None, true);
+        self.move_focused_to_output(output, None, true);
         true
     }
 
-    pub fn move_column_right_or_to_output(&mut self, output: &Output) -> bool {
+    pub fn move_right_or_to_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.move_right(true) {
+            if workspace.move_right() {
                 return false;
             }
         }
 
-        self.move_column_to_output(output, None, true);
+        self.move_focused_to_output(output, None, true);
         true
     }
 
-    pub fn move_column_to_index(&mut self, index: usize, focus: bool) {
+    pub fn move_focused_root_child_to_index(&mut self, index: usize) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_column_to_index(index, focus);
+        workspace.move_focused_root_child_to_index(index);
     }
 
-    pub fn move_down(&mut self, focus: bool) {
+    pub fn move_down(&mut self) -> bool {
         let Some(workspace) = self.active_workspace_mut() else {
-            return;
+            return false;
         };
-        workspace.move_down(focus);
+        workspace.move_down()
     }
 
-    pub fn move_up(&mut self, focus: bool) {
+    pub fn move_up(&mut self) -> bool {
         let Some(workspace) = self.active_workspace_mut() else {
-            return;
+            return false;
         };
-        workspace.move_up(focus);
+        workspace.move_up()
     }
 
     pub fn move_down_or_to_workspace_down(&mut self) {
-        let Some(monitor) = self.active_monitor() else {
+        if self
+            .active_workspace_mut()
+            .is_some_and(Workspace::move_down)
+        {
             return;
-        };
-        monitor.move_down_or_to_workspace_down();
+        }
+        self.move_to_workspace_down(true);
     }
 
     pub fn move_up_or_to_workspace_up(&mut self) {
-        let Some(monitor) = self.active_monitor() else {
+        if self.active_workspace_mut().is_some_and(Workspace::move_up) {
             return;
-        };
-        monitor.move_up_or_to_workspace_up();
+        }
+        self.move_to_workspace_up(true);
     }
 
-    pub fn consume_or_expel_window_left(&mut self, window: Option<&W::Id>) {
+    pub fn nest_or_unnest_window_left(&mut self, window: Option<&W::Id>) {
+        if window.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -1945,10 +2409,13 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = workspace else {
             return;
         };
-        workspace.consume_or_expel_window_left(window);
+        workspace.nest_or_unnest_window_left(window);
     }
 
-    pub fn consume_or_expel_window_right(&mut self, window: Option<&W::Id>) {
+    pub fn nest_or_unnest_window_right(&mut self, window: Option<&W::Id>) {
+        if window.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -1968,121 +2435,215 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = workspace else {
             return;
         };
-        workspace.consume_or_expel_window_right(window);
+        workspace.nest_or_unnest_window_right(window);
     }
 
-    pub fn focus_left(&mut self) {
+    pub fn focus_parent(&mut self) {
+        if let Some(workspace) = self.active_workspace_mut() {
+            workspace.focus_parent();
+        }
+    }
+
+    pub fn focus_child(&mut self) {
+        if let Some(workspace) = self.active_workspace_mut() {
+            workspace.focus_child();
+        }
+    }
+
+    pub fn focus_next_prev_sibling(&mut self, next: bool, allow_wrap: bool) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(|workspace| workspace.focus_next_prev_sibling(next, allow_wrap))
+    }
+
+    pub fn tiling_next_prev_direction(&self, next: bool) -> Option<tiling_tree::Direction> {
+        self.active_workspace()?.tiling_next_prev_direction(next)
+    }
+
+    pub fn focused_tiling_node(&self) -> Option<tiling_tree::NodeId> {
+        self.active_workspace()?.focused_tiling_node()
+    }
+
+    pub fn focus_tiling_node(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        id: tiling_tree::NodeId,
+    ) -> bool {
+        // Sway's seat focus takes the node's workspace and output with it
+        // (`seat_set_focus`, sway/input/seat.c:1209-1237), so a criteria focus
+        // on a split elsewhere switches there as a view focus does.
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            let Some(workspace) = self.workspace_mut(workspace_id) else {
+                return false;
+            };
+            return workspace.focus_tiling_node(id);
+        };
+        for (monitor_idx, mon) in monitors.iter_mut().enumerate() {
+            let Some(workspace_idx) = mon.workspaces.iter().position(|ws| ws.id() == workspace_id)
+            else {
+                continue;
+            };
+            if !mon.workspaces[workspace_idx].focus_tiling_node(id) {
+                return false;
+            }
+            *active_monitor_idx = monitor_idx;
+            mon.switch_workspace(workspace_idx);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_tiling_node_layout(&mut self, id: tiling_tree::NodeId, layout: tiling_tree::Layout) {
+        if let Some(workspace) = self
+            .workspaces_mut()
+            .find(|workspace| workspace.tiling().contains(id))
+        {
+            workspace.tiling_mut().set_layout(id, layout);
+        }
+    }
+
+    pub fn focus_next_or_prev(&mut self, next: bool) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(|workspace| workspace.focus_next_or_prev(next))
+    }
+
+    pub fn focus_left(&mut self) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(Workspace::focus_left)
+    }
+
+    pub fn focus_left_without_wrap(&mut self) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(Workspace::focus_left_without_wrap)
+    }
+
+    pub fn focus_right(&mut self) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(Workspace::focus_right)
+    }
+
+    pub fn focus_right_without_wrap(&mut self) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(Workspace::focus_right_without_wrap)
+    }
+
+    pub fn focus_first_root_child(&mut self) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.focus_left();
+        workspace.focus_first_root_child();
     }
 
-    pub fn focus_right(&mut self) {
+    pub fn focus_last_root_child(&mut self) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.focus_right();
+        workspace.focus_last_root_child();
     }
 
-    pub fn focus_column_first(&mut self) {
+    pub fn focus_right_or_first_root_child(&mut self) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.focus_column_first();
+        workspace.focus_right_or_first_root_child();
     }
 
-    pub fn focus_column_last(&mut self) {
+    pub fn focus_left_or_last_root_child(&mut self) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.focus_column_last();
+        workspace.focus_left_or_last_root_child();
     }
 
-    pub fn focus_column_right_or_first(&mut self) {
+    pub fn focus_root_child(&mut self, index: usize) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.focus_column_right_or_first();
+        workspace.focus_root_child(index);
     }
 
-    pub fn focus_column_left_or_last(&mut self) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.focus_column_left_or_last();
-    }
-
-    pub fn focus_column(&mut self, index: usize) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.focus_column(index);
+    fn focus_output_from_direction(
+        &mut self,
+        output: &Output,
+        direction: tiling_tree::Direction,
+    ) -> bool {
+        self.focus_output(output);
+        self.active_workspace_mut()
+            .is_some_and(|workspace| workspace.focus_from_output_direction(direction))
     }
 
     pub fn focus_window_up_or_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.focus_up() {
+            if workspace.focus_up_without_wrap() {
                 return false;
             }
         }
 
-        self.focus_output(output);
+        self.focus_output_from_direction(output, tiling_tree::Direction::Up);
         true
     }
 
     pub fn focus_window_down_or_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.focus_down() {
+            if workspace.focus_down_without_wrap() {
                 return false;
             }
         }
 
-        self.focus_output(output);
+        self.focus_output_from_direction(output, tiling_tree::Direction::Down);
         true
     }
 
-    pub fn focus_column_left_or_output(&mut self, output: &Output) -> bool {
+    pub fn focus_left_or_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.focus_left() {
+            if workspace.focus_left_without_wrap() {
                 return false;
             }
         }
 
-        self.focus_output(output);
+        self.focus_output_from_direction(output, tiling_tree::Direction::Left);
         true
     }
 
-    pub fn focus_column_right_or_output(&mut self, output: &Output) -> bool {
+    pub fn focus_right_or_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.focus_right() {
+            if workspace.focus_right_without_wrap() {
                 return false;
             }
         }
 
-        self.focus_output(output);
+        self.focus_output_from_direction(output, tiling_tree::Direction::Right);
         true
     }
 
-    pub fn focus_window_in_column(&mut self, index: u8) {
+    pub fn focus_window_in_parent(&mut self, index: u8) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.focus_window_in_column(index);
+        workspace.focus_window_in_parent(index);
     }
 
-    pub fn focus_down(&mut self) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.focus_down();
+    pub fn focus_down(&mut self) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(Workspace::focus_down)
     }
 
-    pub fn focus_up(&mut self) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.focus_up();
+    pub fn focus_down_without_wrap(&mut self) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(Workspace::focus_down_without_wrap)
+    }
+
+    pub fn focus_up(&mut self) -> bool {
+        self.active_workspace_mut().is_some_and(Workspace::focus_up)
+    }
+
+    pub fn focus_up_without_wrap(&mut self) -> bool {
+        self.active_workspace_mut()
+            .is_some_and(Workspace::focus_up_without_wrap)
     }
 
     pub fn focus_down_or_left(&mut self) {
@@ -2156,27 +2717,29 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_workspace_up(&mut self, focus: bool) {
-        let Some(monitor) = self.active_monitor() else {
+        let Some(target) = self.active_monitor_ref().and_then(|monitor| {
+            monitor
+                .active_workspace_idx
+                .checked_sub(1)
+                .map(|index| monitor.workspaces[index].id())
+        }) else {
             return;
         };
-        let activate = if focus {
-            ActivateWindow::Smart
-        } else {
-            ActivateWindow::No
-        };
-        monitor.move_to_workspace_up(activate);
+        self.move_to_workspace_id(None, target, Self::move_activation(focus));
     }
 
     pub fn move_to_workspace_down(&mut self, focus: bool) {
-        let Some(monitor) = self.active_monitor() else {
+        let Some((output, target_index)) = self
+            .active_monitor_ref()
+            .filter(|monitor| monitor.active_workspace_ref().active_window().is_some())
+            .map(|monitor| (monitor.output.clone(), monitor.active_workspace_idx + 1))
+        else {
             return;
         };
-        let activate = if focus {
-            ActivateWindow::Smart
-        } else {
-            ActivateWindow::No
-        };
-        monitor.move_to_workspace_down(activate);
+        let target = self
+            .prepare_workspace_at(&output, target_index)
+            .unwrap_or_else(|| self.create_next_workspace(&output));
+        self.move_to_workspace_id(None, target, Self::move_activation(focus));
     }
 
     pub fn move_to_workspace(
@@ -2185,229 +2748,77 @@ impl<W: LayoutElement> Layout<W> {
         idx: usize,
         activate: ActivateWindow,
     ) {
-        if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
-            if window.is_none() || window == Some(move_.tile.window().id()) {
-                return;
-            }
+        if window.is_none()
+            && self
+                .active_workspace()
+                .and_then(Workspace::active_window)
+                .is_none()
+        {
+            return;
         }
-
-        let monitor = if let Some(window) = window {
-            match &mut self.monitor_set {
-                MonitorSet::Normal { monitors, .. } => monitors
-                    .iter_mut()
-                    .find(|mon| mon.has_window(window))
-                    .unwrap(),
-                MonitorSet::NoOutputs { .. } => {
-                    return;
-                }
-            }
+        let output = if let Some(window) = window {
+            self.monitors()
+                .find(|monitor| monitor.has_window(window))
+                .map(|monitor| monitor.output.clone())
         } else {
-            let Some(monitor) = self.active_monitor() else {
-                return;
-            };
-            monitor
+            self.active_output().cloned()
         };
-        monitor.move_to_workspace(window, idx, activate);
-    }
-
-    /// Moves the focused window to a new workspace right below or above the reference workspace.
-    ///
-    /// Without a reference, uses the active workspace. A reference without an output means the
-    /// active output.
-    pub fn move_to_new_workspace(
-        &mut self,
-        reference: Option<(Option<Output>, usize)>,
-        below: bool,
-        focus: bool,
-    ) {
-        let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
+        let Some(output) = output else {
             return;
         };
-
-        let activate = if focus {
-            ActivateWindow::Smart
-        } else {
-            ActivateWindow::No
-        };
-
-        if let Some(output) = output {
-            self.move_to_output(None, &output, Some(idx), activate);
-        } else {
-            // This animates the window and the view the same way as move-window-to-workspace,
-            // since the new workspace is a regular workspace by now.
-            let monitor = self.active_monitor().unwrap();
-            monitor.move_to_workspace(None, idx, activate);
+        if let Some(target) = self.prepare_workspace_at(&output, idx) {
+            self.move_to_workspace_id(window, target, activate);
         }
     }
 
-    /// Moves the focused column to a new workspace right below or above the reference workspace.
-    ///
-    /// Without a reference, uses the active workspace. A reference without an output means the
-    /// active output.
-    pub fn move_column_to_new_workspace(
-        &mut self,
-        reference: Option<(Option<Output>, usize)>,
-        below: bool,
-        focus: bool,
-    ) {
-        let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
+    pub fn switch_workspace_up(&mut self) {
+        let Some(monitor) = self.active_monitor() else {
             return;
         };
+        monitor.switch_workspace_up();
+    }
 
-        if let Some(output) = output {
-            self.move_column_to_output(&output, Some(idx), focus);
-        } else {
-            let monitor = self.active_monitor().unwrap();
-            monitor.move_column_to_workspace(idx, focus);
+    pub fn switch_workspace_down(&mut self) {
+        let Some(monitor) = self.active_monitor() else {
+            return;
+        };
+        monitor.switch_workspace_down();
+    }
+
+    pub fn switch_workspace(&mut self, idx: usize) {
+        let Some(monitor) = self.active_monitor() else {
+            return;
+        };
+        monitor.switch_workspace(idx);
+    }
+
+    pub fn switch_workspace_auto_back_and_forth(&mut self, idx: usize) {
+        let Some(monitor) = self.active_monitor() else {
+            return;
+        };
+        let idx = idx.min(monitor.workspaces.len() - 1);
+        if idx != monitor.active_workspace_idx {
+            monitor.switch_workspace(idx);
+            return;
+        }
+        // Sway returns to the seat's previous workspace, on whichever output it is
+        // (`workspace_auto_back_and_forth`, sway/tree/workspace.c:709-729).
+        if self.previous_seat_workspace_name().is_some() {
+            let _ = self.activate_sway_workspace(crate::command::WorkspaceTarget::BackAndForth);
         }
     }
 
-    /// Adds a workspace right below or above the reference workspace to move the focused window
-    /// or column to.
-    ///
-    /// Returns the workspace's output (`None` for the active output) and index, or `None` if
-    /// there's nothing to move.
-    fn add_workspace_for_move(
-        &mut self,
-        reference: Option<(Option<Output>, usize)>,
-        below: bool,
-    ) -> Option<(Option<Output>, usize)> {
-        if let Some(InteractiveMoveState::Moving(_)) = &self.interactive_move {
-            return None;
-        }
-
-        let MonitorSet::Normal {
-            monitors,
-            active_monitor_idx,
-            ..
-        } = &mut self.monitor_set
-        else {
-            return None;
-        };
-
-        // Check this before adding a workspace so that we don't leave a stray empty one.
-        monitors[*active_monitor_idx].active_window()?;
-
-        let (mon_idx, ref_idx) = match reference {
-            Some((Some(output), ref_idx)) => {
-                let mon_idx = monitors.iter().position(|mon| mon.output == output)?;
-                (mon_idx, ref_idx)
-            }
-            Some((None, ref_idx)) => (*active_monitor_idx, ref_idx),
-            None => {
-                let mon_idx = *active_monitor_idx;
-                (mon_idx, monitors[mon_idx].active_workspace_idx)
-            }
-        };
-
-        let mon = &mut monitors[mon_idx];
-        let ref_idx = ref_idx.min(mon.workspaces.len() - 1);
-        let idx = if below { ref_idx + 1 } else { ref_idx };
-        let new_idx = mon.add_or_reuse_empty_workspace_at(idx);
-
-        let output = (mon_idx != *active_monitor_idx).then(|| mon.output.clone());
-        Some((output, new_idx))
-    }
-
-    pub fn move_column_to_workspace_up(&mut self, activate: bool) {
+    pub fn switch_workspace_previous(&mut self) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.move_column_to_workspace_up(activate);
-    }
-
-    pub fn move_column_to_workspace_down(&mut self, activate: bool) {
-        let Some(monitor) = self.active_monitor() else {
-            return;
-        };
-        monitor.move_column_to_workspace_down(activate);
-    }
-
-    pub fn move_column_to_workspace(&mut self, idx: usize, activate: bool) {
-        let Some(monitor) = self.active_monitor() else {
-            return;
-        };
-        monitor.move_column_to_workspace(idx, activate);
-    }
-
-    pub fn switch_workspace_up(&mut self, animate: bool) {
-        let Some(monitor) = self.active_monitor() else {
-            return;
-        };
-        monitor.switch_workspace_up(animate);
-    }
-
-    pub fn switch_workspace_down(&mut self, animate: bool) {
-        let Some(monitor) = self.active_monitor() else {
-            return;
-        };
-        monitor.switch_workspace_down(animate);
-    }
-
-    pub fn switch_workspace(&mut self, idx: usize, animate: bool) {
-        let Some(monitor) = self.active_monitor() else {
-            return;
-        };
-        monitor.switch_workspace(idx, animate);
-    }
-
-    pub fn switch_workspace_auto_back_and_forth(&mut self, idx: usize, animate: bool) {
-        let Some(monitor) = self.active_monitor() else {
-            return;
-        };
-        monitor.switch_workspace_auto_back_and_forth(idx, animate);
-    }
-
-    pub fn switch_workspace_previous(&mut self, animate: bool) {
-        let Some(monitor) = self.active_monitor() else {
-            return;
-        };
-        monitor.switch_workspace_previous(animate);
-    }
-
-    pub fn consume_into_column(&mut self) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.consume_into_column();
-    }
-
-    pub fn expel_from_column(&mut self) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.expel_from_column();
-    }
-
-    pub fn swap_window_in_direction(&mut self, direction: ScrollDirection, focus: bool) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.swap_window_in_direction(direction, focus);
-    }
-
-    pub fn toggle_column_tabbed_display(&mut self) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.toggle_column_tabbed_display();
-    }
-
-    pub fn set_column_display(&mut self, display: ColumnDisplay) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.set_column_display(display);
-    }
-
-    pub fn center_column(&mut self) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.center_column();
+        monitor.switch_workspace_previous();
     }
 
     pub fn center_window(&mut self, id: Option<&W::Id>) {
+        if id.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if id.is_none() || id == Some(move_.tile.window().id()) {
                 return;
@@ -2424,13 +2835,6 @@ impl<W: LayoutElement> Layout<W> {
             return;
         };
         workspace.center_window(id);
-    }
-
-    pub fn center_visible_columns(&mut self) {
-        let Some(workspace) = self.active_workspace_mut() else {
-            return;
-        };
-        workspace.center_visible_columns();
     }
 
     pub fn focus(&self) -> Option<&W> {
@@ -2502,6 +2906,24 @@ impl<W: LayoutElement> Layout<W> {
         mon.resize_edges_under(pos_within_output)
     }
 
+    pub fn border_resize_edges_under(
+        &self,
+        output: &Output,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&W, ResizeEdge)> {
+        let mon = self.monitor_for_output(output)?;
+        mon.border_resize_edges_under(pos_within_output)
+    }
+
+    pub fn gap_resize_edges_under(
+        &self,
+        output: &Output,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&W, ResizeEdge)> {
+        let mon = self.monitor_for_output(output)?;
+        mon.gap_resize_edges_under(pos_within_output)
+    }
+
     pub fn workspace_under(
         &self,
         extended_bounds: bool,
@@ -2529,7 +2951,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     #[cfg(test)]
-    fn verify_invariants(&self) {
+    pub(crate) fn verify_invariants(&self) {
         use std::collections::HashSet;
 
         use approx::assert_abs_diff_eq;
@@ -2537,6 +2959,7 @@ impl<W: LayoutElement> Layout<W> {
         let zoom = self.overview_zoom();
 
         let mut move_win_id = None;
+        let mut detached_move_source = None;
         if let Some(state) = &self.interactive_move {
             match state {
                 InteractiveMoveState::Starting {
@@ -2551,6 +2974,7 @@ impl<W: LayoutElement> Layout<W> {
                     move_win_id = Some(window_id.clone());
                 }
                 InteractiveMoveState::Moving(move_) => {
+                    detached_move_source = Some(move_.source_workspace);
                     assert_eq!(self.clock, move_.tile.clock);
                     assert!(move_.tile.window().pending_sizing_mode().is_normal());
 
@@ -2617,7 +3041,7 @@ impl<W: LayoutElement> Layout<W> {
             MonitorSet::NoOutputs { workspaces } => {
                 for workspace in workspaces {
                     assert!(
-                        workspace.has_windows_or_name(),
+                        workspace.must_be_kept(),
                         "with no outputs there cannot be empty unnamed workspaces"
                     );
 
@@ -2653,9 +3077,7 @@ impl<W: LayoutElement> Layout<W> {
         assert!(primary_idx < monitors.len());
         assert!(active_monitor_idx < monitors.len());
 
-        let mut saw_view_offset_gesture = false;
-
-        for (idx, monitor) in monitors.iter().enumerate() {
+        for monitor in monitors {
             assert_eq!(self.clock, monitor.clock);
             assert_eq!(
                 monitor.base_options, self.options,
@@ -2668,23 +3090,7 @@ impl<W: LayoutElement> Layout<W> {
                 monitor.overview_progress_value()
             );
 
-            monitor.verify_invariants();
-
-            for workspace in &monitor.workspaces {
-                let preferred =
-                    workspace.find_preferred_output(monitors.iter().map(|monitor| &monitor.output));
-                let Some(preferred_idx) = preferred else {
-                    assert_eq!(
-                        idx, primary_idx,
-                        "workspace without a connected output candidate must be on the primary monitor"
-                    );
-                    continue;
-                };
-                assert_eq!(
-                    idx, preferred_idx,
-                    "workspace must be on its preferred connected output"
-                );
-            }
+            monitor.verify_invariants(detached_move_source);
 
             for workspace in &monitor.workspaces {
                 assert!(
@@ -2703,28 +3109,6 @@ impl<W: LayoutElement> Layout<W> {
                 }
 
                 workspace.verify_invariants(move_win_id.as_ref());
-
-                let has_view_offset_gesture = workspace.scrolling().view_offset().is_gesture();
-                if self.dnd.is_some() || self.interactive_move.is_some() {
-                    // We'd like to check that all workspaces have the gesture here, furthermore we
-                    // want to check that they have the gesture only if the interactive move
-                    // targets the scrolling layout. However, we cannot do that because we start
-                    // and stop the gesture lazily. Otherwise the gesture code would pollute a lot
-                    // of places like adding new workspaces, implicitly moving windows between
-                    // floating and tiling on fullscreen, etc.
-                    //
-                    // assert!(
-                    //     has_view_offset_gesture,
-                    //     "during an interactive move in the scrolling layout, \
-                    //      all workspaces should be in a view offset gesture"
-                    // );
-                } else if saw_view_offset_gesture {
-                    assert!(
-                        !has_view_offset_gesture,
-                        "only one workspace can have an ongoing view offset gesture"
-                    );
-                }
-                saw_view_offset_gesture = has_view_offset_gesture;
             }
         }
     }
@@ -2922,7 +3306,8 @@ impl<W: LayoutElement> Layout<W> {
                 // We're not on any specific workspace so we can't compute a "workspace view" rect.
                 // Let's instead compute a rect relative to the output.
                 //
-                // FIXME: we could make the colors match up better in the overview by figuring out
+                // Matching these colors to overview backgrounds is tracked by mu task
+                // layout-overview-move-colors. We could do that by figuring out
                 // where a centered workspace would currently be, and computing the view rect
                 // against that. Since most of the time the dragged window will be on a centered
                 // workspace.
@@ -3025,7 +3410,7 @@ impl<W: LayoutElement> Layout<W> {
                         corner_radius,
                     });
                 }
-                InsertWorkspace::NewAt(_) => {
+                InsertWorkspace::Preview(_) => {
                     let position = if move_.is_floating {
                         InsertPosition::Floating
                     } else {
@@ -3057,19 +3442,25 @@ impl<W: LayoutElement> Layout<W> {
                 primary_idx,
                 active_monitor_idx,
             } => {
-                let mon_idx = if ws_config.open_on_output.is_empty() {
-                    *active_monitor_idx
-                } else {
-                    ws_config
-                        .open_on_output
-                        .iter()
-                        .find_map(|name| {
+                let mon_idx = ws_config
+                    .sway_output_assignment
+                    .as_ref()
+                    .and_then(|outputs| {
+                        outputs.iter().find_map(|name| {
                             monitors
                                 .iter()
                                 .position(|monitor| output_matches_name(&monitor.output, name))
                         })
-                        .unwrap_or(*primary_idx)
-                };
+                    })
+                    .or_else(|| {
+                        ws_config.open_on_output.as_deref().map(|name| {
+                            monitors
+                                .iter()
+                                .position(|monitor| output_matches_name(&monitor.output, name))
+                                .unwrap_or(*primary_idx)
+                        })
+                    })
+                    .unwrap_or(*active_monitor_idx);
                 let mon = &mut monitors[mon_idx];
 
                 let ws = Workspace::new_with_config(
@@ -3079,6 +3470,7 @@ impl<W: LayoutElement> Layout<W> {
                     options,
                 );
                 mon.insert_workspace(ws, 0, false);
+                mon.reap_empty_workspaces();
             }
             MonitorSet::NoOutputs { workspaces } => {
                 let ws =
@@ -3088,13 +3480,26 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn options(&self) -> &Options {
+        &self.options
+    }
+
     pub fn update_config(&mut self, config: &Config) {
+        self.initial_workspace_names = initial_workspace_names(config);
+        self.workspace_configs = config.workspaces.clone();
+
         // Update workspace-specific config for all named workspaces.
         for ws in self.workspaces_mut() {
-            let Some(name) = ws.name() else { continue };
-            if let Some(config) = config.workspaces.iter().find(|w| &w.name.0 == name) {
-                ws.update_layout_config(config.layout.clone().map(|x| x.0));
-            }
+            let workspace_config = ws.sway_name().and_then(|name| {
+                config
+                    .workspaces
+                    .iter()
+                    .find(|candidate| candidate.name.0 == name)
+            });
+            ws.update_layout_config(
+                workspace_config.and_then(|config| config.layout.clone().map(|x| x.0)),
+            );
         }
 
         self.update_options(Options::from_config(config));
@@ -3137,6 +3542,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_window_width(&mut self, window: Option<&W::Id>, forwards: bool) {
+        if window.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -3160,6 +3568,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_window_height(&mut self, window: Option<&W::Id>, forwards: bool) {
+        if window.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -3189,20 +3600,24 @@ impl<W: LayoutElement> Layout<W> {
         workspace.toggle_full_width();
     }
 
-    pub fn set_column_width(&mut self, change: SizeChange) {
+    pub fn set_focused_width(&mut self, change: SizeChange) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.set_column_width(change);
+        workspace.set_focused_width(change);
     }
 
-    pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
+    pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) -> Option<bool> {
+        if window.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return None;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
-                return;
+                return None;
             }
         }
 
+        let automatic_maximum = self.output_layout_size();
         let workspace = if let Some(window) = window {
             Some(
                 self.workspaces_mut()
@@ -3211,21 +3626,209 @@ impl<W: LayoutElement> Layout<W> {
             )
         } else {
             self.active_workspace_mut()
-        };
+        }?;
 
-        let Some(workspace) = workspace else {
-            return;
-        };
-        workspace.set_window_width(window, change);
+        Some(workspace.set_window_width(window, change, automatic_maximum))
     }
 
-    pub fn set_window_height(&mut self, window: Option<&W::Id>, change: SizeChange) {
+    pub fn resize_tiling_node(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        node: tiling_tree::NodeId,
+        width: bool,
+        change: SizeChange,
+    ) -> Option<bool> {
+        self.workspace_mut(workspace_id).map(|workspace| {
+            workspace
+                .tiling_mut()
+                .resize_node_dimension(node, width, change)
+        })
+    }
+
+    /// Whether `window` sits inside a floating group rather than being a
+    /// floating root itself.
+    pub fn is_floating_group_child(&self, window: &W::Id) -> bool {
+        self.workspaces().any(|(_, _, ws)| {
+            ws.floating_tree_root_for_window(window).is_some()
+                && !ws.floating().window_is_tree_root(window)
+        })
+    }
+
+    /// The root of the floating group holding `node` on `workspace_id`, which
+    /// is `node` itself when it is the root. A nested split inside a group is
+    /// no floating container of sway's, but it still lives in that group's
+    /// tree rather than in the workspace's tiling.
+    pub fn floating_tree_root_for_node(
+        &self,
+        workspace_id: workspace::WorkspaceId,
+        node: tiling_tree::NodeId,
+    ) -> Option<tiling_tree::NodeId> {
+        let workspace = self
+            .workspaces()
+            .find(|(_, _, ws)| ws.id() == workspace_id)?
+            .2;
+        workspace.floating().tree_root_for_node(node)
+    }
+
+    /// Resizes a split nested inside the floating group rooted at `root`,
+    /// with the tiled semantics sway gives a non-floating container.
+    pub fn resize_floating_tree_node(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        root: tiling_tree::NodeId,
+        node: tiling_tree::NodeId,
+        width: bool,
+        change: SizeChange,
+    ) -> Option<bool> {
+        let workspace = self.workspace_mut(workspace_id)?;
+        let tree = workspace.floating_tree_mut(root)?;
+        Some(tree.resize_node_dimension(node, width, change))
+    }
+
+    /// See [`Layout::resize_floating_tree_node`]; this one moves one edge.
+    pub fn resize_floating_tree_node_edge(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        root: tiling_tree::NodeId,
+        node: tiling_tree::NodeId,
+        edge: ResizeEdge,
+        change: SizeChange,
+    ) -> Option<bool> {
+        let workspace = self.workspace_mut(workspace_id)?;
+        let tree = workspace.floating_tree_mut(root)?;
+        Some(tree.resize_node_edge_command(node, edge, change))
+    }
+
+    /// `resize set` on a split nested inside the floating group rooted at
+    /// `root`; see [`Layout::resize_floating_tree_node`].
+    pub fn set_floating_tree_node_size_sway(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        root: tiling_tree::NodeId,
+        node: tiling_tree::NodeId,
+        width: Option<SizeChange>,
+        height: Option<SizeChange>,
+    ) {
+        let Some(workspace) = self.workspace_mut(workspace_id) else {
+            return;
+        };
+        if let Some(tree) = workspace.floating_tree_mut(root) {
+            tree.set_node_size_sway(node, width, height);
+        }
+    }
+
+    /// Grows or shrinks a floating group root in px; see
+    /// [`floating_tree::FloatingLayout::adjust_tree_size`].
+    pub fn adjust_floating_tree_size(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        root: tiling_tree::NodeId,
+        edge: Option<ResizeEdge>,
+        horizontal: bool,
+        amount: i32,
+    ) -> Option<bool> {
+        let automatic_maximum = self.output_layout_size().to_f64();
+        self.workspace_mut(workspace_id).map(|workspace| {
+            workspace.adjust_floating_tree_size(root, edge, horizontal, amount, automatic_maximum)
+        })
+    }
+
+    /// See [`workspace::Workspace::adjust_fullscreen_floating_view`]. `None` when `window`
+    /// is not a fullscreen floating view.
+    pub fn adjust_fullscreen_floating_view(
+        &mut self,
+        window: &W::Id,
+        edge: Option<ResizeEdge>,
+        horizontal: bool,
+        amount: i32,
+    ) -> Option<bool> {
+        let automatic_maximum = self.output_layout_size().to_f64();
+        let workspace = self
+            .workspaces_mut()
+            .find(|ws| ws.window_is_fullscreen_floating(window))?;
+        Some(workspace.adjust_fullscreen_floating_view(
+            window,
+            edge,
+            horizontal,
+            amount,
+            automatic_maximum,
+        ))
+    }
+
+    /// Sets a floating group root's outer size; see
+    /// [`floating_tree::FloatingLayout::set_tree_size`].
+    pub fn set_floating_tree_size(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        root: tiling_tree::NodeId,
+        width: Option<f64>,
+        height: Option<f64>,
+    ) {
+        let automatic_maximum = self.output_layout_size().to_f64();
+        if let Some(workspace) = self.workspace_mut(workspace_id) {
+            workspace.set_floating_tree_size(root, width, height, automatic_maximum);
+        }
+    }
+
+    pub fn resize_tiling_node_edge(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        node: tiling_tree::NodeId,
+        edge: ResizeEdge,
+        change: SizeChange,
+    ) -> Option<bool> {
+        self.workspace_mut(workspace_id).map(|workspace| {
+            workspace
+                .tiling_mut()
+                .resize_node_edge_command(node, edge, change)
+        })
+    }
+
+    pub fn set_tiling_node_size_sway(
+        &mut self,
+        workspace_id: workspace::WorkspaceId,
+        node: tiling_tree::NodeId,
+        width: Option<SizeChange>,
+        height: Option<SizeChange>,
+    ) {
+        if let Some(workspace) = self.workspace_mut(workspace_id) {
+            workspace
+                .tiling_mut()
+                .set_node_size_sway(node, width, height);
+        }
+    }
+
+    pub fn set_window_size_sway(
+        &mut self,
+        window: &W::Id,
+        width: Option<SizeChange>,
+        height: Option<SizeChange>,
+    ) {
+        if self.is_scratchpad_hidden(window) {
+            return;
+        }
+        let automatic_maximum = self.output_layout_size();
+        let Some(workspace) = self.workspaces_mut().find(|ws| ws.has_window(window)) else {
+            return;
+        };
+        workspace.set_window_size_sway(window, width, height, automatic_maximum);
+    }
+
+    pub fn set_window_height(
+        &mut self,
+        window: Option<&W::Id>,
+        change: SizeChange,
+    ) -> Option<bool> {
+        if window.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return None;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
-                return;
+                return None;
             }
         }
 
+        let automatic_maximum = self.output_layout_size();
         let workspace = if let Some(window) = window {
             Some(
                 self.workspaces_mut()
@@ -3234,15 +3837,29 @@ impl<W: LayoutElement> Layout<W> {
             )
         } else {
             self.active_workspace_mut()
-        };
+        }?;
 
-        let Some(workspace) = workspace else {
-            return;
+        Some(workspace.set_window_height(window, change, automatic_maximum))
+    }
+
+    pub fn resize_window_edge(
+        &mut self,
+        window: Option<&W::Id>,
+        edge: ResizeEdge,
+        change: SizeChange,
+    ) -> Option<bool> {
+        let workspace = if let Some(window) = window {
+            self.workspaces_mut().find(|ws| ws.has_window(window))
+        } else {
+            self.active_workspace_mut()
         };
-        workspace.set_window_height(window, change);
+        workspace.and_then(|workspace| workspace.resize_window_edge(window, edge, change))
     }
 
     pub fn reset_window_height(&mut self, window: Option<&W::Id>) {
+        if window.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
@@ -3265,14 +3882,17 @@ impl<W: LayoutElement> Layout<W> {
         workspace.reset_window_height(window);
     }
 
-    pub fn expand_column_to_available_width(&mut self) {
+    pub fn expand_focused_to_available_width(&mut self) {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.expand_column_to_available_width();
+        workspace.expand_focused_to_available_width();
     }
 
     pub fn toggle_window_floating(&mut self, window: Option<&W::Id>) {
+        if window.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 move_.is_floating = !move_.is_floating;
@@ -3281,8 +3901,7 @@ impl<W: LayoutElement> Layout<W> {
                 if move_.is_floating {
                     let floating_size = move_.tile.floating_window_size;
                     let win = move_.tile.window_mut();
-                    let mut size =
-                        floating_size.unwrap_or_else(|| win.expected_size().unwrap_or_default());
+                    let mut size = floating_size.unwrap_or_else(|| win.natural_size());
 
                     // Apply min/max size window rules. If requesting a concrete size, apply
                     // completely; if requesting (0, 0), apply only when min/max results in a fixed
@@ -3332,10 +3951,19 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = workspace else {
             return;
         };
+        let target = window
+            .cloned()
+            .or_else(|| workspace.active_window().map(|win| win.id().clone()));
         workspace.toggle_window_floating(window);
+        if let Some(target) = target {
+            self.forget_scratchpad_window_if_tiled(&target);
+        }
     }
 
     pub fn set_window_floating(&mut self, window: Option<&W::Id>, floating: bool) {
+        if window.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 if move_.is_floating != floating {
@@ -3358,7 +3986,13 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = workspace else {
             return;
         };
+        let target = window
+            .cloned()
+            .or_else(|| workspace.active_window().map(|win| win.id().clone()));
         workspace.set_window_floating(window, floating);
+        if let Some(target) = target {
+            self.forget_scratchpad_window_if_tiled(&target);
+        }
     }
 
     pub fn focus_floating(&mut self) {
@@ -3382,6 +4016,21 @@ impl<W: LayoutElement> Layout<W> {
         workspace.switch_focus_floating_tiling();
     }
 
+    pub fn focused_leaf_is_only_child_of_floating_tree_root(&self) -> bool {
+        self.active_workspace().is_some_and(|workspace| {
+            workspace
+                .floating()
+                .focused_leaf_is_only_child_of_tree_root()
+        })
+    }
+
+    /// Moves the focused child of the active floating group inside the group.
+    pub fn move_focused_floating_tree_child(&mut self, direction: tiling_tree::Direction) {
+        if let Some(workspace) = self.active_workspace_mut() {
+            workspace.move_focused_floating_tree_child(direction);
+        }
+    }
+
     pub fn move_floating_window(
         &mut self,
         id: Option<&W::Id>,
@@ -3389,6 +4038,9 @@ impl<W: LayoutElement> Layout<W> {
         y: PositionChange,
         animate: bool,
     ) {
+        if id.is_some_and(|window| self.is_scratchpad_hidden(window)) {
+            return;
+        }
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if id.is_none() || id == Some(move_.tile.window().id()) {
                 return;
@@ -3408,14 +4060,28 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_output(&mut self, output: &Output) {
+        let active_needs_identity = self
+            .active_workspace()
+            .is_some_and(|workspace| !workspace.has_sway_identity());
+        if active_needs_identity {
+            let (name, number) = self.next_free_workspace_identity();
+            self.active_workspace_mut()
+                .unwrap()
+                .set_sway_identity(name, number);
+        }
+        let target_identity = self.next_free_workspace_identity();
         if let MonitorSet::Normal {
             monitors,
             active_monitor_idx,
             ..
         } = &mut self.monitor_set
         {
-            for (idx, mon) in monitors.iter().enumerate() {
+            for (idx, mon) in monitors.iter_mut().enumerate() {
                 if &mon.output == output {
+                    let workspace = mon.active_workspace();
+                    if !workspace.has_sway_identity() {
+                        workspace.set_sway_identity(target_identity.0, target_identity.1);
+                    }
                     *active_monitor_idx = idx;
                     return;
                 }
@@ -3442,22 +4108,20 @@ impl<W: LayoutElement> Layout<W> {
             ..
         } = &mut self.monitor_set
         {
-            let new_idx = monitors
-                .iter()
-                .position(|mon| &mon.output == output)
-                .unwrap();
+            let Some(new_idx) = monitors.iter().position(|mon| &mon.output == output) else {
+                return;
+            };
 
             let (mon_idx, ws_idx) = if let Some(window) = window {
-                monitors
-                    .iter()
-                    .enumerate()
-                    .find_map(|(mon_idx, mon)| {
-                        mon.workspaces
-                            .iter()
-                            .position(|ws| ws.has_window(window))
-                            .map(|ws_idx| (mon_idx, ws_idx))
-                    })
-                    .unwrap()
+                let Some(location) = monitors.iter().enumerate().find_map(|(mon_idx, mon)| {
+                    mon.workspaces
+                        .iter()
+                        .position(|ws| ws.has_window(window))
+                        .map(|ws_idx| (mon_idx, ws_idx))
+                }) else {
+                    return;
+                };
+                location
             } else {
                 let mon_idx = *active_monitor_idx;
                 let mon = &monitors[mon_idx];
@@ -3468,13 +4132,34 @@ impl<W: LayoutElement> Layout<W> {
             if mon_idx == new_idx && ws_idx == workspace_idx {
                 return;
             }
+            let source_ws_id = monitors[mon_idx].workspaces[ws_idx].id();
 
-            let mon = &monitors[new_idx];
-            if mon.workspaces.len() <= workspace_idx {
+            let destination_output = monitors[new_idx].output.clone();
+            let Some(ws_id) = self.prepare_workspace_at(&destination_output, workspace_idx) else {
                 return;
-            }
+            };
 
-            let ws_id = mon.workspaces[workspace_idx].id();
+            let MonitorSet::Normal {
+                monitors,
+                active_monitor_idx,
+                ..
+            } = &mut self.monitor_set
+            else {
+                unreachable!()
+            };
+            // prepare_workspace_at may have created or reaped workspaces, so
+            // find both ends again by identity.
+            let (Some(new_idx), Some(ws_idx)) = (
+                monitors
+                    .iter()
+                    .position(|mon| mon.output == destination_output),
+                monitors
+                    .get(mon_idx)
+                    .and_then(|mon| mon.idx_of_ws(source_ws_id)),
+            ) else {
+                warn!("move_to_output: source or destination vanished while preparing the target");
+                return;
+            };
 
             let mon = &mut monitors[mon_idx];
             let activate = activate.map_smart(|| {
@@ -3495,24 +4180,35 @@ impl<W: LayoutElement> Layout<W> {
             };
             let window = window.clone();
 
+            if let Some(root) = ws.floating_tree_root_for_window(&window) {
+                let Some(removed) = ws.remove_floating_tree(root) else {
+                    warn!("move_to_output: floating tree root reported for the window is gone");
+                    return;
+                };
+                monitors[new_idx].workspaces[workspace_idx].add_floating_tree(removed, true);
+                if activate.map_smart(|| false) {
+                    *active_monitor_idx = new_idx;
+                }
+                if monitors[mon_idx].workspace_switch.is_none() {
+                    monitors[mon_idx].clean_up_workspaces();
+                }
+                return;
+            }
+
             let transaction = Transaction::new();
-            let mut removed = ws.remove_tile(&window, transaction);
+            // A cross-output move refocuses like any transfer, not like a close
+            // (sway/commands/move.c:598-608).
+            let mut removed = ws.remove_tile_for_transfer(&window, transaction);
 
             removed.tile.stop_move_animations();
 
             let mon = &mut monitors[new_idx];
             mon.add_tile(
                 removed.tile,
-                MonitorAddWindowTarget::Workspace {
-                    id: ws_id,
-                    column_idx: None,
-                },
+                MonitorAddWindowTarget::Move(ws_id),
                 activate,
-                true,
-                removed.width,
-                removed.is_full_width,
+                WorkspaceActivation::Allow,
                 removed.is_floating,
-                None,
             );
             if activate.map_smart(|| false) {
                 *active_monitor_idx = new_idx;
@@ -3522,47 +4218,163 @@ impl<W: LayoutElement> Layout<W> {
             if mon.workspace_switch.is_none() {
                 monitors[mon_idx].clean_up_workspaces();
             }
+            // Sway keeps one seat-wide focus stack, so a view focused more recently than the
+            // destination's focus-inactive view becomes the destination's focus-inactive view,
+            // and a later switch there focuses it (`seat_get_focus_inactive`,
+            // sway/input/seat.c:1357-1372; sway/commands/move.c:583-608).
+            if let Some(workspace_idx) = monitors[new_idx].idx_of_ws(ws_id) {
+                let workspace = &mut monitors[new_idx].workspaces[workspace_idx];
+                workspace.tiling_mut().sort_focus_history_by_timestamp();
+                if !activate.map_smart(|| false) {
+                    workspace
+                        .tiling_mut()
+                        .rank_arrived_window_by_focus_timestamp(&window);
+                    workspace.rank_arrived_floating_window(&window);
+                }
+            }
         }
     }
 
-    pub fn move_column_to_output(
+    pub fn move_window_to_output_from_direction(
+        &mut self,
+        window: &W::Id,
+        output: &Output,
+        direction: tiling_tree::Direction,
+        activate: ActivateWindow,
+    ) {
+        // The move leaves the seat's focus alone (`container_move_in_direction`,
+        // sway/commands/move.c:277-298, 715-744). Focusing the view raised its workspace right
+        // below it (`seat_set_focus`, sway/input/seat.c:1178-1190), so when it was the source
+        // workspace's focus, the workspace node becomes that workspace's focus-inactive node.
+        let source = self.workspaces().find_map(|(_, _, workspace)| {
+            (workspace.has_window(window)
+                && workspace.active_window().map(|active| active.id()) == Some(window))
+            .then(|| workspace.id())
+        });
+        let was_focused = self.focus().map(|focus| focus.id()) == Some(window);
+        // The view's box in global coordinates: a move under a fullscreen
+        // container keeps the view's position (sway/commands/move.c:168-174).
+        let source_rect = self.monitors().find_map(|monitor| {
+            monitor.workspaces.iter().find_map(|workspace| {
+                let rect = workspace.tiling().ipc_rect_for_window(window)?;
+                let origin =
+                    monitor.output().current_location().to_f64() + workspace.working_area().loc;
+                Some(Rectangle::new(rect.loc + origin, rect.size))
+            })
+        });
+        let workspace_fullscreen =
+            self.window_own_fullscreen_mode(window) == Some(tiling_tree::FullscreenMode::Workspace);
+        self.move_to_output(Some(window), output, None, activate);
+        if let Some(source) =
+            source.filter(|source| self.window_workspace_id(window) != Some(*source))
+        {
+            if let Some(workspace) = self.workspace_mut(source) {
+                workspace.focus_workspace_itself();
+            }
+        }
+        // The generic transfer inserts after the destination focus; sway
+        // places a directional arrival by edge or by the focus-inactive
+        // container (sway/commands/move.c:168-196).
+        let output_origin = output.current_location().to_f64();
+        if let Some(workspace) = self
+            .workspaces_mut()
+            .find(|workspace| workspace.tiling().node_for_window(window).is_some())
+        {
+            if workspace_fullscreen {
+                workspace
+                    .tiling_mut()
+                    .place_arrival_at_workspace_end(window);
+                return;
+            }
+            workspace
+                .tiling_mut()
+                .place_arrival_from_direction(window, direction);
+            if let Some(rect) = source_rect {
+                let origin = output_origin + workspace.working_area().loc;
+                workspace
+                    .tiling_mut()
+                    .keep_directional_arrival_under_fullscreen(
+                        window,
+                        Rectangle::new(rect.loc - origin, rect.size),
+                        was_focused,
+                    );
+            }
+        }
+    }
+
+    pub fn move_focused_to_output(
         &mut self,
         output: &Output,
         target_ws_idx: Option<usize>,
         activate: bool,
     ) {
-        if let MonitorSet::Normal {
+        let Some((source_workspace, floating)) = self
+            .active_workspace()
+            .map(|workspace| (workspace.id(), workspace.floating_is_active()))
+        else {
+            return;
+        };
+        if floating {
+            self.move_to_output(None, output, None, ActivateWindow::Smart);
+            return;
+        }
+        if self
+            .active_workspace()
+            .and_then(Workspace::active_window)
+            .is_none()
+        {
+            return;
+        }
+
+        let target_index = target_ws_idx.or_else(|| {
+            self.monitor_for_output(output)
+                .map(Monitor::active_workspace_idx)
+        });
+        let Some(target) = target_index.and_then(|index| self.prepare_workspace_at(output, index))
+        else {
+            return;
+        };
+
+        let MonitorSet::Normal {
             monitors,
             active_monitor_idx,
             ..
         } = &mut self.monitor_set
-        {
-            let new_idx = monitors
+        else {
+            return;
+        };
+        // prepare_workspace_at may have created or reaped workspaces.
+        let (Some(source_monitor), Some(target_monitor)) = (
+            monitors
                 .iter()
-                .position(|mon| &mon.output == output)
-                .unwrap();
+                .position(|monitor| monitor.has_ws(source_workspace)),
+            monitors.iter().position(|monitor| monitor.has_ws(target)),
+        ) else {
+            warn!("move_focused_to_output: source or target workspace vanished");
+            return;
+        };
+        if source_monitor == target_monitor {
+            monitors[source_monitor].move_focused_to_workspace(target, activate);
+            return;
+        }
 
-            let current = &mut monitors[*active_monitor_idx];
-            let ws = current.active_workspace();
-
-            if ws.floating_is_active() {
-                let activate = if activate {
-                    ActivateWindow::Smart
-                } else {
-                    ActivateWindow::No
-                };
-                self.move_to_output(None, output, target_ws_idx, activate);
-                return;
-            }
-
-            let Some(column) = ws.remove_active_column() else {
-                return;
-            };
-
-            let workspace_idx = target_ws_idx
-                .unwrap_or(monitors[new_idx].active_workspace_idx)
-                .min(monitors[new_idx].workspaces.len() - 1);
-            self.add_column_by_idx(new_idx, workspace_idx, column, activate);
+        let (Some(source_idx), Some(target_idx)) = (
+            monitors[source_monitor].idx_of_ws(source_workspace),
+            monitors[target_monitor].idx_of_ws(target),
+        ) else {
+            return;
+        };
+        let Some(tile) =
+            monitors[source_monitor].workspaces[source_idx].remove_active_tiling_tile()
+        else {
+            return;
+        };
+        monitors[target_monitor].add_tiling_tile(target_idx, tile, activate);
+        if activate {
+            *active_monitor_idx = target_monitor;
+        }
+        if monitors[source_monitor].workspace_switch.is_none() {
+            monitors[source_monitor].clean_up_workspaces();
         }
     }
 
@@ -3576,17 +4388,18 @@ impl<W: LayoutElement> Layout<W> {
             return false;
         };
 
-        let idx = monitors[*active_monitor_idx].active_workspace_idx;
-        self.move_workspace_to_output_by_id(idx, None, output)
+        let id = monitors[*active_monitor_idx].active_workspace_ref().id();
+        self.move_workspace_to_output_by_id(id, None, output)
     }
 
-    // FIXME: accept workspace by id
     pub fn move_workspace_to_output_by_id(
         &mut self,
-        old_idx: usize,
+        workspace_id: WorkspaceId,
         old_output: Option<Output>,
         new_output: &Output,
     ) -> bool {
+        let (replacement_identity, replacement_layout_config) =
+            self.replacement_identity_for(old_output.as_ref());
         let MonitorSet::Normal {
             monitors,
             active_monitor_idx,
@@ -3596,10 +4409,10 @@ impl<W: LayoutElement> Layout<W> {
             return false;
         };
 
-        let current_idx = if let Some(old_output) = old_output {
+        let current_idx = if let Some(old_output) = &old_output {
             monitors
                 .iter()
-                .position(|mon| mon.output == old_output)
+                .position(|mon| mon.output == *old_output)
                 .unwrap()
         } else {
             *active_monitor_idx
@@ -3609,30 +4422,75 @@ impl<W: LayoutElement> Layout<W> {
             .position(|mon| mon.output == *new_output)
             .unwrap();
 
-        let current = &mut monitors[current_idx];
-
-        if current.workspaces.len() <= old_idx {
+        let Some(old_idx) = monitors[current_idx].idx_of_ws(workspace_id) else {
             return false;
-        }
+        };
 
-        // Do not do anything if the output is already correct
+        // Do not do anything if the output is already correct.
         if current_idx == target_idx {
-            // Just update the original output since this is an explicit movement action.
-            current.workspaces[old_idx].original_outputs = vec![OutputId::new(&current.output)];
-
             return false;
         }
 
-        // Only switch active monitor if the workspace to be moved is the currently focused one on
-        // the current monitor.
-        let activate =
-            current_idx == *active_monitor_idx && old_idx == current.active_workspace_idx;
+        let source_was_active = workspace_id == monitors[current_idx].active_workspace_ref().id();
+        let activate = current_idx == *active_monitor_idx && source_was_active;
+        let moved_workspace_is_empty = !monitors[current_idx].workspaces[old_idx].has_windows();
 
-        let mut ws = current.remove_workspace_by_idx(old_idx);
-        ws.original_outputs = vec![OutputId::new(new_output)];
+        let source_replacement = if (old_output.is_some() || moved_workspace_is_empty)
+            && monitors[current_idx]
+                .workspaces
+                .iter()
+                .filter(|workspace| workspace.id() == workspace_id || workspace.must_be_kept())
+                .count()
+                == 1
+        {
+            Some(monitors[current_idx].ensure_replacement_workspace(
+                workspace_id,
+                replacement_identity,
+                replacement_layout_config,
+            ))
+        } else {
+            None
+        };
 
-        let target = &mut monitors[target_idx];
-        target.insert_workspace(ws, target.active_workspace_idx + 1, activate);
+        let Some(mut ws) = monitors[current_idx].detach_workspace(workspace_id) else {
+            return false;
+        };
+        if source_was_active {
+            // Detaching cancels the workspace animation. Select its settled fallback before
+            // reaping so an empty workspace that the interrupted switch left active can go.
+            // Sway shows the output's most recently focused remaining workspace
+            // (`output_get_active_workspace` reads the seat's focus-inactive child,
+            // sway/sway/desktop/output.c:76-86), not its neighbour by index.
+            let monitor = &monitors[current_idx];
+            monitors[current_idx].active_workspace_idx = source_replacement
+                .and_then(|id| monitor.idx_of_ws(id))
+                .or_else(|| {
+                    monitor
+                        .workspace_focus_history
+                        .iter()
+                        .filter_map(|id| monitor.idx_of_ws(*id))
+                        .find(|idx| monitor.workspaces[*idx].must_be_kept())
+                })
+                .or_else(|| monitor.workspaces.iter().rposition(Workspace::must_be_kept))
+                .unwrap_or(0);
+        }
+        monitors[current_idx].reap_empty_workspaces();
+        let old = monitors[current_idx].output.clone();
+        ws.raise_output_priority(&old, new_output);
+
+        let target_active = monitors[target_idx].active_workspace_ref().id();
+        let insert_idx = monitors[target_idx].active_workspace_idx + 1;
+        monitors[target_idx].attach_workspace(ws, insert_idx, activate);
+        monitors[target_idx].sort_sway_workspaces();
+        if !activate {
+            if let Some(active_idx) = monitors[target_idx].idx_of_ws(target_active) {
+                monitors[target_idx].active_workspace_idx = active_idx;
+            }
+        }
+
+        monitors[current_idx].clean_up_workspaces();
+        monitors[target_idx].clean_up_workspaces();
+        monitors[target_idx].reap_empty_workspaces();
 
         if activate {
             *active_monitor_idx = target_idx;
@@ -3685,31 +4543,6 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
-    pub fn set_windowed_fullscreen(&mut self, id: &W::Id, fullscreen: bool) {
-        let (_, window) = self.windows().find(|(_, win)| win.id() == id).unwrap();
-
-        if window.is_pending_windowed_fullscreen() == fullscreen {
-            return;
-        }
-
-        if window.pending_sizing_mode().is_fullscreen() {
-            // Remove the real fullscreen.
-            for ws in self.workspaces_mut() {
-                if ws.has_window(id) {
-                    ws.set_fullscreen(id, false);
-                    break;
-                }
-            }
-        }
-
-        // This will switch is_pending_fullscreen() to false right away.
-        self.with_windows_mut(|window, _| {
-            if window.id() == id {
-                window.request_windowed_fullscreen(fullscreen);
-            }
-        });
-    }
-
     pub fn toggle_windowed_fullscreen(&mut self, id: &W::Id) {
         let (_, window) = self.windows().find(|(_, win)| win.id() == id).unwrap();
         if window.pending_sizing_mode().is_fullscreen() {
@@ -3758,64 +4591,6 @@ impl<W: LayoutElement> Layout<W> {
                 return;
             }
         }
-    }
-
-    pub fn workspace_switch_gesture_begin(&mut self, output: &Output, is_touchpad: bool) {
-        let monitors = match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => monitors,
-            MonitorSet::NoOutputs { .. } => unreachable!(),
-        };
-
-        for monitor in monitors {
-            // Cancel the gesture on other outputs.
-            if &monitor.output != output {
-                monitor.workspace_switch_gesture_end(None);
-                continue;
-            }
-
-            monitor.workspace_switch_gesture_begin(is_touchpad);
-        }
-    }
-
-    pub fn workspace_switch_gesture_update(
-        &mut self,
-        delta_y: f64,
-        timestamp: Duration,
-        is_touchpad: bool,
-    ) -> Option<Option<Output>> {
-        let monitors = match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => monitors,
-            MonitorSet::NoOutputs { .. } => return None,
-        };
-
-        for monitor in monitors {
-            if let Some(refresh) =
-                monitor.workspace_switch_gesture_update(delta_y, timestamp, is_touchpad)
-            {
-                if refresh {
-                    return Some(Some(monitor.output.clone()));
-                } else {
-                    return Some(None);
-                }
-            }
-        }
-
-        None
-    }
-
-    pub fn workspace_switch_gesture_end(&mut self, is_touchpad: Option<bool>) -> Option<Output> {
-        let monitors = match &mut self.monitor_set {
-            MonitorSet::Normal { monitors, .. } => monitors,
-            MonitorSet::NoOutputs { .. } => return None,
-        };
-
-        for monitor in monitors {
-            if monitor.workspace_switch_gesture_end(is_touchpad) {
-                return Some(monitor.output.clone());
-            }
-        }
-
-        None
     }
 
     pub fn view_offset_gesture_begin(
@@ -3969,7 +4744,7 @@ impl<W: LayoutElement> Layout<W> {
         output: &Output,
         start_pos_within_output: Point<f64, Logical>,
     ) -> bool {
-        if self.interactive_move.is_some() {
+        if self.interactive_move.is_some() || self.floating_group_move.is_some() {
             return false;
         }
 
@@ -3987,11 +4762,31 @@ impl<W: LayoutElement> Layout<W> {
 
         let zoom = mon.overview_zoom();
 
+        // A view inside a floating group moves the whole group; a fullscreen one or one
+        // inside a fullscreen container does not move (`is_fullscreen_or_child`,
+        // sway/input/seatop_default.c:459-463).
+        if let Some(root) = ws.floating_tree_root_for_window(&window_id) {
+            if ws.fullscreen_contains_window(&window_id) {
+                return false;
+            }
+            let Some(rect) = ws.floating().tree_rect(root) else {
+                return false;
+            };
+            let pointer = (start_pos_within_output - ws_geo.loc).downscale(zoom);
+            self.floating_group_move = Some(FloatingGroupMove {
+                window: window_id,
+                pointer_offset: pointer - rect.loc,
+            });
+            return true;
+        }
+
         let is_floating = ws.is_floating(&window_id);
-        let (tile, tile_offset, _visible) = ws
+        let Some((tile, tile_offset, _visible)) = ws
             .tiles_with_render_positions()
             .find(|(tile, _, _)| tile.window().id() == &window_id)
-            .unwrap();
+        else {
+            return false;
+        };
         let window_offset = tile.window_loc();
 
         let tile_pos = ws_geo.loc + tile_offset.upscale(zoom);
@@ -4031,6 +4826,14 @@ impl<W: LayoutElement> Layout<W> {
         output: Output,
         pointer_pos_within_output: Point<f64, Logical>,
     ) -> bool {
+        if self
+            .floating_group_move
+            .as_ref()
+            .is_some_and(|move_| &move_.window == window)
+        {
+            return self.floating_group_move_update(window, output, pointer_pos_within_output);
+        }
+
         let Some(state) = self.interactive_move.take() else {
             return false;
         };
@@ -4058,26 +4861,49 @@ impl<W: LayoutElement> Layout<W> {
                 let (cx, cy) = (pointer_delta.x, pointer_delta.y);
                 let sq_dist = cx * cx + cy * cy;
 
+                let is_rendered = self.monitors().any(|mon| {
+                    mon.workspaces_with_render_geo().any(|(ws, _)| {
+                        ws.tiles_with_render_positions()
+                            .any(|(tile, _, _)| tile.window().id() == &window_id)
+                    })
+                });
+                if !is_rendered {
+                    for mon in self.monitors_mut() {
+                        mon.dnd_scroll_gesture_end();
+                    }
+                    for ws in self.workspaces_mut() {
+                        ws.dnd_scroll_gesture_end();
+                    }
+                    return false;
+                }
+
                 let factor = RubberBand {
                     stiffness: 1.0,
                     limit: 0.5,
                 }
                 .band(sq_dist / INTERACTIVE_MOVE_START_THRESHOLD);
 
-                let (is_floating, tile, workspace_config) = self
+                let Some((is_floating, source_workspace, tile, workspace_config)) = self
                     .workspaces_mut()
                     .find(|ws| ws.has_window(&window_id))
-                    .map(|ws| {
+                    .and_then(|ws| {
                         let workspace_config = ws.layout_config().cloned().map(|c| (ws.id(), c));
-                        (
-                            ws.is_floating(&window_id),
-                            ws.tiles_mut()
-                                .find(|tile| *tile.window().id() == window_id)
-                                .unwrap(),
-                            workspace_config,
-                        )
+                        let is_floating = ws.is_floating(&window_id);
+                        let workspace_id = ws.id();
+                        let tile = ws
+                            .tiles_mut()
+                            .find(|tile| *tile.window().id() == window_id)?;
+                        Some((is_floating, workspace_id, tile, workspace_config))
                     })
-                    .unwrap();
+                else {
+                    for mon in self.monitors_mut() {
+                        mon.dnd_scroll_gesture_end();
+                    }
+                    for ws in self.workspaces_mut() {
+                        ws.dnd_scroll_gesture_end();
+                    }
+                    return false;
+                };
                 tile.interactive_move_offset = pointer_delta.upscale(factor);
 
                 // Put it back to be able to easily return.
@@ -4101,8 +4927,8 @@ impl<W: LayoutElement> Layout<W> {
                 // to the pointer. Otherwise, we just teleport it as the layout code is not aware
                 // of monitor positions.
                 //
-                // FIXME: when and if the layout code knows about monitor positions, this will be
-                // potentially animatable.
+                // Using monitor positions here is tracked by mu task layout-monitor-position-dnd.
+                // It will make cross-output movement potentially animatable.
                 let mut tile_pos = None;
                 if let Some((mon, (ws, ws_geo))) = self.monitors().find_map(|mon| {
                     mon.workspaces_with_render_geo()
@@ -4110,22 +4936,19 @@ impl<W: LayoutElement> Layout<W> {
                         .map(|rv| (mon, rv))
                 }) {
                     if mon.output() == &output {
-                        let (_, tile_offset, _) = ws
+                        if let Some((_, tile_offset, _)) = ws
                             .tiles_with_render_positions()
                             .find(|(tile, _, _)| tile.window().id() == window)
-                            .unwrap();
-
-                        let zoom = mon.overview_zoom();
-                        tile_pos = Some((ws_geo.loc + tile_offset.upscale(zoom), zoom));
+                        {
+                            let zoom = mon.overview_zoom();
+                            tile_pos = Some((ws_geo.loc + tile_offset.upscale(zoom), zoom));
+                        }
                     }
                 }
 
-                // Clear it before calling remove_window() to avoid running interactive_move_end()
-                // in the middle of interactive_move_update() and the confusion that causes.
-                self.interactive_move = None;
-
                 // Unset fullscreen before removing the tile. This will restore its size properly,
                 // and move it to floating if needed, so we don't have to deal with that here.
+                // Keep the emptied source attached until the drop has attached the tile elsewhere.
                 let ws = self
                     .workspaces_mut()
                     .find(|ws| ws.has_window(&window_id))
@@ -4135,10 +4958,9 @@ impl<W: LayoutElement> Layout<W> {
 
                 let RemovedTile {
                     mut tile,
-                    width,
-                    is_full_width,
                     is_floating,
-                } = self.remove_window(window, Transaction::new()).unwrap();
+                    floating_working_area: _,
+                } = ws.remove_tile(window, Transaction::new());
 
                 tile.stop_move_animations();
                 tile.interactive_move_offset = Point::from((0., 0.));
@@ -4172,13 +4994,16 @@ impl<W: LayoutElement> Layout<W> {
                     tile.hold_alpha_animation_after_done();
                 }
 
+                if tile_pos.is_none() {
+                    self.focus_output(&output);
+                }
+
                 let mut data = InteractiveMoveData {
                     tile,
                     output,
                     pointer_pos_within_output,
-                    width,
-                    is_full_width,
                     is_floating,
+                    source_workspace,
                     pointer_ratio_within_window,
                     output_config,
                     workspace_config,
@@ -4251,50 +5076,116 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
-    pub fn interactive_move_end(&mut self, window: &W::Id) {
-        let Some(move_) = &self.interactive_move else {
-            return;
+    /// Places the group holding `window` under the cursor, as sway's pointer motion does
+    /// (`container_floating_move_to(e->con, cursor->x - e->dx, cursor->y - e->dy)`,
+    /// sway/input/seatop_move_floating.c:37-42). On every motion sway re-homes the group to
+    /// the output nearest its centre (sway/tree/container.c:1113-1145); swayward keeps no
+    /// global floating coordinates, so the group follows the cursor's output instead, and it
+    /// also activates that output. Returns false when the window has left every floating
+    /// group, which ends the drag.
+    fn floating_group_move_update(
+        &mut self,
+        window: &W::Id,
+        output: Output,
+        pointer_pos_within_output: Point<f64, Logical>,
+    ) -> bool {
+        let Some(pointer_offset) = self
+            .floating_group_move
+            .as_ref()
+            .map(|move_| move_.pointer_offset)
+        else {
+            return false;
+        };
+        let in_group = |ws: &Workspace<W>| ws.floating_tree_root_for_window(window).is_some();
+        let Some(on_output) = self
+            .monitors()
+            .find(|mon| mon.workspaces.iter().any(in_group))
+            .map(|mon| mon.output() == &output)
+        else {
+            self.floating_group_move = None;
+            return false;
+        };
+        if !on_output {
+            self.move_to_output(Some(window), &output, None, ActivateWindow::Yes);
+        }
+        let Some((ws_id, ws_geo, zoom)) = self.monitor_for_output(&output).and_then(|mon| {
+            mon.workspaces_with_render_geo_cull(false)
+                .find(|(ws, _)| in_group(ws))
+                .map(|(ws, geo)| (ws.id(), geo, mon.overview_zoom()))
+        }) else {
+            self.floating_group_move = None;
+            return false;
+        };
+        let Some(ws) = self.workspace_mut(ws_id) else {
+            return false;
+        };
+        let loc = (pointer_pos_within_output - ws_geo.loc).downscale(zoom) - pointer_offset;
+        // The keyboard `move position` path on the group root (`move_floating_window`
+        // positions the entry holding the view).
+        let area = ws.floating().working_area();
+        ws.move_floating_window(
+            Some(window),
+            PositionChange::SetFixed(loc.x - area.loc.x),
+            PositionChange::SetFixed(loc.y - area.loc.y),
+            false,
+        );
+        true
+    }
+
+    fn finish_starting_interactive_move(&mut self, window: &W::Id) -> bool {
+        let Some(InteractiveMoveState::Starting { window_id, .. }) = &self.interactive_move else {
+            return false;
+        };
+        if window_id != window {
+            return true;
+        }
+
+        let Some(InteractiveMoveState::Starting { window_id, .. }) = self.interactive_move.take()
+        else {
+            unreachable!()
         };
 
-        let move_ = match move_ {
-            InteractiveMoveState::Starting { window_id, .. } => {
-                if window_id != window {
-                    return;
-                }
+        for mon in self.monitors_mut() {
+            mon.dnd_scroll_gesture_end();
+        }
 
-                let Some(InteractiveMoveState::Starting { window_id, .. }) =
-                    self.interactive_move.take()
-                else {
-                    unreachable!()
-                };
-
-                for mon in self.monitors_mut() {
-                    mon.dnd_scroll_gesture_end();
-                }
-
-                for ws in self.workspaces_mut() {
-                    if let Some(tile) = ws.tiles_mut().find(|tile| *tile.window().id() == window_id)
-                    {
-                        let offset = tile.interactive_move_offset;
-                        tile.interactive_move_offset = Point::from((0., 0.));
-                        tile.animate_move_from(offset);
-                    }
-
-                    // Unlock the view on the workspaces, but if the moved window was active,
-                    // preserve that.
-                    let moved_tile_was_active =
-                        ws.active_window().is_some_and(|win| *win.id() == window_id);
-
-                    ws.dnd_scroll_gesture_end();
-
-                    if moved_tile_was_active {
-                        ws.activate_window(&window_id);
-                    }
-                }
-
-                return;
+        for ws in self.workspaces_mut() {
+            if let Some(tile) = ws.tiles_mut().find(|tile| *tile.window().id() == window_id) {
+                let offset = tile.interactive_move_offset;
+                tile.interactive_move_offset = Point::from((0., 0.));
+                tile.animate_move_from(offset);
             }
-            InteractiveMoveState::Moving(move_) => move_,
+
+            // Unlock the view on the workspaces, but if the moved window was active, preserve that.
+            let moved_tile_was_active =
+                ws.active_window().is_some_and(|win| *win.id() == window_id);
+
+            ws.dnd_scroll_gesture_end();
+
+            if moved_tile_was_active {
+                ws.activate_window(&window_id);
+            }
+        }
+
+        true
+    }
+
+    pub fn interactive_move_end(&mut self, window: &W::Id) {
+        if self
+            .floating_group_move
+            .as_ref()
+            .is_some_and(|move_| &move_.window == window)
+        {
+            self.floating_group_move = None;
+            return;
+        }
+
+        if self.finish_starting_interactive_move(window) {
+            return;
+        }
+
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return;
         };
 
         if window != move_.tile.window().id() {
@@ -4324,7 +5215,21 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         // Dragging in the overview shouldn't switch the workspace and so on.
-        let allow_to_activate_workspace = !self.overview_open;
+        let workspace_activation = if self.overview_open {
+            WorkspaceActivation::KeepCurrent
+        } else {
+            WorkspaceActivation::Allow
+        };
+        let new_workspace_identity = self.monitor_for_output(&move_.output).and_then(|monitor| {
+            matches!(
+                monitor.insert_position(move_.pointer_pos_within_output).0,
+                InsertWorkspace::Preview(_)
+            )
+            .then(|| self.next_free_workspace_identity())
+        });
+        let new_workspace_layout_config = new_workspace_identity
+            .as_ref()
+            .and_then(|(name, number)| self.workspace_layout_config(name.as_deref(), *number));
 
         match &mut self.monitor_set {
             MonitorSet::Normal {
@@ -4352,7 +5257,7 @@ impl<W: LayoutElement> Layout<W> {
 
                                 (position, Some(geo.loc))
                             }
-                            InsertWorkspace::NewAt(_) => {
+                            InsertWorkspace::Preview(_) => {
                                 let position = if move_.is_floating {
                                     InsertPosition::Floating
                                 } else {
@@ -4386,9 +5291,20 @@ impl<W: LayoutElement> Layout<W> {
 
                 let ws_idx = match insert_ws {
                     InsertWorkspace::Existing(ws_id) => mon.idx_of_ws(ws_id).unwrap(),
-                    InsertWorkspace::NewAt(ws_idx) => mon.add_or_reuse_empty_workspace_at(ws_idx),
+                    InsertWorkspace::Preview(preview) => {
+                        let (name, number) = new_workspace_identity.unwrap();
+                        let id = mon.add_sway_workspace_at(
+                            preview.insertion_index,
+                            name,
+                            number,
+                            new_workspace_layout_config,
+                        );
+                        mon.sort_sway_workspaces();
+                        mon.idx_of_ws(id).unwrap()
+                    }
                 };
 
+                let mut displaced = None;
                 match position {
                     InsertPosition::NewColumn(column_idx) => {
                         let ws_id = mon.workspaces[ws_idx].id();
@@ -4399,21 +5315,28 @@ impl<W: LayoutElement> Layout<W> {
                                 column_idx: Some(column_idx),
                             },
                             ActivateWindow::Yes,
-                            allow_to_activate_workspace,
-                            move_.width,
-                            move_.is_full_width,
+                            workspace_activation,
                             false,
-                            None,
                         );
                     }
-                    InsertPosition::InColumn(column_idx, tile_idx) => {
-                        mon.add_tile_to_column(
+                    InsertPosition::SwapWith(target) => {
+                        displaced = Self::drop_tile_swapping_with(
+                            mon,
                             ws_idx,
-                            column_idx,
-                            Some(tile_idx),
+                            target,
+                            move_.tile,
+                            move_.source_workspace,
+                            workspace_activation,
+                        );
+                    }
+                    InsertPosition::InsertAt(target, edge) => {
+                        mon.add_tile_at_drop(
+                            ws_idx,
+                            target,
+                            edge,
                             move_.tile,
                             true,
-                            allow_to_activate_workspace,
+                            workspace_activation,
                         );
                     }
                     InsertPosition::Floating => {
@@ -4434,7 +5357,7 @@ impl<W: LayoutElement> Layout<W> {
                                     );
                                 }
                             }
-                            InsertWorkspace::NewAt(_) => {
+                            InsertWorkspace::Preview(_) => {
                                 // When putting a floating tile on a new workspace, we don't really
                                 // have a good pre-existing position.
                             }
@@ -4454,16 +5377,12 @@ impl<W: LayoutElement> Layout<W> {
                                 column_idx: None,
                             },
                             ActivateWindow::Yes,
-                            allow_to_activate_workspace,
-                            move_.width,
-                            move_.is_full_width,
+                            workspace_activation,
                             true,
-                            None,
                         );
                     }
                 }
 
-                // needed because empty_workspace_above_first could have modified the idx
                 let (tile, tile_offset, ws_geo) = mon
                     .workspaces_with_render_geo_mut(false)
                     .find_map(|(ws, geo)| {
@@ -4482,6 +5401,33 @@ impl<W: LayoutElement> Layout<W> {
                 if !matches!(position, InsertPosition::Floating) {
                     tile.set_anim_y_between_workspaces();
                 }
+
+                if let Some(displaced) = displaced {
+                    if let Some(source) = monitors
+                        .iter_mut()
+                        .find(|monitor| monitor.has_ws(move_.source_workspace))
+                    {
+                        source.add_tile(
+                            displaced.tile,
+                            MonitorAddWindowTarget::Workspace {
+                                id: move_.source_workspace,
+                                column_idx: None,
+                            },
+                            ActivateWindow::No,
+                            WorkspaceActivation::KeepCurrent,
+                            displaced.is_floating,
+                        );
+                    }
+                }
+
+                if let Some(source) = monitors
+                    .iter_mut()
+                    .find(|monitor| monitor.has_ws(move_.source_workspace))
+                {
+                    if source.workspace_switch.is_none() {
+                        source.clean_up_workspaces();
+                    }
+                }
             }
             MonitorSet::NoOutputs { workspaces, .. } => {
                 if workspaces.is_empty() {
@@ -4496,14 +5442,15 @@ impl<W: LayoutElement> Layout<W> {
                 ws.add_tile(
                     move_.tile,
                     WorkspaceAddWindowTarget::Auto,
-                    ActivateWindow::Yes,
-                    move_.width,
-                    move_.is_full_width,
-                    move_.is_floating,
-                    None,
+                    workspace::AddTileOptions {
+                        activate: ActivateWindow::Yes,
+                        is_floating: move_.is_floating,
+                    },
                 );
             }
         }
+
+        self.forget_scratchpad_window_if_tiled(window);
     }
 
     pub fn interactive_move_is_moving_above_output(&self, output: &Output) -> bool {
@@ -4512,13 +5459,6 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         move_.output == *output
-    }
-
-    pub fn interactive_move_is_moving(&self) -> bool {
-        matches!(
-            &self.interactive_move,
-            Some(InteractiveMoveState::Moving(_))
-        )
     }
 
     pub fn dnd_update(&mut self, output: Output, pointer_pos_within_output: Point<f64, Logical>) {
@@ -4557,7 +5497,31 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Starts a pointer resize of the floating group holding `window` from `edges`, sway's
+    /// modifier resize on the toplevel ancestor (sway/input/seatop_default.c:476-487). False
+    /// when `window` is not in a floating group or the group is fullscreen.
+    pub fn floating_group_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
+        let automatic_maximum = self.output_layout_size().to_f64();
+        let Some(workspace) = self
+            .workspaces_mut()
+            .find(|ws| ws.floating_tree_root_for_window(&window).is_some())
+        else {
+            return false;
+        };
+        if workspace.fullscreen_contains_window(&window) {
+            return false;
+        }
+        workspace.floating_tree_resize_begin(window, edges, automatic_maximum)
+    }
+
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
+        // A view that is a group root by itself is the floating container.
+        if self
+            .workspaces()
+            .any(|(_, _, ws)| ws.floating().window_is_tree_root(&window))
+        {
+            return self.floating_group_resize_begin(window, edges);
+        }
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -4693,6 +5657,14 @@ impl<W: LayoutElement> Layout<W> {
             return;
         }
 
+        // Persistence follows niri-style workspace declarations only. Sway
+        // output assignments do not retain an empty inactive workspace
+        // (sway/tree/workspace.c:314-331); config_reload eagerly creates the
+        // same niri-style set (sway_output_assignment.is_none()).
+        let declared = self.workspace_configs.iter().any(|config| {
+            config.name.0.eq_ignore_ascii_case(&name) && config.sway_output_assignment.is_none()
+        });
+
         let ws = if let Some(reference) = reference {
             self.find_workspace_by_ref(reference)
         } else {
@@ -4702,38 +5674,16 @@ impl<W: LayoutElement> Layout<W> {
             return;
         };
 
-        ws.name.replace(name);
+        ws.set_persistent_name(name);
+        ws.set_persistent(declared);
 
-        let wsid = ws.id();
-
-        // if `empty_workspace_above_first` is set and `ws` is the first
-        // workspace on a monitor, another empty workspace needs to
-        // be added before.
-        // Conversely, if `ws` was the last workspace on a monitor, an
-        // empty workspace needs to be added after.
-
-        if let MonitorSet::Normal {
-            monitors,
-            active_monitor_idx,
-            ..
-        } = &mut self.monitor_set
-        {
-            let monitor = &mut monitors[*active_monitor_idx];
-            if monitor.options.layout.empty_workspace_above_first
-                && monitor
-                    .workspaces
-                    .first()
-                    .is_some_and(|first| first.id() == wsid)
-            {
-                monitor.add_workspace_top();
+        match &mut self.monitor_set {
+            MonitorSet::Normal { monitors, .. } => {
+                for monitor in monitors {
+                    monitor.reap_empty_workspaces();
+                }
             }
-            if monitor
-                .workspaces
-                .last()
-                .is_some_and(|last| last.id() == wsid)
-            {
-                monitor.add_workspace_bottom();
-            }
+            MonitorSet::NoOutputs { .. } => self.reap_outputless_workspaces(),
         }
     }
 
@@ -5017,6 +5967,7 @@ impl<W: LayoutElement> Layout<W> {
 
             win.set_active_in_column(true);
             win.set_floating(move_.is_floating);
+            win.set_untiled(move_.is_floating);
             win.set_activated(true);
 
             win.set_interactive_resize(None);
@@ -5030,13 +5981,15 @@ impl<W: LayoutElement> Layout<W> {
         } else if let Some(InteractiveMoveState::Starting { window_id, .. }) =
             &self.interactive_move
         {
-            ongoing_scrolling_dnd.get_or_insert_with(|| {
-                let (_, _, ws) = self
-                    .workspaces()
-                    .find(|(_, _, ws)| ws.has_window(window_id))
-                    .unwrap();
-                !ws.is_floating(window_id)
-            });
+            let floating = self
+                .workspaces()
+                .find(|(_, _, ws)| ws.has_window(window_id))
+                .map(|(_, _, ws)| ws.is_floating(window_id));
+            if let Some(floating) = floating {
+                ongoing_scrolling_dnd.get_or_insert(!floating);
+            } else {
+                self.interactive_move = None;
+            }
         }
 
         match &mut self.monitor_set {
@@ -5136,6 +6089,31 @@ impl<W: LayoutElement> Layout<W> {
         iter_normal.chain(iter_no_outputs)
     }
 
+    /// Pins or unpins every placed view's stored border; see
+    /// [`Tile::pin_sway_csd`].
+    pub fn pin_sway_csd(&mut self, pinned: bool) {
+        for workspace in self.workspaces_mut() {
+            for tile in workspace.tiles_mut() {
+                tile.pin_sway_csd(pinned);
+            }
+        }
+    }
+
+    pub fn window_center(&self, window: &W::Id) -> Option<Point<i32, Logical>> {
+        self.monitors().find_map(|monitor| {
+            let output_origin = monitor.output().current_location();
+            monitor.workspaces.iter().find_map(|workspace| {
+                workspace
+                    .tiles_with_render_positions()
+                    .find(|(tile, _, _)| tile.window().id() == window)
+                    .map(|(tile, tile_pos, _)| {
+                        let tile_rect = Rectangle::new(tile_pos, tile.tile_size());
+                        output_origin + crate::utils::center_f64(tile_rect).to_i32_round()
+                    })
+            })
+        })
+    }
+
     pub fn windows(&self) -> impl Iterator<Item = (Option<&Monitor<W>>, &W)> {
         let moving_window = self
             .interactive_move
@@ -5144,11 +6122,20 @@ impl<W: LayoutElement> Layout<W> {
             .map(|move_| (self.monitor_for_output(&move_.output), move_.tile.window()))
             .into_iter();
 
+        let scratchpad = self
+            .scratchpad
+            .iter()
+            .map(|removed| (None, removed.tile.window()))
+            .chain(
+                self.scratchpad_trees
+                    .iter()
+                    .flat_map(|removed| removed.windows().map(|window| (None, window))),
+            );
         let rest = self
             .workspaces()
             .flat_map(|(mon, _, ws)| ws.windows().map(move |win| (mon, win)));
 
-        moving_window.chain(rest)
+        moving_window.chain(scratchpad).chain(rest)
     }
 
     pub fn has_window(&self, window: &W::Id) -> bool {
@@ -5174,5 +6161,18 @@ fn compute_overview_zoom(options: &Options, overview_progress: Option<f64>) -> f
         (1. - p * (1. - zoom)).max(0.0001)
     } else {
         1.
+    }
+}
+
+/// Sway maps every view into the tiling layer before floating it, so the
+/// workspace representation is refreshed even for a view that floats at once
+/// (`view_map` and `workspace_add_tiling`, sway/tree/view.c:895-902,
+/// sway/tree/workspace.c:939-958).
+fn mark_mapped_into_tiling<'a, W: LayoutElement + 'a>(
+    mut workspaces: impl Iterator<Item = &'a mut Workspace<W>>,
+    window: &W::Id,
+) {
+    if let Some(workspace) = workspaces.find(|workspace| workspace.has_window(window)) {
+        workspace.tiling_mut().restore_has_had_tile(true);
     }
 }

@@ -6,8 +6,6 @@ There's a section for each device type: `keyboard`, `touchpad`, `mouse`, `trackp
 Settings in those sections will apply to every device of that type.
 Currently, there's no way to configure specific devices individually (but that is planned).
 
-All settings at a glance:
-
 ```kdl
 input {
     keyboard {
@@ -36,7 +34,6 @@ input {
         natural-scroll
         // accel-speed 0.2
         // accel-profile "flat"
-        // pinch-sensitivity 1.0
         // scroll-factor 1.0
         // scroll-factor vertical=1.0 horizontal=-2.0
         // scroll-method "two-finger"
@@ -106,6 +103,9 @@ input {
     // warp-mouse-to-focus
     // focus-follows-mouse max-scroll-amount="0%"
     // workspace-auto-back-and-forth
+    // floating-modifier "Super" inverse=false
+    // border-resize false
+    // gap-resize
 
     // mod-key "Super"
     // mod-key-nested "Alt"
@@ -153,8 +153,8 @@ input {
 >
 > <sup>Since: 25.08</sup>
 >
-> If the `xkb` section is empty (like it is by default), niri will fetch xkb settings from systemd-localed at `org.freedesktop.locale1` over D-Bus.
-> This way, for example, system installers can dynamically set the niri keyboard layout.
+> If the `xkb` section is empty (like it is by default), swayward will fetch xkb settings from systemd-localed at `org.freedesktop.locale1` over D-Bus.
+> This way, for example, system installers can dynamically set the swayward keyboard layout.
 > You can see this layout in `localectl` and change it with `localectl set-x11-keymap`, for example:
 >
 > ```sh
@@ -177,33 +177,7 @@ input {
 >
 > These settings are picked up by some other programs too, like GDM.
 
-> [!TIP]
->
-> <sup>Since: next release</sup>
->
-> If you prefer to switch layouts with a modifier combo like <kbd>Alt</kbd><kbd>Shift</kbd>, consider using a niri release bind instead of an xkb option.
-> A niri bind still lets applications use <kbd>Alt</kbd><kbd>Shift</kbd><kbd>X</kbd> hotkeys.
->
-> ```kdl
-> input {
->     keyboard {
->         xkb {
->             layout "us,ru"
->             // Do not put grp:alt_shift_toggle here.
->             options "compose:ralt,ctrl:nocaps"
->         }
->     }
-> }
->
-> binds {
->     // Instead, use a niri release bind.
->     Alt+Shift {
->         release { switch-layout "next"; }
->     }
-> }
-> ```
-
-When using multiple layouts, niri can remember the current layout globally (the default) or per-window.
+When using multiple layouts, swayward can remember the current layout globally (the default) or per-window.
 You can control this with the `track-layout` option.
 
 - `global`: layout change is global for all windows.
@@ -257,9 +231,6 @@ A few settings are common between input devices:
 
 - `off`: if set, no events will be sent from this device.
 
-> [!TIP]
-> <sup>Since: next release</sup> For touchpads, you can also toggle them on/off at runtime using the [`toggle-touchpad` action](./Configuration:-Key-Bindings.md#toggle-touchpad), without editing the config.
-
 A few settings are common between `touchpad`, `mouse`, `trackpoint`, and `trackball`:
 
 - `natural-scroll`: if set, inverts the scrolling direction.
@@ -279,8 +250,6 @@ Settings specific to `touchpad`s:
 - `dwtp`: disable-when-trackpointing.
 - `drag`: <sup>Since: 25.05</sup> can be `true` or `false`, controls if tap-and-drag is enabled.
 - `drag-lock`: <sup>Since: 25.02</sup> if set, lifting the finger off for a short time while dragging will not drop the dragged item. See the [libinput documentation](https://wayland.freedesktop.org/libinput/doc/latest/tapping.html#tap-and-drag).
-- `pinch-sensitivity`: <sup>Since: next release</sup> scales the sensitivity of pinch gestures sent to applications.
-  Values above `1.0` increase sensitivity, while values below `1.0` decrease it.
 - `tap-button-map`: can be `left-right-middle` or `left-middle-right`, controls which button corresponds to a two-finger tap and a three-finger tap.
 - `click-method`: can be `button-areas` or `clickfinger`, changes the [click method](https://wayland.freedesktop.org/libinput/doc/latest/clickpad-softbuttons.html).
 - `disabled-on-external-mouse`: do not send events while external pointer device is plugged in.
@@ -319,8 +288,8 @@ Settings specific to `tablet`:
 
 - `map-to-focused-output`: <sup>Since: 26.04</sup> will map the tablet to the focused output, takes precedence over `map-to-output`.
 
-- `map-to-focused-window`: <sup>Since: next release</sup> will map the tablet to the focused window's geometry, takes precedence over `map-to-focused-output` and `map-to-output`.
-Falls back to those when no window is focused (for example, in the overview).
+- `map-to-focused-window`: <sup>Since: unreleased niri</sup> will map the tablet to the focused window's geometry, takes precedence over `map-to-focused-output` and `map-to-output`.
+Falls back to those when no window is focused.
 
     When the tablet is also mapped to a specific output via `map-to-output`, the `map-to-focused-window` flag will map the tablet to the active window on that output.
     If the tablet isn't mapped to any specific output, it will map the tablet to the current focused window regardless of where it is.
@@ -331,7 +300,7 @@ These settings are not specific to a particular input device.
 
 #### `disable-power-key-handling`
 
-By default, niri will take over the power button to make it sleep instead of power off.
+By default, swayward will take over the power button to make it sleep instead of power off.
 Set this if you would like to configure the power button elsewhere (i.e. `logind.conf`).
 
 ```kdl
@@ -377,43 +346,59 @@ input {
 }
 ```
 
-<sup>Since: 0.1.8</sup> You can optionally set `max-scroll-amount`.
-Then, focus-follows-mouse won't focus a window if it will result in the view scrolling more than the set amount.
-The value is a percentage of the working area width.
-
-```kdl
-input {
-    // Allow focus-follows-mouse when it results in scrolling at most 10% of the screen.
-    focus-follows-mouse max-scroll-amount="10%"
-}
-```
-
-```kdl
-input {
-    // Allow focus-follows-mouse only when it will not scroll the view.
-    focus-follows-mouse max-scroll-amount="0%"
-}
-```
-
-<sup>Since: next release</sup> You can optionally set `outputs-only`.
-When true, focus only changes between monitors, instead of individual windows.
-
-```kdl
-input {
-    focus-follows-mouse outputs-only=true
-}
-```
+The inherited `max-scroll-amount` property is accepted for config compatibility. It has no effect because the container tree does not scroll.
 
 #### `workspace-auto-back-and-forth`
 
 Normally, switching to the same workspace by index twice will do nothing (since you're already on that workspace).
 If this flag is enabled, switching to the same workspace by index twice will switch back to the previous workspace.
 
-Niri will correctly switch to the workspace you came from, even if workspaces were reordered in the meantime.
+swayward will correctly switch to the workspace you came from, even if workspaces were reordered in the meantime.
 
 ```kdl
 input {
     workspace-auto-back-and-forth
+}
+```
+
+#### `floating-modifier`
+
+`floating-modifier` sets the modifier for mouse-driven floating moves and
+resizes independently of binding `Mod`. The left button moves and the right
+button resizes. Set `inverse=true` to swap those buttons, or use `"None"` to
+disable modifier drags.
+
+```kdl
+input {
+    floating-modifier "Super" inverse=true
+}
+```
+
+#### `border-resize`
+
+Left-drag a window border to resize, with no modifier held, as sway does.
+On by default. A tiled window resizes only from a border it shares with a
+neighbour; a floating window resizes from any border. The border must be
+visible: `default-border "none"` or a client-side-decorated window has no
+handle. Set `border-resize false` to resize only with the modifier drag.
+
+```kdl
+input {
+    border-resize false
+}
+```
+
+#### `gap-resize`
+
+Left-drag the gap between two tiled windows to resize them, like a border.
+Off by default, since sway has no such handle; it is meant for borderless
+setups, such as ones that rely on the focus ring, with `gaps` above zero. Only
+a gap shared by two windows is a handle: outer gaps, floating windows and a
+gap corner where four windows meet do nothing.
+
+```kdl
+input {
+    gap-resize
 }
 ```
 
@@ -422,9 +407,10 @@ input {
 <sup>Since: 25.05</sup>
 
 Customize the `Mod` key for [key bindings](./Configuration:-Key-Bindings.md).
-Only valid modifiers are allowed, e.g. `Super`, `Alt`, `Mod3`, `Mod5`, `Ctrl`, `Shift`.
+Valid modifiers include `Super`, `Alt`, `Mod3`, `Mod5`, `Ctrl`, and `Shift`.
+Use `None` to disable modifier-based window gestures.
 
-By default, `Mod` is equal to `Super` when running niri on a TTY, and to `Alt` when running niri as a nested winit window.
+By default, `Mod` is equal to `Super` when running swayward on a TTY, and to `Alt` when running swayward as a nested winit window.
 
 > [!NOTE]
 > There are a lot of default bindings with Mod, none of them "make it through" to the underlying window.
@@ -437,3 +423,7 @@ input {
     mod-key-nested "Super"
 }
 ```
+
+---
+
+*This page is adapted from the niri documentation.*

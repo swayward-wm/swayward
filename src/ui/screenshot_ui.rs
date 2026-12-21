@@ -7,8 +7,6 @@ use std::rc::Rc;
 
 use anyhow::Context;
 use arrayvec::ArrayVec;
-use niri_config::{Action, Bind, BoundAction, Config, Key, Modifiers, Trigger};
-use niri_ipc::SizeChange;
 use pango::{Alignment, FontDescription};
 use pangocairo::cairo::{self, ImageSurface};
 use smithay::backend::allocator::Fourcc;
@@ -17,17 +15,19 @@ use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{ExportMem, Texture as _};
-use smithay::input::keyboard::Keysym;
+use smithay::input::keyboard::{Keysym, ModifiersState};
 use smithay::output::{Output, WeakOutput};
 use smithay::utils::{Buffer, Physical, Point, Rectangle, Scale, Size, Transform};
+use swayward_config::{Action, Config};
+use swayward_ipc::SizeChange;
 
 use crate::animation::{Animation, Clock};
-use crate::layout::floating::DIRECTIONAL_MOVE_PX;
-use crate::niri_render_elements;
+use crate::layout::floating_tree::DIRECTIONAL_MOVE_PX;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
 use crate::render_helpers::{render_to_texture, RenderTarget};
+use crate::swayward_render_elements;
 use crate::utils::to_physical_precise_round;
 
 const SELECTION_BORDER: i32 = 2;
@@ -63,7 +63,6 @@ pub enum ScreenshotUi {
         open_anim: Animation,
         clock: Clock,
         config: Rc<RefCell<Config>>,
-        send_notification: bool,
         path: Option<String>,
     },
 }
@@ -104,7 +103,7 @@ pub struct OutputScreenshot {
     pointer: Option<PrimaryGpuTextureRenderElement>,
 }
 
-niri_render_elements! {
+swayward_render_elements! {
     ScreenshotUiRenderElement => {
         Screenshot = PrimaryGpuTextureRenderElement,
         SolidColor = SolidColorRenderElement,
@@ -143,7 +142,6 @@ impl ScreenshotUi {
         screenshots: HashMap<Output, [OutputScreenshot; 3]>,
         default_output: Output,
         show_pointer: bool,
-        send_notification: bool,
         path: Option<String>,
     ) -> bool {
         if screenshots.is_empty() {
@@ -239,7 +237,6 @@ impl ScreenshotUi {
             open_anim,
             clock: clock.clone(),
             config: config.clone(),
-            send_notification,
             path,
         };
 
@@ -767,78 +764,17 @@ impl ScreenshotUi {
         Ok((rect.size, copy.to_vec()))
     }
 
-    pub fn binds(&self) -> impl Iterator<Item = &Bind> + Clone {
-        const fn bind(key: Key, action: Action) -> Bind {
-            Bind {
-                key,
-                action: BoundAction::Press(action),
-                repeat: false, // Not useful for these actions.
-                pass_through: None,
-                cooldown: None,
-                allow_when_locked: true,
-                allow_inhibiting: false,
-                hotkey_overlay_title: None,
-            }
-        }
-
-        const BINDS: &[Bind] = &[
-            bind(
-                Key {
-                    trigger: Trigger::Keysym(Keysym::Escape),
-                    modifiers: Modifiers::empty(),
-                },
-                Action::CancelScreenshot,
-            ),
-            bind(
-                Key {
-                    trigger: Trigger::Keysym(Keysym::Return),
-                    modifiers: Modifiers::empty(),
-                },
-                Action::ConfirmScreenshot {
-                    write_to_disk: true,
-                },
-            ),
-            bind(
-                Key {
-                    trigger: Trigger::Keysym(Keysym::c),
-                    modifiers: Modifiers::CTRL,
-                },
-                Action::ConfirmScreenshot {
-                    write_to_disk: false,
-                },
-            ),
-            bind(
-                Key {
-                    trigger: Trigger::Keysym(Keysym::p),
-                    modifiers: Modifiers::empty(),
-                },
-                Action::ScreenshotTogglePointer,
-            ),
-        ];
-
-        const SPACE: &[Bind] = &[bind(
-            Key {
-                trigger: Trigger::Keysym(Keysym::space),
-                modifiers: Modifiers::empty(),
-            },
-            Action::ConfirmScreenshot {
-                write_to_disk: true,
-            },
-        )];
-
-        // A bit of gymnastics to return an iterator over constant &Bind values.
+    pub fn action(&self, raw: Keysym, mods: ModifiersState) -> Option<Action> {
         let Self::Open { button, .. } = self else {
-            return [].iter().chain([].iter());
+            return None;
         };
 
         // Pressing Space while the button is down goes into origin moving rather than capture.
-        let space: &[Bind] = if matches!(button, Button::Down { .. }) {
-            &[]
-        } else {
-            SPACE
-        };
+        if matches!(button, Button::Down { .. }) && raw == Keysym::space {
+            return None;
+        }
 
-        space.iter().chain(BINDS)
+        action(raw, mods)
     }
 
     pub fn selection_output(&self) -> Option<&Output> {
@@ -1130,6 +1066,33 @@ impl OutputScreenshot {
             pointer,
         }
     }
+}
+
+fn action(raw: Keysym, mods: ModifiersState) -> Option<Action> {
+    if raw == Keysym::Escape {
+        return Some(Action::CancelScreenshot);
+    }
+
+    if mods.alt || mods.shift {
+        return None;
+    }
+
+    if !mods.ctrl && (raw == Keysym::space || raw == Keysym::Return) {
+        return Some(Action::ConfirmScreenshot {
+            write_to_disk: true,
+        });
+    }
+    if mods.ctrl && raw == Keysym::c {
+        return Some(Action::ConfirmScreenshot {
+            write_to_disk: false,
+        });
+    }
+
+    if !mods.ctrl && raw == Keysym::p {
+        return Some(Action::ScreenshotTogglePointer);
+    }
+
+    None
 }
 
 pub fn rect_from_corner_points(

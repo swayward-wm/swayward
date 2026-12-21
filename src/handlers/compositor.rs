@@ -1,6 +1,5 @@
 use std::collections::hash_map::Entry;
 
-use niri_ipc::PositionChange;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::reexports::calloop::Interest;
@@ -16,18 +15,19 @@ use smithay::wayland::compositor::{
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::shell::xdg::ToplevelCachedState;
 use smithay::wayland::shm::{ShmHandler, ShmState};
+use swayward_ipc::PositionChange;
 
 use super::xdg_shell::add_mapped_toplevel_pre_commit_hook;
 use crate::handlers::XDG_ACTIVATION_TOKEN_TIMEOUT;
 use crate::layout::{ActivateWindow, AddWindowTarget, LayoutElement as _};
-use crate::niri::{CastTarget, ClientState, LockState, State};
+use crate::swayward::{CastTarget, ClientState, LockState, State};
 use crate::utils::transaction::Transaction;
 use crate::utils::{is_mapped, send_scale_transform};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped};
 
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
-        &mut self.niri.compositor_state
+        &mut self.swayward.compositor_state
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
@@ -40,7 +40,7 @@ impl CompositorHandler for State {
             root = parent;
         }
 
-        if let Some(output) = self.niri.output_for_root(&root) {
+        if let Some(output) = self.swayward.output_for_root(&root) {
             let scale = output.current_scale();
             let transform = output.current_transform();
             with_states(surface, |data| {
@@ -67,7 +67,7 @@ impl CompositorHandler for State {
         }
 
         // Update the cached root surface.
-        self.niri
+        self.swayward
             .root_surface
             .insert(surface.clone(), root_surface.clone());
 
@@ -76,415 +76,10 @@ impl CompositorHandler for State {
         }
 
         if surface == &root_surface {
-            // This is a root surface commit. It might have mapped a previously-unmapped toplevel.
-            if let Entry::Occupied(entry) = self.niri.unmapped_windows.entry(surface.clone()) {
-                if is_mapped(surface) {
-                    // The toplevel got mapped.
-                    let Unmapped {
-                        window,
-                        state,
-                        activation_token_data,
-                    } = entry.remove();
-
-                    window.on_commit();
-
-                    let toplevel = window.toplevel().expect("no X11 support");
-
-                    let (
-                        rules,
-                        width,
-                        height,
-                        is_full_width,
-                        output,
-                        workspace_id,
-                        is_pending_maximized,
-                    ) = if let InitialConfigureState::Configured {
-                        rules,
-                        width,
-                        height,
-                        floating_width: _,
-                        floating_height: _,
-                        is_full_width,
-                        output,
-                        workspace_name,
-                        is_pending_maximized,
-                    } = state
-                    {
-                        // Check that the output is still connected.
-                        let output =
-                            output.filter(|o| self.niri.layout.monitor_for_output(o).is_some());
-
-                        // Check that the workspace still exists.
-                        let workspace_id = workspace_name
-                            .as_deref()
-                            .and_then(|n| self.niri.layout.find_workspace_by_name(n))
-                            .map(|(_, ws)| ws.id());
-
-                        (
-                            rules,
-                            width,
-                            height,
-                            is_full_width,
-                            output,
-                            workspace_id,
-                            is_pending_maximized,
-                        )
-                    } else {
-                        // Can happen when a surface unmaps by attaching a null buffer while
-                        // there are in-flight pending configures.
-                        debug!("window mapped without proper initial configure");
-                        (
-                            ResolvedWindowRules::default(),
-                            None,
-                            None,
-                            false,
-                            None,
-                            None,
-                            false,
-                        )
-                    };
-
-                    // The GTK about dialog sets min/max size after the initial configure but
-                    // before mapping, so we need to compute open_floating at the last possible
-                    // moment, that is here.
-                    let is_floating = rules.compute_open_floating(toplevel);
-
-                    // Figure out if we should activate the window.
-                    let activate = rules.open_focused.map(|focus| {
-                        if focus {
-                            ActivateWindow::Yes
-                        } else {
-                            ActivateWindow::No
-                        }
-                    });
-                    let activate = activate.unwrap_or_else(|| {
-                        // Check the token timestamp again in case the window took a while between
-                        // requesting activation and mapping.
-                        let token = activation_token_data.filter(|token| {
-                            token.timestamp.elapsed() < XDG_ACTIVATION_TOKEN_TIMEOUT
-                        });
-                        if token.is_some() {
-                            ActivateWindow::Yes
-                        } else {
-                            let config = self.niri.config.borrow();
-                            if config.debug.strict_new_window_focus_policy {
-                                ActivateWindow::No
-                            } else {
-                                ActivateWindow::Smart
-                            }
-                        }
-                    });
-
-                    let parent = toplevel
-                        .parent()
-                        .and_then(|parent| self.niri.layout.find_window_and_output(&parent))
-                        // Only consider the parent if we configured the window for the same
-                        // output.
-                        //
-                        // Normally when we're following the parent, the configured output will be
-                        // None. If the configured output is set, that means it was set explicitly
-                        // by a window rule or a fullscreen request.
-                        .filter(|(_, parent_output)| {
-                            parent_output.is_none()
-                                || output.is_none()
-                                || output.as_ref() == *parent_output
-                        })
-                        .map(|(mapped, _)| mapped.window.clone());
-
-                    // The mapped pre-commit hook deals with dma-bufs on its own.
-                    self.remove_default_dmabuf_pre_commit_hook(surface);
-                    let hook = add_mapped_toplevel_pre_commit_hook(toplevel);
-                    let mapped = {
-                        let config = self.niri.config.borrow();
-                        Mapped::new(window, rules, hook, &config)
-                    };
-                    let window = mapped.window.clone();
-
-                    let target = if let Some(p) = &parent {
-                        // Open dialogs next to their parent window.
-                        AddWindowTarget::NextTo(p)
-                    } else if let Some(id) = workspace_id {
-                        AddWindowTarget::Workspace(id)
-                    } else if let Some(output) = &output {
-                        AddWindowTarget::Output(output)
-                    } else {
-                        AddWindowTarget::Auto
-                    };
-                    let output = self.niri.layout.add_window(
-                        mapped,
-                        target,
-                        width,
-                        height,
-                        is_full_width,
-                        is_floating,
-                        activate,
-                    );
-                    let output = output.cloned();
-
-                    // The window state cannot contain Fullscreen and Maximized at once. Therefore,
-                    // if the window ended up fullscreen, then we only know that it is also
-                    // maximized from the is_pending_maximized variable. Tell the layout about it
-                    // here so that unfullscreening the window makes it maximized.
-                    if let Some((mapped, _)) = self.niri.layout.find_window_and_output(surface) {
-                        if mapped.pending_sizing_mode().is_fullscreen() && is_pending_maximized {
-                            self.niri.layout.set_maximized(&window, true);
-                        }
-                    } else {
-                        error!("layout is missing the window that we just added");
-                    }
-
-                    if let Some(output) = output {
-                        self.niri.layout.start_open_animation_for_window(&window);
-
-                        let new_focus = self.niri.layout.focus().map(|m| &m.window);
-                        if new_focus == Some(&window) {
-                            // We activated the newly opened window.
-                            self.maybe_warp_cursor_to_focus();
-                            self.niri.layer_shell_on_demand_focus = None;
-                        }
-
-                        self.niri.queue_redraw(&output);
-                    }
-                    return;
-                }
-
-                // The toplevel remains unmapped.
-                trace!("toplevel remains unmapped");
-                let unmapped = entry.get();
-                if unmapped.needs_initial_configure() {
-                    let toplevel = unmapped.window.toplevel().expect("no x11 support").clone();
-                    self.queue_initial_configure(toplevel);
-                }
-                return;
-            }
-
-            // This is a commit of a previously-mapped root or a non-toplevel root.
-            if let Some((mapped, output)) = self.niri.layout.find_window_and_output(surface) {
-                let window = mapped.window.clone();
-                let output = output.cloned();
-
-                let id = mapped.id();
-
-                // This is a commit of a previously-mapped toplevel.
-                let is_mapped = is_mapped(surface);
-
-                // Must start the close animation before window.on_commit().
-                let transaction = Transaction::new();
-                if !is_mapped {
-                    let blocker = transaction.blocker();
-                    self.backend.with_primary_renderer(|renderer| {
-                        self.niri
-                            .layout
-                            .start_close_animation_for_window(renderer, &window, blocker);
-                    });
-                }
-
-                window.on_commit();
-
-                if !is_mapped {
-                    // The toplevel got unmapped.
-                    //
-                    // Test client: wleird-unmap.
-                    trace!("toplevel got unmapped");
-
-                    let active_window = self.niri.layout.focus().map(|m| &m.window);
-                    let was_active = active_window == Some(&window);
-
-                    self.niri
-                        .stop_casts_for_target(CastTarget::Window { id: id.get() });
-
-                    self.niri.window_mru_ui.remove_window(id);
-                    self.niri.layout.remove_window(&window, transaction.clone());
-                    self.add_default_dmabuf_pre_commit_hook(surface);
-
-                    // If this is the only instance, then this transaction will complete
-                    // immediately, so no need to set the timer.
-                    if !transaction.is_last() {
-                        transaction.register_deadline_timer(&self.niri.event_loop);
-                    }
-
-                    if was_active {
-                        self.maybe_warp_cursor_to_focus();
-                    }
-
-                    // Newly-unmapped toplevels must perform the initial commit-configure sequence
-                    // afresh.
-                    let unmapped = Unmapped::new(window);
-                    self.niri.unmapped_windows.insert(surface.clone(), unmapped);
-
-                    if let Some(output) = output {
-                        self.niri.queue_redraw(&output);
-                        self.niri.queue_redraw_mru_output();
-                    }
-                    return;
-                }
-
-                let (serial, buffer_delta) = with_states(surface, |states| {
-                    let buffer_delta = states
-                        .cached_state
-                        .get::<SurfaceAttributes>()
-                        .current()
-                        .buffer_delta
-                        .take();
-
-                    let serial = states
-                        .cached_state
-                        .get::<ToplevelCachedState>()
-                        .current()
-                        .last_acked
-                        .as_ref()
-                        .map(|c| c.serial);
-                    (serial, buffer_delta)
-                });
-                if serial.is_none() {
-                    error!("commit on a mapped surface without a configured serial");
-                }
-
-                // The toplevel remains mapped.
-                self.niri.window_mru_ui.update_window(&self.niri.layout, id);
-                self.niri.layout.update_window(&window, serial);
-
-                // Move the toplevel according to the attach offset.
-                if let Some(delta) = buffer_delta {
-                    if delta.x != 0 || delta.y != 0 {
-                        let (x, y) = delta.to_f64().into();
-                        self.niri.layout.move_floating_window(
-                            Some(&window),
-                            PositionChange::AdjustFixed(x),
-                            PositionChange::AdjustFixed(y),
-                            false,
-                        );
-                    }
-                }
-
-                // Popup placement depends on window size which might have changed.
-                self.update_reactive_popups(&window);
-
-                if let Some(output) = output {
-                    self.niri.queue_redraw(&output);
-                    self.niri.queue_redraw_mru_output();
-                }
-                return;
-            }
-
-            // This is a commit of a non-toplevel root.
-
-            // This might be a popup.
-            self.popups_handle_commit(surface);
+            self.commit_root_surface(surface);
+        } else {
+            self.commit_auxiliary_surface(surface, &root_surface);
         }
-
-        // This is a commit of a non-root or a non-toplevel root.
-        let root_window_output = self.niri.layout.find_window_and_output(&root_surface);
-        if let Some((mapped, output)) = root_window_output {
-            let window = mapped.window.clone();
-            let output = output.cloned();
-            window.on_commit();
-            self.niri
-                .window_mru_ui
-                .update_window(&self.niri.layout, mapped.id());
-            self.niri.layout.update_window(&window, None);
-
-            // We may have an unmap snapshot stored if a toplevel destroyed a subsurface before.
-            // A mapped desync subsurface commit indicates that the toplevel is not unmapping yet.
-            // Clear the unmap snapshot to release the wl_buffers stored in it.
-            if is_mapped(surface) {
-                self.niri.layout.clear_unmap_snapshot(&window);
-            }
-
-            if let Some(output) = output {
-                self.niri.queue_redraw(&output);
-                self.niri.queue_redraw_mru_output();
-            }
-            return;
-        }
-
-        // This might be a popup unsync subsurface.
-        if let Some(popup) = self.niri.popups.find_popup(&root_surface) {
-            if let Some(output) = self.output_for_popup(&popup) {
-                self.niri.queue_redraw(&output.clone());
-            }
-            return;
-        }
-
-        // This might be a layer-shell surface.
-        if self.layer_shell_handle_commit(surface) {
-            return;
-        }
-
-        // This might be a cursor surface.
-        if matches!(
-            &self.niri.cursor_manager.cursor_image(),
-            CursorImageStatus::Surface(s) if s == &root_surface
-        ) {
-            // In case the cursor surface has been committed handle the role specific
-            // buffer offset by applying the offset on the cursor image hotspot
-            if surface == &root_surface {
-                with_states(surface, |states| {
-                    let cursor_image_attributes = states.data_map.get::<CursorImageSurfaceData>();
-
-                    if let Some(mut cursor_image_attributes) =
-                        cursor_image_attributes.map(|attrs| attrs.lock().unwrap())
-                    {
-                        let buffer_delta = states
-                            .cached_state
-                            .get::<SurfaceAttributes>()
-                            .current()
-                            .buffer_delta
-                            .take();
-                        if let Some(buffer_delta) = buffer_delta {
-                            cursor_image_attributes.hotspot -= buffer_delta;
-                        }
-                    }
-                });
-            }
-
-            // FIXME: granular redraws for cursors.
-            self.niri.queue_redraw_all();
-            return;
-        }
-
-        // This might be a DnD icon surface.
-        if matches!(&self.niri.dnd_icon, Some(icon) if icon.surface == root_surface) {
-            let dnd_icon = self.niri.dnd_icon.as_mut().unwrap();
-
-            // In case the dnd surface has been committed handle the role specific
-            // buffer offset by applying the offset on the dnd icon offset
-            if surface == &dnd_icon.surface {
-                with_states(&dnd_icon.surface, |states| {
-                    let buffer_delta = states
-                        .cached_state
-                        .get::<SurfaceAttributes>()
-                        .current()
-                        .buffer_delta
-                        .take()
-                        .unwrap_or_default();
-                    dnd_icon.offset += buffer_delta;
-                });
-            }
-
-            // FIXME: granular redraws for cursors.
-            self.niri.queue_redraw_all();
-            return;
-        }
-
-        // This might be a lock surface.
-        for (output, state) in &self.niri.output_state {
-            if let Some(lock_surface) = &state.lock_surface {
-                if lock_surface.wl_surface() == &root_surface {
-                    if matches!(self.niri.lock_state, LockState::WaitingForSurfaces { .. }) {
-                        self.niri.maybe_continue_to_locking();
-                    } else {
-                        self.niri.queue_redraw(&output.clone());
-                    }
-
-                    return;
-                }
-            }
-        }
-
-        // This message can trigger for lock surfaces that had a commit right after we unlocked
-        // the session, but that's ok, we don't need to handle them.
-        trace!("commit on an unrecognized surface: {surface:?}, root: {root_surface:?}");
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -497,15 +92,15 @@ impl CompositorHandler for State {
         // This is still not perfect, as this function is called already after the (first)
         // subsurface is destroyed; in the case of alacritty, this is the top CSD shadow. But, it
         // gets most of the job done.
-        if let Some(root) = self.niri.root_surface.get(surface) {
-            if let Some((mapped, output)) = self.niri.layout.find_window_and_output(root) {
+        if let Some(root) = self.swayward.root_surface.get(surface) {
+            if let Some((mapped, output)) = self.swayward.layout.find_window_and_output(root) {
                 let window = mapped.window.clone();
                 let output = output.cloned();
                 self.store_unmap_snapshot(&window, output.as_ref());
             }
         }
 
-        self.niri
+        self.swayward
             .root_surface
             .retain(|k, v| k != surface && v != surface);
 
@@ -516,7 +111,7 @@ impl CompositorHandler for State {
         //
         // So, this may come out empty, and then the toplevel pre-commit hook will be removed in the
         // subsequent toplevel_destroyed() call.
-        if let Some(hook) = self.niri.dmabuf_pre_commit_hook.remove(surface) {
+        if let Some(hook) = self.swayward.dmabuf_pre_commit_hook.remove(surface) {
             remove_pre_commit_hook(surface, &hook);
         }
     }
@@ -528,7 +123,7 @@ impl BufferHandler for State {
 
 impl ShmHandler for State {
     fn shm_state(&self) -> &ShmState {
-        &self.niri.shm_state
+        &self.swayward.shm_state
     }
 }
 
@@ -557,10 +152,10 @@ impl State {
                     if let Some(client) = surface.client() {
                         let res =
                             state
-                                .niri
+                                .swayward
                                 .event_loop
                                 .insert_source(source, move |_, _, state| {
-                                    let display_handle = state.niri.display_handle.clone();
+                                    let display_handle = state.swayward.display_handle.clone();
                                     state
                                         .client_compositor_state(&client)
                                         .blocker_cleared(state, &display_handle);
@@ -576,17 +171,574 @@ impl State {
         });
 
         let s = surface.clone();
-        if let Some(prev) = self.niri.dmabuf_pre_commit_hook.insert(s, hook) {
+        if let Some(prev) = self.swayward.dmabuf_pre_commit_hook.insert(s, hook) {
             error!("tried to add dmabuf pre-commit hook when there was already one");
             remove_pre_commit_hook(surface, &prev);
         }
     }
 
     pub fn remove_default_dmabuf_pre_commit_hook(&mut self, surface: &WlSurface) {
-        if let Some(hook) = self.niri.dmabuf_pre_commit_hook.remove(surface) {
+        if let Some(hook) = self.swayward.dmabuf_pre_commit_hook.remove(surface) {
             remove_pre_commit_hook(surface, &hook);
         } else {
             error!("tried to remove dmabuf pre-commit hook but there was none");
         }
+    }
+}
+
+impl State {
+    fn commit_root_surface(&mut self, surface: &WlSurface) {
+        // This is a root surface commit. It might have mapped a previously-unmapped toplevel.
+        if let Entry::Occupied(entry) = self.swayward.unmapped_windows.entry(surface.clone()) {
+            if is_mapped(surface) {
+                // The toplevel got mapped.
+                let unmapped = entry.remove();
+                self.map_toplevel(surface, unmapped);
+                return;
+            }
+
+            // The toplevel remains unmapped.
+            trace!("toplevel remains unmapped");
+            let unmapped = entry.get();
+            if unmapped.needs_initial_configure() {
+                let toplevel = unmapped.window.toplevel().expect("no x11 support").clone();
+                self.queue_initial_configure(toplevel);
+            }
+            return;
+        }
+
+        // This is a commit of a previously-mapped root or a non-toplevel root.
+        if self.commit_mapped_toplevel(surface) {
+            return;
+        }
+
+        // This is a commit of a non-toplevel root.
+
+        // This might be a popup.
+        self.popups_handle_commit(surface);
+        self.commit_auxiliary_surface(surface, surface);
+    }
+
+    fn commit_mapped_toplevel(&mut self, surface: &WlSurface) -> bool {
+        let Some((mapped, output)) = self.swayward.layout.find_window_and_output(surface) else {
+            return false;
+        };
+        let window = mapped.window.clone();
+        let output = output.cloned();
+
+        let id = mapped.id();
+
+        // This is a commit of a previously-mapped toplevel.
+        let is_mapped = is_mapped(surface);
+
+        // Must start the close animation before window.on_commit().
+        let transaction = Transaction::new();
+        if !is_mapped {
+            let blocker = transaction.blocker();
+            self.backend.with_primary_renderer(|renderer| {
+                self.swayward
+                    .layout
+                    .start_close_animation_for_window(renderer, &window, blocker);
+            });
+        }
+
+        window.on_commit();
+
+        if !is_mapped {
+            // The toplevel got unmapped.
+            //
+            // Test client: wleird-unmap.
+            trace!("toplevel got unmapped");
+
+            let active_window = self.swayward.layout.focus().map(|m| &m.window);
+            let was_active = active_window == Some(&window);
+
+            self.swayward
+                .stop_casts_for_target(CastTarget::Window { id: id.get() });
+
+            self.swayward.window_mru_ui.remove_window(id);
+            self.swayward.cancel_urgency_timer(id);
+            self.swayward
+                .executed_for_window
+                .retain(|(window, _, _)| *window != id);
+            self.swayward.unmark(Some(id), None);
+            self.swayward
+                .layout
+                .remove_window(&window, transaction.clone());
+            self.add_default_dmabuf_pre_commit_hook(surface);
+
+            // If this is the only instance, then this transaction will complete
+            // immediately, so no need to set the timer.
+            if !transaction.is_last() {
+                transaction.register_deadline_timer(&self.swayward.event_loop);
+            }
+
+            if was_active {
+                self.maybe_warp_cursor_to_focus();
+            }
+
+            // Newly-unmapped toplevels must perform the initial commit-configure sequence
+            // afresh.
+            let unmapped = Unmapped::new(window);
+            self.swayward
+                .unmapped_windows
+                .insert(surface.clone(), unmapped);
+
+            if let Some(output) = output {
+                self.swayward.queue_redraw(&output);
+                self.swayward.queue_redraw_mru_output();
+            }
+            return true;
+        }
+
+        let (serial, buffer_delta) = with_states(surface, |states| {
+            let buffer_delta = states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .buffer_delta
+                .take();
+
+            let serial = states
+                .cached_state
+                .get::<ToplevelCachedState>()
+                .current()
+                .last_acked
+                .as_ref()
+                .map(|c| c.serial);
+            (serial, buffer_delta)
+        });
+        if serial.is_none() {
+            error!("commit on a mapped surface without a configured serial");
+        }
+
+        // The toplevel remains mapped.
+        self.swayward
+            .window_mru_ui
+            .update_window(&self.swayward.layout, id);
+        self.swayward.layout.update_window(&window, serial);
+
+        // Move the toplevel according to the attach offset.
+        if let Some(delta) = buffer_delta {
+            if delta.x != 0 || delta.y != 0 {
+                let (x, y) = delta.to_f64().into();
+                self.swayward.layout.move_floating_window(
+                    Some(&window),
+                    PositionChange::AdjustFixed(x),
+                    PositionChange::AdjustFixed(y),
+                    false,
+                );
+            }
+        }
+
+        // Popup placement depends on window size which might have changed.
+        self.update_reactive_popups(&window);
+
+        if let Some(output) = output {
+            self.swayward.queue_redraw(&output);
+            self.swayward.queue_redraw_mru_output();
+        }
+        true
+    }
+
+    fn map_toplevel(&mut self, surface: &WlSurface, unmapped: Unmapped) {
+        let Unmapped {
+            window,
+            state,
+            activation_token_data,
+        } = unmapped;
+
+        window.on_commit();
+
+        let toplevel = window.toplevel().expect("no X11 support");
+
+        let (rules, height, output, workspace_id, is_pending_maximized) =
+            if let InitialConfigureState::Configured {
+                rules,
+                width: _,
+                height,
+                floating_width: _,
+                floating_height: _,
+                is_full_width: _,
+                output,
+                workspace_name,
+                is_pending_maximized,
+            } = state
+            {
+                // Check that the output is still connected.
+                let output =
+                    output.filter(|o| self.swayward.layout.monitor_for_output(o).is_some());
+
+                // Check that the workspace still exists.
+                let workspace_id = workspace_name
+                    .as_deref()
+                    .and_then(|n| self.swayward.layout.find_workspace_by_name(n))
+                    .map(|(_, ws)| ws.id());
+
+                (rules, height, output, workspace_id, is_pending_maximized)
+            } else {
+                // Can happen when a surface unmaps by attaching a null buffer while
+                // there are in-flight pending configures.
+                debug!("window mapped without proper initial configure");
+                (ResolvedWindowRules::default(), None, None, None, false)
+            };
+
+        // The GTK about dialog sets min/max size after the initial configure but
+        // before mapping, so we need to compute open_floating at the last possible
+        // moment, that is here.
+        let is_floating = rules.compute_open_floating(toplevel);
+
+        // Figure out if we should activate the window.
+        let identity = crate::swayward::UnmappedIdentity::from_toplevel(toplevel);
+        let no_focus = self.swayward.runtime_window_rules.iter().any(|rule| {
+            matches!(
+                rule,
+                crate::swayward::RuntimeWindowRule::NoFocus(_, criteria)
+                    if identity.matches(criteria)
+            )
+        });
+        let activate = no_focus.then_some(ActivateWindow::No).or_else(|| {
+            rules.open_focused.map(|focus| {
+                if focus {
+                    ActivateWindow::Yes
+                } else {
+                    ActivateWindow::No
+                }
+            })
+        });
+        let activate = activate.unwrap_or_else(|| {
+            // Check the token timestamp again in case the window took a while between
+            // requesting activation and mapping. A launch token does not force focus:
+            // sway's should_focus ignores it, so a view mapped onto another workspace
+            // stays unfocused (sway/sway/tree/view.c:697-731).
+            let token = activation_token_data
+                .filter(|token| token.timestamp.elapsed() < XDG_ACTIVATION_TOKEN_TIMEOUT);
+            if token.is_some() {
+                ActivateWindow::Smart
+            } else {
+                let config = self.swayward.config.borrow();
+                if config.debug.strict_new_window_focus_policy {
+                    ActivateWindow::No
+                } else {
+                    ActivateWindow::Smart
+                }
+            }
+        });
+
+        let parent = toplevel
+            .parent()
+            .and_then(|parent| self.swayward.layout.find_window_and_output(&parent))
+            // Only consider the parent if we configured the window for the same
+            // output.
+            //
+            // Normally when we're following the parent, the configured output will be
+            // None. If the configured output is set, that means it was set explicitly
+            // by a window rule or a fullscreen request.
+            .filter(|(_, parent_output)| {
+                parent_output.is_none() || output.is_none() || output.as_ref() == *parent_output
+            })
+            .map(|(mapped, _)| {
+                (
+                    mapped.window.clone(),
+                    mapped.pending_sizing_mode().is_fullscreen(),
+                )
+            });
+
+        let popup_policy = self.swayward.config.borrow().popup_during_fullscreen;
+        let parent_was_fullscreen = parent.as_ref().is_some_and(|(_, fullscreen)| *fullscreen);
+        let activate = if parent_was_fullscreen
+            && popup_policy != swayward_config::PopupDuringFullscreen::Smart
+        {
+            ActivateWindow::No
+        } else {
+            activate
+        };
+        if popup_policy == swayward_config::PopupDuringFullscreen::LeaveFullscreen {
+            if let Some((parent, true)) = parent.as_ref() {
+                self.swayward.layout.set_fullscreen(parent, false);
+            }
+        }
+        let parent = parent.and_then(|(parent, _)| {
+            (!parent_was_fullscreen
+                || popup_policy != swayward_config::PopupDuringFullscreen::Ignore)
+                .then_some(parent)
+        });
+
+        // The mapped pre-commit hook deals with dma-bufs on its own.
+        self.remove_default_dmabuf_pre_commit_hook(surface);
+        let hook = add_mapped_toplevel_pre_commit_hook(toplevel);
+        // A floating window takes its border from a matching rule,
+        // or failing that from sway's `default_floating_border`
+        // (`sway/sway/commands/default_border.c`). Tiled windows
+        // resolve `default_border` in Tile::sway_border instead.
+        let floating_border = is_floating.then(|| {
+            // Only override when the default differs from the
+            // shipped one. Forcing an explicit style on every
+            // floating window would pin a border width where the
+            // tile previously had none, changing its size.
+            let default = self.swayward.config.borrow().layout.default_floating_border;
+            let configured = (default != Default::default()).then_some(match default.style {
+                swayward_config::layout::SwayBorderStyle::None => {
+                    swayward_ipc::command::BorderStyle::None
+                }
+                swayward_config::layout::SwayBorderStyle::Normal => {
+                    swayward_ipc::command::BorderStyle::Normal
+                }
+                swayward_config::layout::SwayBorderStyle::Pixel => {
+                    swayward_ipc::command::BorderStyle::Pixel
+                }
+            });
+            (
+                rules.sway_floating_border.or(configured),
+                rules.sway_floating_border_width.or(default.width),
+            )
+        });
+        let client_decorations = crate::handlers::maps_with_client_decorations(toplevel);
+        let mapped = {
+            let config = self.swayward.config.borrow();
+            Mapped::new(window, rules, hook, &config)
+        };
+        let mapped_id = mapped.id();
+        let window = mapped.window.clone();
+
+        let target = if let Some(p) = &parent {
+            // Open dialogs next to their parent window.
+            AddWindowTarget::NextTo(p)
+        } else if let Some(id) = workspace_id {
+            AddWindowTarget::Workspace(id)
+        } else if let Some(output) = &output {
+            AddWindowTarget::Output(output)
+        } else {
+            AddWindowTarget::Auto
+        };
+        let focus_before_map = self.swayward.layout.pre_map_focus();
+        let output = self
+            .swayward
+            .layout
+            .add_window(mapped, target, height, is_floating, activate)
+            .cloned();
+        if let Some((Some(style), width)) = floating_border {
+            let _ = self
+                .swayward
+                .layout
+                .set_window_border(&window, style, width);
+        }
+        if client_decorations {
+            self.swayward
+                .layout
+                .use_client_decorations_from_map(&window);
+        }
+
+        // The window state cannot contain Fullscreen and Maximized at once. Therefore,
+        // if the window ended up fullscreen, then we only know that it is also
+        // maximized from the is_pending_maximized variable. Tell the layout about it
+        // here so that unfullscreening the window makes it maximized.
+        if let Some((mapped, _)) = self.swayward.layout.find_window_and_output(surface) {
+            if mapped.pending_sizing_mode().is_fullscreen() && is_pending_maximized {
+                self.swayward.layout.set_maximized(&window, true);
+            }
+        } else {
+            error!("layout is missing the window that we just added");
+        }
+
+        let rules_output = output.clone();
+        if let Some(output) = output {
+            self.swayward
+                .layout
+                .start_open_animation_for_window(&window);
+
+            let new_focus = self.swayward.layout.focus().map(|m| &m.window);
+            if new_focus == Some(&window) {
+                // We activated the newly opened window.
+                self.maybe_warp_cursor_to_focus();
+                self.swayward.layer_shell_on_demand_focus = None;
+            }
+
+            self.swayward.queue_redraw(&output);
+        }
+        // Re-resolve rules after insertion so `tiling` and `floating` criteria see the
+        // chosen state. `Mapped::is_floating` is not updated until after add_window, so
+        // expose that decision first. Sway likewise floats a view before running criteria
+        // (sway/sway/tree/view.c:912,942).
+        let commands = {
+            if let Some(output) = rules_output.as_ref() {
+                if let Some(mapped) = self
+                    .swayward
+                    .layout
+                    .windows_for_output_mut(output)
+                    .find(|mapped| mapped.id() == mapped_id)
+                {
+                    mapped.set_floating_for_rules(is_floating);
+                }
+            }
+            let config = self.swayward.config.borrow();
+            let rules = &config.window_rules;
+            self.swayward
+                .layout
+                .windows()
+                .find(|(_, mapped)| mapped.id() == mapped_id)
+                .map(|(_, mapped)| {
+                    crate::window::ResolvedWindowRules::compute(
+                        rules,
+                        crate::window::WindowRef::Mapped(mapped),
+                        false,
+                    )
+                    .sway_for_window_commands
+                })
+                .unwrap_or_default()
+        };
+        let global_fullscreen_before = self.swayward.layout.global_fullscreen_active();
+        for command in commands {
+            let targeted = format!(
+                "[con_id={}] {command}",
+                crate::ipc::tree::window_id(mapped_id)
+            );
+            let _ = crate::command::execute(self, &targeted);
+        }
+        crate::command::run_for_window(self, mapped_id);
+        if let Some(focus) = focus_before_map {
+            self.swayward
+                .layout
+                .restore_focus_after_map_move(focus, &window);
+        }
+        self.swayward
+            .layout
+            .keep_committed_size_of_mapped_scratchpad_window(&window);
+        // Sway decides focus after running criteria (`view_map`,
+        // sway/tree/view.c:943-945). A rule whose `layout` wrap detached the
+        // global fullscreen view clears `root->fullscreen_global`, so
+        // `should_focus` no longer refuses the new view
+        // (sway/tree/view.c:707-710).
+        if activate == ActivateWindow::Smart
+            && global_fullscreen_before
+            && !self.swayward.layout.global_fullscreen_active()
+            && self.swayward.layout.focus().map(|m| &m.window) != Some(&window)
+            && self
+                .swayward
+                .layout
+                .active_workspace()
+                .is_some_and(|workspace| workspace.has_window(&window))
+        {
+            self.swayward.layout.activate_window(&window);
+        }
+        self.swayward
+            .layout
+            .raise_focus_into_fresh_wrappers(&window);
+        // `view_map` focuses the new view through `seat_set_focus`, whose `set_workspace`
+        // records the workspace the seat leaves, even when a cross-output `move <direction>`
+        // left the seat behind (sway/tree/view.c:943-955, sway/input/seat.c:1098-1113).
+        if self.swayward.layout.focus().map(|m| &m.window) == Some(&window) {
+            self.swayward.layout.sync_seat_workspace();
+        }
+    }
+
+    fn commit_auxiliary_surface(&mut self, surface: &WlSurface, root_surface: &WlSurface) {
+        // This is a commit of a non-root or a non-toplevel root.
+        let root_window_output = self.swayward.layout.find_window_and_output(root_surface);
+        if let Some((mapped, output)) = root_window_output {
+            let window = mapped.window.clone();
+            let output = output.cloned();
+            window.on_commit();
+            self.swayward
+                .window_mru_ui
+                .update_window(&self.swayward.layout, mapped.id());
+            self.swayward.layout.update_window(&window, None);
+            if let Some(output) = output {
+                self.swayward.queue_redraw(&output);
+                self.swayward.queue_redraw_mru_output();
+            }
+            return;
+        }
+
+        // This might be a popup unsync subsurface.
+        if let Some(popup) = self.swayward.popups.find_popup(root_surface) {
+            if let Some(output) = self.output_for_popup(&popup) {
+                self.swayward.queue_redraw(&output.clone());
+            }
+            return;
+        }
+
+        // This might be a layer-shell surface.
+        if self.layer_shell_handle_commit(surface) {
+            return;
+        }
+
+        // This might be a cursor surface.
+        if matches!(
+            &self.swayward.cursor_manager.cursor_image(),
+            CursorImageStatus::Surface(s) if s == root_surface
+        ) {
+            // In case the cursor surface has been committed handle the role specific
+            // buffer offset by applying the offset on the cursor image hotspot
+            if surface == root_surface {
+                with_states(surface, |states| {
+                    let cursor_image_attributes = states.data_map.get::<CursorImageSurfaceData>();
+
+                    if let Some(mut cursor_image_attributes) =
+                        cursor_image_attributes.map(|attrs| attrs.lock().unwrap())
+                    {
+                        let buffer_delta = states
+                            .cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .buffer_delta
+                            .take();
+                        if let Some(buffer_delta) = buffer_delta {
+                            cursor_image_attributes.hotspot -= buffer_delta;
+                        }
+                    }
+                });
+            }
+
+            // FIXME: granular redraws for cursors.
+            self.swayward.queue_redraw_all();
+            return;
+        }
+
+        // This might be a DnD icon surface.
+        if matches!(&self.swayward.dnd_icon, Some(icon) if icon.surface == *root_surface) {
+            let dnd_icon = self.swayward.dnd_icon.as_mut().unwrap();
+
+            // In case the dnd surface has been committed handle the role specific
+            // buffer offset by applying the offset on the dnd icon offset
+            if surface == &dnd_icon.surface {
+                with_states(&dnd_icon.surface, |states| {
+                    let buffer_delta = states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .buffer_delta
+                        .take()
+                        .unwrap_or_default();
+                    dnd_icon.offset += buffer_delta;
+                });
+            }
+
+            // FIXME: granular redraws for cursors.
+            self.swayward.queue_redraw_all();
+            return;
+        }
+
+        // This might be a lock surface.
+        for (output, state) in &self.swayward.output_state {
+            if let Some(lock_surface) = &state.lock_surface {
+                if lock_surface.wl_surface() == root_surface {
+                    if matches!(
+                        self.swayward.lock_state,
+                        LockState::WaitingForSurfaces { .. }
+                    ) {
+                        self.swayward.maybe_continue_to_locking();
+                    } else {
+                        self.swayward.queue_redraw(&output.clone());
+                    }
+
+                    return;
+                }
+            }
+        }
+
+        // This message can trigger for lock surfaces that had a commit right after we unlocked
+        // the session, but that's ok, we don't need to handle them.
+        trace!("commit on an unrecognized surface: {surface:?}, root: {root_surface:?}");
     }
 }

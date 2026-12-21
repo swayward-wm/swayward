@@ -1,12 +1,14 @@
 use core::f64;
 use std::rc::Rc;
 
-use niri_config::utils::MergeWith as _;
-use niri_config::{Color, CornerRadius, GradientInterpolation};
-use niri_ipc::WindowLayout;
+use smithay::backend::renderer::element::utils::CropRenderElement;
 use smithay::backend::renderer::element::{Element, Kind};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
+use swayward_config::utils::MergeWith as _;
+use swayward_config::{Color, CornerRadius, GradientInterpolation};
+use swayward_ipc::command::BorderStyle;
+use swayward_ipc::WindowLayout;
 
 use super::focus_ring::{FocusRing, FocusRingRenderElement};
 use super::opening_window::{OpenAnimation, OpeningWindowRenderElement};
@@ -17,7 +19,6 @@ use super::{
 };
 use crate::animation::{Animation, Clock};
 use crate::layout::SizingMode;
-use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
 use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::clipped_surface::{ClippedSurfaceRenderElement, RoundedCornerDamage};
@@ -30,10 +31,34 @@ use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{RenderCtx, RenderTarget};
+use crate::swayward_render_elements;
 use crate::utils::transaction::Transaction;
 use crate::utils::{
-    baba_is_float_offset, round_logical_in_physical, round_logical_in_physical_max1,
+    baba_is_float_offset, round_logical_in_physical, round_logical_in_physical_max1, ResizeEdge,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecoratedCorners {
+    pub top_left: bool,
+    pub top_right: bool,
+    pub bottom_right: bool,
+    pub bottom_left: bool,
+}
+
+impl DecoratedCorners {
+    pub const ALL: Self = Self {
+        top_left: true,
+        top_right: true,
+        bottom_right: true,
+        bottom_left: true,
+    };
+    pub const NONE: Self = Self {
+        top_left: false,
+        top_right: false,
+        bottom_right: false,
+        bottom_left: false,
+    };
+}
 
 /// Toplevel window with decorations.
 #[derive(Debug)]
@@ -43,6 +68,19 @@ pub struct Tile<W: LayoutElement> {
 
     /// The border around the window.
     border: FocusRing,
+    sway_border: Option<(BorderStyle, u16)>,
+    sway_uses_csd: bool,
+    /// The style a CSD view returns to when it is tiled again
+    /// (`con->saved_border`, sway/commands/border.c:15-31).
+    sway_saved_border: Option<BorderStyle>,
+    /// Set while a swap re-parents the view: sway's `swap_places` never calls
+    /// `container_set_floating`, so the stored border stays as it was.
+    sway_csd_pinned: bool,
+    border_edges: ResizeEdge,
+    border_visible: bool,
+    titlebar_attached: bool,
+    titlebar_owned_by_parent: bool,
+    decorated_corners: DecoratedCorners,
 
     /// The focus ring around the window.
     focus_ring: FocusRing,
@@ -61,6 +99,23 @@ pub struct Tile<W: LayoutElement> {
 
     /// Whether the tile should float upon unfullscreening.
     pub(super) restore_to_floating: bool,
+
+    /// Position in the tiling focus history before this tile became floating.
+    pub(super) tiling_focus_rank: Option<usize>,
+
+    /// Parent container before this tile became floating.
+    pub(super) tiling_parent: Option<super::tiling_tree::NodeId>,
+
+    /// Floating stack stamp this tile held when it left the floating layer.
+    /// A view that goes fullscreen stays in sway's `workspace->floating` list
+    /// at its slot (`container_fullscreen_workspace` does not move it,
+    /// sway/tree/container.c:1186-1218), so IPC lists it there.
+    pub(super) floating_stamp: Option<u64>,
+    pub(super) is_sticky: bool,
+
+    /// When this tile joined the tail of sway's seat focus stack; see
+    /// [`super::tiling_tree::next_seat_stack_seq`].
+    seat_stack_seq: u64,
 
     /// The size that the window should assume when going floating.
     ///
@@ -105,6 +160,25 @@ pub struct Tile<W: LayoutElement> {
     /// Extra damage for clipped surface corner radius changes.
     rounded_corner_damage: RoundedCornerDamage,
 
+    /// Content size of the tiling container this tile was last laid out in.
+    ///
+    /// sway clips a tiled view to its container's content box whatever size the client commits
+    /// (`sway/sway/tree/view.c:1032-1062`). A client that will not shrink, or has not yet
+    /// answered a configure, would otherwise paint over its neighbour. `None` outside the tiling
+    /// tree and while maximized or fullscreen.
+    tiled_content_size: Option<Size<f64, Logical>>,
+
+    /// The content box sway gave this view when it floated, with the committed
+    /// geometry it had then.
+    ///
+    /// Sway floats a view at its natural size clamped by `floating_minimum_size` and
+    /// `floating_maximum_size` (`floating_natural_resize`, sway/tree/container.c:833-847)
+    /// and only takes the client's size again when a commit changes the geometry
+    /// (`handle_commit`, sway/desktop/xdg_shell.c:313-335). A client that keeps its
+    /// geometry therefore stays in the larger box. `None` once the geometry changes or the
+    /// view leaves the floating layer.
+    floating_content: Option<(Size<f64, Logical>, Size<i32, Logical>)>,
+
     /// The view size for the tile's workspace.
     ///
     /// Used as the fullscreen target size.
@@ -120,7 +194,7 @@ pub struct Tile<W: LayoutElement> {
     pub(super) options: Rc<Options>,
 }
 
-niri_render_elements! {
+swayward_render_elements! {
     TileRenderElement<R> => {
         LayoutElement = LayoutElementRenderElement<R>,
         FocusRing = FocusRingRenderElement,
@@ -130,6 +204,8 @@ niri_render_elements! {
         Border = BorderRenderElement,
         Shadow = ShadowRenderElement,
         ClippedSurface = ClippedSurfaceRenderElement<R>,
+        CroppedSurface = CropRenderElement<LayoutElementRenderElement<R>>,
+        CroppedClippedSurface = CropRenderElement<ClippedSurfaceRenderElement<R>>,
         Offscreen = OffscreenRenderElement,
         ExtraDamage = ExtraDamage,
         BackgroundEffect = BackgroundEffectElement,
@@ -179,6 +255,16 @@ pub(super) struct AlphaAnimation {
 }
 
 impl<W: LayoutElement> Tile<W> {
+    /// See [`Self::floating_stamp`].
+    pub fn floating_stamp(&self) -> Option<u64> {
+        self.floating_stamp
+    }
+
+    /// See [`Self::seat_stack_seq`].
+    pub fn seat_stack_seq(&self) -> u64 {
+        self.seat_stack_seq
+    }
+
     pub fn new(
         window: W,
         view_size: Size<f64, Logical>,
@@ -192,15 +278,32 @@ impl<W: LayoutElement> Tile<W> {
         let shadow_config = options.layout.shadow.merged_with(&rules.shadow);
         let sizing_mode = window.sizing_mode();
         let fullscreen_backdrop_color = options.layout.fullscreen_backdrop_color;
+        let sway_border = rules
+            .sway_border
+            .map(|style| (style, rules.sway_border_width));
 
-        Self {
+        let mut tile = Self {
             window,
             border: FocusRing::new(border_config.into()),
+            sway_border: None,
+            sway_uses_csd: false,
+            sway_saved_border: None,
+            sway_csd_pinned: false,
+            border_edges: ResizeEdge::all(),
+            border_visible: true,
+            titlebar_attached: false,
+            titlebar_owned_by_parent: false,
+            decorated_corners: DecoratedCorners::ALL,
             focus_ring: FocusRing::new(focus_ring_config),
             shadow: Shadow::new(shadow_config),
             sizing_mode,
             fullscreen_backdrop: SolidColorBuffer::new((0., 0.), fullscreen_backdrop_color),
             restore_to_floating: false,
+            tiling_focus_rank: None,
+            tiling_parent: None,
+            floating_stamp: None,
+            is_sticky: false,
+            seat_stack_seq: super::tiling_tree::next_seat_stack_seq(),
             floating_window_size: None,
             floating_pos: None,
             floating_preset_width_idx: None,
@@ -213,11 +316,20 @@ impl<W: LayoutElement> Tile<W> {
             interactive_move_offset: Point::from((0., 0.)),
             unmap_snapshot: None,
             rounded_corner_damage: Default::default(),
+            tiled_content_size: None,
+            floating_content: None,
             view_size,
             scale,
             clock,
             options,
+        };
+        if let Some((style, width)) = sway_border {
+            // Use the command path so command-only styles are resolved instead
+            // of becoming invalid persistent state. Config rejects `toggle`,
+            // but resolved rules are an internal boundary that must stay total.
+            let _ = tile.set_sway_border(style, width, false);
         }
+        tile
     }
 
     pub fn update_config(
@@ -226,6 +338,15 @@ impl<W: LayoutElement> Tile<W> {
         scale: f64,
         options: Rc<Options>,
     ) {
+        if self.sway_border.is_none()
+            && self.options.layout.default_border != options.layout.default_border
+        {
+            // Sway copies the current default into a container when it is
+            // created. Preserve that effective value before replacing the
+            // shared options, so a later default change affects only future
+            // windows.
+            self.sway_border = Some(self.default_sway_border());
+        }
         // If preset widths or heights changed, clear our stored preset index.
         if self.options.layout.preset_column_widths != options.layout.preset_column_widths {
             self.floating_preset_width_idx = None;
@@ -241,13 +362,12 @@ impl<W: LayoutElement> Tile<W> {
         self.fullscreen_backdrop
             .set_color(self.options.layout.fullscreen_backdrop_color);
 
-        let round_max1 = |logical| round_logical_in_physical_max1(self.scale, logical);
+        let scale = self.scale;
+        let round_max1 = |logical| round_logical_in_physical_max1(scale, logical);
+
+        self.update_border_config();
 
         let rules = self.window.rules();
-
-        let mut border_config = self.options.layout.border.merged_with(&rules.border);
-        border_config.width = round_max1(border_config.width);
-        self.border.update_config(border_config.into());
 
         let mut focus_ring_config = self
             .options
@@ -272,6 +392,12 @@ impl<W: LayoutElement> Tile<W> {
     pub fn update_window(&mut self) {
         let prev_sizing_mode = self.sizing_mode;
         self.sizing_mode = self.window.sizing_mode();
+        if self
+            .floating_content
+            .is_some_and(|(_, geometry)| geometry != self.window.size())
+        {
+            self.floating_content = None;
+        }
 
         if let Some(animate_from) = self.window.take_animation_snapshot() {
             let params = if let Some(resize) = self.resize_animation.take() {
@@ -392,12 +518,12 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
-        let round_max1 = |logical| round_logical_in_physical_max1(self.scale, logical);
+        let scale = self.scale;
+        let round_max1 = |logical| round_logical_in_physical_max1(scale, logical);
+
+        self.update_border_config();
 
         let rules = self.window.rules();
-        let mut border_config = self.options.layout.border.merged_with(&rules.border);
-        border_config.width = round_max1(border_config.width);
-        self.border.update_config(border_config.into());
 
         let mut focus_ring_config = self
             .options
@@ -412,8 +538,7 @@ impl<W: LayoutElement> Tile<W> {
 
         let window_size = self.window_size();
         let radius = self
-            .window
-            .geometry_corner_radius()
+            .window_clip_radius()
             .fit_to(window_size.w as f32, window_size.h as f32);
         self.rounded_corner_damage.set_corner_radius(radius);
     }
@@ -483,13 +608,22 @@ impl<W: LayoutElement> Tile<W> {
             .draw_border_with_background
             .unwrap_or_else(|| !self.window.has_ssd());
         let border_width = self.visual_border_width().unwrap_or(0.);
+        let mut border_edges = self.border_edges;
+        if self.titlebar_attached {
+            border_edges.remove(ResizeEdge::TOP);
+        }
+        self.border.set_edges(border_edges);
 
         // Do the inverse of tile_size() in order to handle the unfullscreen animation for windows
         // that were smaller than the fullscreen size, and therefore their animated_window_size() is
         // currently much smaller than the tile size.
         let mut border_window_size = animated_tile_size;
-        border_window_size.w -= border_width * 2.;
-        border_window_size.h -= border_width * 2.;
+        if self.sizing_mode.is_normal() && self.resize_animation.is_none() {
+            border_window_size = self.window_size();
+        } else {
+            border_window_size.w -= border_width * 2.;
+            border_window_size.h -= border_width * 2.;
+        }
 
         // FIXME: this takes into account the animation from normal sizing mode to
         // maximized/fullscreen, but it doesn't take into account the corner radius animation from
@@ -503,21 +637,22 @@ impl<W: LayoutElement> Tile<W> {
         //
         // Later, when windows get the surface shape protocol with radii, this issue will happen
         // when that changes between animated commits.
-        let radius = self
-            .window
+        let outer_radius = self
             .geometry_corner_radius()
-            .expanded_by(border_width as f32)
+            .scaled_by(1. - expanded_progress as f32);
+        let radius = self
+            .content_corner_radius()
             .scaled_by(1. - expanded_progress as f32);
         self.border.update_render_elements(
             border_window_size,
             is_active,
-            !draw_border_with_background,
+            !draw_border_with_background || self.border_edges != ResizeEdge::all(),
             self.window.is_urgent(),
             Rectangle::new(
                 view_rect.loc - Point::from((border_width, border_width)),
                 view_rect.size,
             ),
-            radius,
+            outer_radius,
             self.scale,
             1. - expanded_progress as f32,
         );
@@ -525,9 +660,7 @@ impl<W: LayoutElement> Tile<W> {
         let radius = if self.visual_border_width().is_some() {
             radius
         } else {
-            self.window
-                .geometry_corner_radius()
-                .scaled_by(1. - expanded_progress as f32)
+            outer_radius
         };
         self.shadow.update_render_elements(
             animated_tile_size,
@@ -597,7 +730,7 @@ impl<W: LayoutElement> Tile<W> {
     pub fn animate_move_from_with_config(
         &mut self,
         from: Point<f64, Logical>,
-        config: niri_config::Animation,
+        config: swayward_config::Animation,
     ) {
         self.animate_move_x_from_with_config(from.x, config);
         self.animate_move_y_from_with_config(from.y, config);
@@ -607,7 +740,11 @@ impl<W: LayoutElement> Tile<W> {
         self.animate_move_x_from_with_config(from, self.options.animations.window_movement.0);
     }
 
-    pub fn animate_move_x_from_with_config(&mut self, from: f64, config: niri_config::Animation) {
+    pub fn animate_move_x_from_with_config(
+        &mut self,
+        from: f64,
+        config: swayward_config::Animation,
+    ) {
         let current_offset = self.render_offset().x;
 
         // Preserve the previous config if ongoing.
@@ -631,7 +768,11 @@ impl<W: LayoutElement> Tile<W> {
         self.animate_move_y_from_with_config(from, self.options.animations.window_movement.0);
     }
 
-    pub fn animate_move_y_from_with_config(&mut self, from: f64, config: niri_config::Animation) {
+    pub fn animate_move_y_from_with_config(
+        &mut self,
+        from: f64,
+        config: swayward_config::Animation,
+    ) {
         let current_offset = self.render_offset().y;
 
         // Preserve the previous config if ongoing.
@@ -673,7 +814,7 @@ impl<W: LayoutElement> Tile<W> {
         }
     }
 
-    pub fn animate_alpha(&mut self, from: f64, to: f64, config: niri_config::Animation) {
+    pub fn animate_alpha(&mut self, from: f64, to: f64, config: swayward_config::Animation) {
         let from = from.clamp(0., 1.);
         let to = to.clamp(0., 1.);
 
@@ -759,8 +900,114 @@ impl<W: LayoutElement> Tile<W> {
         Some(self.border.width())
     }
 
-    fn visual_border_width(&self) -> Option<f64> {
+    pub(crate) fn configured_border_width(&self) -> f64 {
         if self.border.is_off() {
+            0.
+        } else {
+            self.border.width()
+        }
+    }
+
+    pub fn set_border_edges(&mut self, edges: ResizeEdge) {
+        self.border_edges = edges;
+    }
+
+    pub fn set_border_visible(&mut self, visible: bool) {
+        self.border_visible = visible;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn border_is_visible(&self) -> bool {
+        self.visual_border_width().is_some()
+    }
+
+    pub(crate) fn set_decorated_box(
+        &mut self,
+        corners: DecoratedCorners,
+        attached: bool,
+        owned_by_parent: bool,
+    ) {
+        self.decorated_corners = corners;
+        self.titlebar_attached = attached;
+        self.titlebar_owned_by_parent = owned_by_parent;
+        let radius = self
+            .window_clip_radius()
+            .fit_to(self.window_size().w as f32, self.window_size().h as f32);
+        self.rounded_corner_damage.set_corner_radius(radius);
+    }
+
+    pub(crate) fn geometry_corner_radius(&self) -> CornerRadius {
+        self.geometry_corner_radius_for(self.decorated_corners)
+    }
+
+    pub(crate) fn geometry_corner_radius_for(&self, corners: DecoratedCorners) -> CornerRadius {
+        let mut radius = self.window.geometry_corner_radius();
+        radius.top_left *= f32::from(corners.top_left);
+        radius.top_right *= f32::from(corners.top_right);
+        radius.bottom_right *= f32::from(corners.bottom_right);
+        radius.bottom_left *= f32::from(corners.bottom_left);
+        radius
+    }
+
+    fn content_corner_radius(&self) -> CornerRadius {
+        let mut radius = self.geometry_corner_radius();
+        if self.titlebar_attached {
+            radius.top_left = 0.;
+            radius.top_right = 0.;
+        }
+        radius
+    }
+
+    /// The radius the window surface is clipped to.
+    ///
+    /// The configured radius belongs to the decorated box's outermost
+    /// decoration. Where the border wraps a corner, the window sits inside the
+    /// border's inner arc, which the border shader cuts at `outer - width`
+    /// (`border.frag`). Clipping the window to the full outer radius left a
+    /// background crescent between the two arcs.
+    pub(crate) fn window_clip_radius(&self) -> CornerRadius {
+        let mut radius = self.content_corner_radius();
+        let Some(width) = self.visual_border_width() else {
+            return radius;
+        };
+        let width = width as f32;
+        let mut edges = self.border_edges;
+        if self.titlebar_attached {
+            edges.remove(ResizeEdge::TOP);
+        }
+        let inset = |radius: &mut f32, corner: ResizeEdge| {
+            if edges.contains(corner) {
+                *radius = (*radius - width).max(0.);
+            }
+        };
+        inset(&mut radius.top_left, ResizeEdge::TOP_LEFT);
+        inset(&mut radius.top_right, ResizeEdge::TOP_RIGHT);
+        inset(&mut radius.bottom_right, ResizeEdge::BOTTOM_RIGHT);
+        inset(&mut radius.bottom_left, ResizeEdge::BOTTOM_LEFT);
+        radius
+    }
+
+    fn decoration_insets(&self) -> (f64, f64, f64, f64) {
+        // This is also used while requesting a return from fullscreen, when the current sizing
+        // mode still hides the border but the normal-state configure must reserve it.
+        let width = self.configured_border_width();
+        let top = if self.titlebar_owned_by_parent {
+            0.
+        } else if self.has_sway_titlebar() {
+            super::titlebar::height(self.scale, &self.options.layout.titlebar)
+        } else {
+            width * f64::from(self.border_edges.contains(ResizeEdge::TOP))
+        };
+        (
+            width * f64::from(self.border_edges.contains(ResizeEdge::LEFT)),
+            width * f64::from(self.border_edges.contains(ResizeEdge::RIGHT)),
+            top,
+            width * f64::from(self.border_edges.contains(ResizeEdge::BOTTOM)),
+        )
+    }
+
+    fn visual_border_width(&self) -> Option<f64> {
+        if self.border.is_off() || !self.border_visible {
             return None;
         }
 
@@ -785,16 +1032,15 @@ impl<W: LayoutElement> Tile<W> {
         let window_size = self.animated_window_size();
         let target_size = self.animated_tile_size();
 
-        // Center the window within its tile.
-        //
-        // - Without borders, the sizes match, so this difference is zero.
-        // - Borders always match from all sides, so this difference is pre-rounded to physical.
-        // - In fullscreen, if the window is smaller than the tile, then it gets centered, otherwise
-        //   the tile size matches the window.
-        // - During animations, the window remains centered within the tile; this is important for
-        //   the to/from fullscreen animation.
-        loc.x += (target_size.w - window_size.w) / 2.;
-        loc.y += (target_size.h - window_size.h) / 2.;
+        if self.sizing_mode.is_normal() && self.resize_animation.is_none() {
+            let (left, _, top, _) = self.decoration_insets();
+            loc.x += left;
+            loc.y += top;
+        } else {
+            // Keep expanded windows and resize animations centered in their tiles.
+            loc.x += (target_size.w - window_size.w) / 2.;
+            loc.y += (target_size.h - window_size.h) / 2.;
+        }
 
         // Round to physical pixels.
         loc = loc
@@ -815,10 +1061,9 @@ impl<W: LayoutElement> Tile<W> {
             return size;
         }
 
-        if let Some(width) = self.effective_border_width() {
-            size.w += width * 2.;
-            size.h += width * 2.;
-        }
+        let (left, right, top, bottom) = self.decoration_insets();
+        size.w += left + right;
+        size.h += top + bottom;
 
         size
     }
@@ -826,24 +1071,40 @@ impl<W: LayoutElement> Tile<W> {
     pub fn tile_expected_or_current_size(&self) -> Size<f64, Logical> {
         let mut size = self.window_expected_or_current_size();
 
-        if self.sizing_mode.is_fullscreen() {
+        // The expected size belongs to the pending state, so the pending
+        // sizing mode decides whether it is a fullscreen size: a view leaving
+        // fullscreen for a floating box keeps its committed fullscreen mode
+        // until the client commits the floating configure, but sway already
+        // holds the floating box (sway/tree/container.c:1246-1258).
+        if self.window.pending_sizing_mode().is_fullscreen() {
             // Normally we'd just return the fullscreen size here, but this makes things a bit
             // nicer if a fullscreen window is bigger than the fullscreen size for some reason.
             size.w = f64::max(size.w, self.view_size.w);
             size.h = f64::max(size.h, self.view_size.h);
             return size;
         }
-
-        if let Some(width) = self.effective_border_width() {
-            size.w += width * 2.;
-            size.h += width * 2.;
+        // The committed mode still hides the titlebar; the pending normal
+        // state draws it.
+        if !self.sizing_mode.is_normal() && self.window.pending_sizing_mode().is_normal() {
+            return self.floating_tile_size_for_window_size(size);
         }
+
+        let (left, right, top, bottom) = self.decoration_insets();
+        size.w += left + right;
+        size.h += top + bottom;
 
         size
     }
 
     pub fn window_size(&self) -> Size<f64, Logical> {
         let mut size = self.window.size().to_f64();
+        if let Some(content) = self.floating_content_size() {
+            size = content;
+        }
+        if let Some(slot) = self.tiled_slot_size() {
+            size.w = f64::min(size.w, slot.w);
+            size.h = f64::min(size.h, slot.h);
+        }
         size = size
             .to_physical_precise_round(self.scale)
             .to_logical(self.scale);
@@ -853,6 +1114,9 @@ impl<W: LayoutElement> Tile<W> {
     pub fn window_expected_or_current_size(&self) -> Size<f64, Logical> {
         let size = self.window.expected_size();
         let mut size = size.unwrap_or_else(|| self.window.size()).to_f64();
+        if let Some(content) = self.floating_content_size() {
+            size = content;
+        }
         size = size
             .to_physical_precise_round(self.scale)
             .to_logical(self.scale);
@@ -915,12 +1179,23 @@ impl<W: LayoutElement> Tile<W> {
 
     fn is_in_input_region(&self, mut point: Point<f64, Logical>) -> bool {
         point -= self.window_loc().to_f64();
+        // A tiled toplevel takes input only inside its geometry, as sway clips a tiled view,
+        // input included (`sway/sway/tree/view.c:1032-1062`). Without this, the margin a client
+        // keeps around its own decorations for resizing takes the pointer from the gap and the
+        // neighbour, and an oversized surface takes it from the neighbour drawn over it. Popups
+        // are not clipped.
+        if self.tiled_slot_size().is_some() {
+            return self.window.is_in_popup_input_region(point)
+                || (Rectangle::from_size(self.window_size()).contains(point)
+                    && self.window.is_in_input_region(point));
+        }
         self.window.is_in_input_region(point)
     }
 
     fn is_in_activation_region(&self, point: Point<f64, Logical>) -> bool {
-        let activation_region = Rectangle::from_size(self.tile_size());
-        activation_region.contains(point)
+        let tile = Rectangle::from_size(self.tile_size());
+        let window = Rectangle::new(self.window_loc(), self.window_size());
+        tile.contains(point) && !window.contains(point)
     }
 
     pub fn hit(&self, point: Point<f64, Logical>) -> Option<HitType> {
@@ -939,18 +1214,58 @@ impl<W: LayoutElement> Tile<W> {
         }
     }
 
+    /// The container content size that bounds the window, while tiled in normal sizing mode.
+    fn tiled_slot_size(&self) -> Option<Size<f64, Logical>> {
+        self.tiled_content_size
+            .filter(|_| self.sizing_mode.is_normal())
+    }
+
+    /// Whether the committed surface is larger than its tiling container and must be cropped.
+    fn exceeds_tiled_slot(&self) -> bool {
+        self.tiled_slot_size().is_some_and(|slot| {
+            let size = self.window.size().to_f64();
+            size.w > slot.w || size.h > slot.h
+        })
+    }
+
+    /// Forgets the tiling container, for a tile leaving the tiling tree.
+    pub(super) fn clear_tiled_content_size(&mut self) {
+        self.tiled_content_size = None;
+    }
+
+    /// The floating content box, until [`Self::update_window`] sees the client commit a
+    /// different geometry; see [`Self::floating_content`].
+    fn floating_content_size(&self) -> Option<Size<f64, Logical>> {
+        let (content, _) = self.floating_content?;
+        self.sizing_mode.is_normal().then_some(content)
+    }
+
+    /// Floats the view in `content` until the client commits a different geometry.
+    pub(super) fn set_floating_content(&mut self, content: Size<f64, Logical>) {
+        self.floating_content = Some((content, self.window.size()));
+    }
+
+    /// A floating resize moves the content box on the axes it names, clamped by the
+    /// floating limits only (`resize_set_floating`, sway/commands/resize.c:341-403), so a
+    /// box still held against the client's geometry takes the new size there.
+    pub(super) fn resize_floating_content(&mut self, width: Option<f64>, height: Option<f64>) {
+        if let Some((size, _)) = &mut self.floating_content {
+            size.w = width.unwrap_or(size.w);
+            size.h = height.unwrap_or(size.h);
+        }
+    }
+
     pub fn request_tile_size(
         &mut self,
         mut size: Size<f64, Logical>,
         animate: bool,
         transaction: Option<Transaction>,
     ) {
-        // Can't go through effective_border_width() because we might be fullscreen.
-        if !self.border.is_off() {
-            let width = self.border.width();
-            size.w = f64::max(1., size.w - width * 2.);
-            size.h = f64::max(1., size.h - width * 2.);
-        }
+        let (left, right, top, bottom) = self.decoration_insets();
+        size.w = f64::max(1., size.w - left - right);
+        size.h = f64::max(1., size.h - top - bottom);
+        self.tiled_content_size = Some(size);
+        self.floating_content = None;
 
         // The size request has to be i32 unfortunately, due to Wayland. We floor here instead of
         // round to avoid situations where proportionally-sized columns don't fit on the screen
@@ -964,35 +1279,42 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn tile_width_for_window_width(&self, size: f64) -> f64 {
-        if self.border.is_off() {
-            size
-        } else {
-            size + self.border.width() * 2.
-        }
+        let (left, right, _, _) = self.decoration_insets();
+        size + left + right
     }
 
     pub fn tile_height_for_window_height(&self, size: f64) -> f64 {
-        if self.border.is_off() {
-            size
+        let (_, _, top, bottom) = self.decoration_insets();
+        size + top + bottom
+    }
+
+    /// The decorated size of a floating window with content `size` in the
+    /// normal sizing mode: the border on every edge and, under `border normal`,
+    /// the titlebar on top (`container_set_geometry_from_content`,
+    /// sway/tree/container.c:1018-1039). Unlike `tile_size`, it does not depend
+    /// on the current sizing mode, so a fullscreen view leaving for the
+    /// scratchpad is measured as the floating view it becomes.
+    pub fn floating_tile_size_for_window_size(
+        &self,
+        size: Size<f64, Logical>,
+    ) -> Size<f64, Logical> {
+        let width = self.configured_border_width();
+        let top = if self.has_configured_sway_titlebar() && !self.border.is_off() {
+            super::titlebar::height(self.scale, &self.options.layout.titlebar)
         } else {
-            size + self.border.width() * 2.
-        }
+            width
+        };
+        Size::from((size.w + 2. * width, size.h + top + width))
     }
 
     pub fn window_width_for_tile_width(&self, size: f64) -> f64 {
-        if self.border.is_off() {
-            size
-        } else {
-            size - self.border.width() * 2.
-        }
+        let (left, right, _, _) = self.decoration_insets();
+        size - left - right
     }
 
     pub fn window_height_for_tile_height(&self, size: f64) -> f64 {
-        if self.border.is_off() {
-            size
-        } else {
-            size - self.border.width() * 2.
-        }
+        let (_, _, top, bottom) = self.decoration_insets();
+        size - top - bottom
     }
 
     pub fn request_maximized(
@@ -1001,6 +1323,8 @@ impl<W: LayoutElement> Tile<W> {
         animate: bool,
         transaction: Option<Transaction>,
     ) {
+        self.tiled_content_size = None;
+        self.floating_content = None;
         let size = size.to_i32_round();
         let rules = self.window.rules();
         let size = rules.apply_max_size(size);
@@ -1011,6 +1335,8 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn request_fullscreen(&mut self, animate: bool, transaction: Option<Transaction>) {
+        self.tiled_content_size = None;
+        self.floating_content = None;
         let size = self.view_size.to_i32_round();
         let rules = self.window.rules();
         let size = rules.apply_max_size(size);
@@ -1023,15 +1349,13 @@ impl<W: LayoutElement> Tile<W> {
     pub fn min_size_nonfullscreen(&self) -> Size<f64, Logical> {
         let mut size = self.window.min_size().to_f64();
 
-        // Can't go through effective_border_width() because we might be fullscreen.
-        if !self.border.is_off() {
-            let width = self.border.width();
-
+        let (left, right, top, bottom) = self.decoration_insets();
+        if left + right + top + bottom > 0. {
             size.w = f64::max(1., size.w);
             size.h = f64::max(1., size.h);
 
-            size.w += width * 2.;
-            size.h += width * 2.;
+            size.w += left + right;
+            size.h += top + bottom;
         }
 
         size
@@ -1040,19 +1364,41 @@ impl<W: LayoutElement> Tile<W> {
     pub fn max_size_nonfullscreen(&self) -> Size<f64, Logical> {
         let mut size = self.window.max_size().to_f64();
 
-        // Can't go through effective_border_width() because we might be fullscreen.
-        if !self.border.is_off() {
-            let width = self.border.width();
-
-            if size.w > 0. {
-                size.w += width * 2.;
-            }
-            if size.h > 0. {
-                size.h += width * 2.;
-            }
+        let (left, right, top, bottom) = self.decoration_insets();
+        if size.w > 0. {
+            size.w += left + right;
+        }
+        if size.h > 0. {
+            size.h += top + bottom;
         }
 
         size
+    }
+
+    /// The border edges under `point`, in tile coordinates, as sway's
+    /// `find_edge` computes them (`sway/sway/input/seatop_default.c:76-104`):
+    /// within the border thickness of the decorated box. A hidden, `none` or
+    /// `csd` border, or a non-normal sizing mode, has no edges.
+    pub fn border_edges_at(&self, point: Point<f64, Logical>) -> ResizeEdge {
+        let Some(width) = self.effective_border_width().filter(|width| *width > 0.) else {
+            return ResizeEdge::empty();
+        };
+        let point = point - self.bob_offset();
+        let size = self.tile_size();
+        let mut edges = ResizeEdge::empty();
+        if point.x < width {
+            edges |= ResizeEdge::LEFT;
+        }
+        if point.y < width {
+            edges |= ResizeEdge::TOP;
+        }
+        if point.x >= size.w - width {
+            edges |= ResizeEdge::RIGHT;
+        }
+        if point.y >= size.h - width {
+            edges |= ResizeEdge::BOTTOM;
+        }
+        edges
     }
 
     pub fn bob_offset(&self) -> Point<f64, Logical> {
@@ -1079,7 +1425,7 @@ impl<W: LayoutElement> Tile<W> {
         let fullscreen_progress = self.fullscreen_progress();
         let expanded_progress = self.expanded_progress();
 
-        let win_alpha = if self.window.is_ignoring_opacity_window_rule() {
+        let rule_alpha = if self.window.is_ignoring_opacity_window_rule() {
             1.
         } else {
             let alpha = self.window.rules().opacity.unwrap_or(1.).clamp(0., 1.);
@@ -1088,6 +1434,7 @@ impl<W: LayoutElement> Tile<W> {
             let p = fullscreen_progress as f32;
             alpha * (1. - p) + 1. * p
         };
+        let win_alpha = rule_alpha * self.window.command_opacity();
 
         // This is here rather than in render_offset() because render_offset() is currently assumed
         // by the code to be temporary. So, for example, interactive move will try to "grab" the
@@ -1114,8 +1461,7 @@ impl<W: LayoutElement> Tile<W> {
         // that submit a full-sized buffer before acking the fullscreen state (Firefox).
         let clip_to_geometry = fullscreen_progress < 1. && rules.clip_to_geometry == Some(true);
         let radius = self
-            .window
-            .geometry_corner_radius()
+            .window_clip_radius()
             .scaled_by(1. - expanded_progress as f32);
 
         // Popups go on top, whether it's resize or not.
@@ -1213,6 +1559,14 @@ impl<W: LayoutElement> Tile<W> {
             let geo = Rectangle::new(window_render_loc, window_size);
             let radius = radius.fit_to(window_size.w as f32, window_size.h as f32);
 
+            // A tiled surface larger than its container is cropped to it, as sway clips the
+            // view's scene tree to the container content box (`sway/sway/tree/view.c:1032-1062`).
+            // `window_size()` is already bounded by the container, so `geo` is that box. A crop
+            // rather than the clip shader, because solid-colour buffers bypass texture shaders.
+            let crop = self
+                .exceeds_tiled_slot()
+                .then(|| geo.to_physical_precise_round(scale));
+
             let clip_shader = ClippedSurfaceRenderElement::shader(ctx.renderer).cloned();
             let clip = |elem| match elem {
                 LayoutElementRenderElement::Wayland(elem) => {
@@ -1278,7 +1632,24 @@ impl<W: LayoutElement> Tile<W> {
 
             self.window
                 .render_normal(ctx.r(), window_render_loc, scale, win_alpha, &mut |elem| {
-                    push(clip(elem))
+                    let elem = clip(elem);
+                    let Some(crop) = crop else {
+                        push(elem);
+                        return;
+                    };
+                    let cropped = match elem {
+                        TileRenderElement::LayoutElement(elem) => {
+                            CropRenderElement::from_element(elem, scale, crop).map(Into::into)
+                        }
+                        TileRenderElement::ClippedSurface(elem) => {
+                            CropRenderElement::from_element(elem, scale, crop).map(Into::into)
+                        }
+                        // Blocked-out borders are drawn at `geo`, inside the container.
+                        elem => Some(elem),
+                    };
+                    if let Some(elem) = cropped {
+                        push(elem);
+                    }
                 });
         }
 
@@ -1290,7 +1661,6 @@ impl<W: LayoutElement> Tile<W> {
             if fullscreen_progress < 1. && has_border_shader {
                 let border_width = self.visual_border_width().unwrap_or(0.);
                 let radius = self
-                    .window
                     .geometry_corner_radius()
                     .expanded_by(border_width as f32)
                     .scaled_by(1. - expanded_progress as f32);
@@ -1323,12 +1693,11 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
-        if let Some(width) = self.visual_border_width() {
-            self.border.render(
-                ctx.renderer,
-                location + Point::from((width, width)),
-                &mut |elem| push(elem.into()),
-            );
+        if self.visual_border_width().is_some() {
+            self.border
+                .render(ctx.renderer, location + self.window_loc(), &mut |elem| {
+                    push(elem.into())
+                });
         }
 
         // Hide the focus ring when maximized/fullscreened. It's not normally visible anyway due to
@@ -1578,6 +1947,165 @@ impl<W: LayoutElement> Tile<W> {
         &self.border
     }
 
+    pub fn sway_border(&self) -> (BorderStyle, u16) {
+        let (style, width) = self
+            .sway_border
+            .unwrap_or_else(|| self.default_sway_border());
+        (style, if style == BorderStyle::None { 0 } else { width })
+    }
+
+    /// The stored border style and thickness, keeping the thickness under
+    /// `border none`. Sway reports it as GET_TREE `current_border_width`
+    /// (`c->current.border_thickness`, sway/ipc-json.c:760-761) whatever the
+    /// style.
+    pub fn sway_border_thickness(&self) -> (BorderStyle, u16) {
+        self.sway_border
+            .unwrap_or_else(|| self.default_sway_border())
+    }
+
+    /// The border a window gets when no rule or command has set one.
+    ///
+    /// sway's `default_border` (`sway/sway/commands/default_border.c`).
+    /// Before this was configurable the style was hardcoded to `Normal`,
+    /// which is still the shipped default.
+    ///
+    /// A tile does not record whether it is floating; that is passed in at
+    /// the call sites that need it, and floating windows take their default
+    /// from the resolved window rules rather than here. So this reads
+    /// `default_border` only, and `default_floating_border` is applied where
+    /// rules are resolved.
+    fn default_sway_border(&self) -> (BorderStyle, u16) {
+        let default = self.options.layout.default_border;
+        let style = match default.style {
+            swayward_config::layout::SwayBorderStyle::None => BorderStyle::None,
+            swayward_config::layout::SwayBorderStyle::Normal => BorderStyle::Normal,
+            swayward_config::layout::SwayBorderStyle::Pixel => BorderStyle::Pixel,
+        };
+        let width = default
+            .width
+            .unwrap_or_else(|| self.border.width().round() as u16);
+        (style, width)
+    }
+
+    pub fn has_sway_titlebar(&self) -> bool {
+        self.has_configured_sway_titlebar() && self.effective_border_width().is_some()
+    }
+
+    pub(crate) fn has_configured_sway_titlebar(&self) -> bool {
+        // Only `normal` draws a titlebar. When no rule or command has set a
+        // border this follows `default_border`, so the answer stays
+        // consistent with sway_border() above; they were allowed to disagree
+        // once and the i3 centering test caught it. A tiled view using CSD
+        // keeps its stored style and sway still draws it (the comment above
+        // set_border, sway/commands/border.c:10-14); only a floating one
+        // stores `csd`.
+        self.sway_border().0 == BorderStyle::Normal
+    }
+
+    pub fn set_sway_border(
+        &mut self,
+        style: BorderStyle,
+        width: Option<u16>,
+        floating: bool,
+    ) -> Result<f64, &'static str> {
+        let old_width = self.effective_border_width().unwrap_or(0.);
+        let (current_style, current_width) = self
+            .sway_border
+            .unwrap_or_else(|| self.default_sway_border());
+        let style = match style {
+            BorderStyle::Toggle if self.sway_uses_csd => BorderStyle::None,
+            BorderStyle::Toggle => match current_style {
+                BorderStyle::None => BorderStyle::Pixel,
+                BorderStyle::Pixel => BorderStyle::Normal,
+                BorderStyle::Normal if self.window.has_xdg_decoration() => BorderStyle::Csd,
+                BorderStyle::Normal | BorderStyle::Csd | BorderStyle::Toggle => BorderStyle::None,
+            },
+            style => style,
+        };
+        if style == BorderStyle::Csd && !self.window.has_xdg_decoration() {
+            return Err("This window doesn't support client side decorations");
+        }
+        self.window
+            .request_server_decoration(style != BorderStyle::Csd);
+        if style == BorderStyle::Csd && !self.sway_uses_csd {
+            self.sway_saved_border = Some(current_style);
+        }
+        self.sway_uses_csd = style == BorderStyle::Csd;
+        let style = if style == BorderStyle::Csd && !floating {
+            current_style
+        } else {
+            style
+        };
+        // Sway stores a thickness only when the command names one
+        // (cmd_border, sway/commands/border.c:90-92); a style change alone
+        // keeps it. i3 resets it to 2 or 1 instead.
+        let width = width.unwrap_or(current_width);
+        self.sway_border = Some((style, width));
+        self.update_border_config();
+        Ok(self.effective_border_width().unwrap_or(0.) - old_width)
+    }
+
+    /// Marks a view that mapped with client-side decorations as using CSD
+    /// (view_update_csd_from_client, sway/tree/view.c:905-907). It runs after
+    /// the default border is stored, as `view_map` stores `floating_border`
+    /// before `container_set_floating` turns a floating view's border into
+    /// `csd` (sway/tree/view.c:909-917, sway/tree/container.c:955-965). A tiled
+    /// view keeps its stored border.
+    pub fn use_client_decorations_from_map(&mut self, floating: bool) {
+        self.sway_uses_csd = true;
+        self.set_sway_csd_floating(floating);
+    }
+
+    /// Moves a CSD view's stored border between its tiled and floating
+    /// forms, as `container_set_floating` does: floating saves the border and
+    /// stores `csd`, tiling restores the saved one, and each tells the client
+    /// the matching decoration mode (sway/tree/container.c:955-964, 995-1003).
+    /// A view that is not using CSD is left alone.
+    pub fn set_sway_csd_floating(&mut self, floating: bool) {
+        if !self.sway_uses_csd || self.sway_csd_pinned {
+            return;
+        }
+        // A view mapped with CSD may still follow `default_border`; it goes
+        // back to following it when tiled again.
+        let (style, width) = self
+            .sway_border
+            .unwrap_or_else(|| self.default_sway_border());
+        let border = if floating {
+            if style == BorderStyle::Csd {
+                return;
+            }
+            self.sway_saved_border = self.sway_border.map(|(style, _)| style);
+            Some((BorderStyle::Csd, width))
+        } else {
+            if style != BorderStyle::Csd {
+                return;
+            }
+            self.sway_saved_border.map(|style| (style, width))
+        };
+        self.window.request_server_decoration(!floating);
+        self.sway_border = border;
+        self.update_border_config();
+    }
+
+    /// Keeps the stored border through a re-parent that sway does without
+    /// `container_set_floating` (`swap_places`, sway/tree/container.c:1718-1764).
+    pub fn pin_sway_csd(&mut self, pinned: bool) {
+        self.sway_csd_pinned = pinned;
+    }
+
+    fn update_border_config(&mut self) {
+        let rules = self.window.rules();
+        let mut config = self.options.layout.border.merged_with(&rules.border);
+        if let Some((style, width)) = self.sway_border {
+            config.off = matches!(style, BorderStyle::None | BorderStyle::Csd);
+            if matches!(style, BorderStyle::Pixel | BorderStyle::Normal) {
+                config.width = f64::from(width);
+            }
+        }
+        config.width = round_logical_in_physical_max1(self.scale, config.width);
+        self.border.update_config(config.into());
+    }
+
     pub fn focus_ring(&self) -> &FocusRing {
         &self.focus_ring
     }
@@ -1589,6 +2117,19 @@ impl<W: LayoutElement> Tile<W> {
     #[cfg(test)]
     pub fn view_size(&self) -> Size<f64, Logical> {
         self.view_size
+    }
+
+    #[cfg(test)]
+    pub fn decoration_corner_radii(&self) -> (Option<CornerRadius>, CornerRadius) {
+        let border = self
+            .visual_border_width()
+            .map(|_| self.border.corner_radius());
+        (border, self.shadow.window_corner_radius())
+    }
+
+    #[cfg(test)]
+    pub fn window_clip_radius_for_test(&self) -> CornerRadius {
+        self.window_clip_radius()
     }
 
     #[cfg(test)]

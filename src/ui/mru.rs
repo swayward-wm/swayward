@@ -6,10 +6,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::ensure;
-use niri_config::{
-    Action, Bind, BoundAction, Color, Config, CornerRadius, GradientInterpolation, Key, Modifiers,
-    MruDirection, MruFilter, MruScope, Trigger,
-};
 use pango::FontDescription;
 use pangocairo::cairo::{self, ImageSurface};
 use smithay::backend::allocator::Fourcc;
@@ -22,12 +18,14 @@ use smithay::backend::renderer::Color32F;
 use smithay::input::keyboard::Keysym;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
+use swayward_config::{
+    Action, Bind, Color, Config, CornerRadius, GradientInterpolation, Key, Modifiers, MouseRegions,
+    MruDirection, MruFilter, MruScope, Trigger,
+};
 
 use crate::animation::{Animation, Clock};
 use crate::layout::focus_ring::{FocusRing, FocusRingRenderElement};
 use crate::layout::{Layout, LayoutElement as _, LayoutElementRenderElement};
-use crate::niri::Niri;
-use crate::niri_render_elements;
 use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::clipped_surface::ClippedSurfaceRenderElement;
 use crate::render_helpers::gradient_fade_texture::GradientFadeTextureRenderElement;
@@ -37,6 +35,8 @@ use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
 use crate::render_helpers::RenderCtx;
+use crate::swayward::Swayward;
+use crate::swayward_render_elements;
 use crate::utils::{
     baba_is_float_offset, output_size, round_logical_in_physical, to_physical_precise_round,
     with_toplevel_role,
@@ -107,7 +107,7 @@ pub enum MruCloseRequest {
     Confirm,
 }
 
-niri_render_elements! {
+swayward_render_elements! {
     ThumbnailRenderElement<R> => {
         LayoutElement = LayoutElementRenderElement<R>,
         ClippedSurface = ClippedSurfaceRenderElement<R>,
@@ -115,7 +115,7 @@ niri_render_elements! {
     }
 }
 
-niri_render_elements! {
+swayward_render_elements! {
     WindowMruUiRenderElement<R> => {
         SolidColor = SolidColorRenderElement,
         TextureElement = PrimaryGpuTextureRenderElement,
@@ -221,7 +221,7 @@ struct Thumbnail {
     size: Size<i32, Logical>,
 
     clock: Clock,
-    config: niri_config::MruPreviews,
+    config: swayward_config::MruPreviews,
     open_animation: Option<Animation>,
     move_animation: Option<MoveAnimation>,
     title_texture: RefCell<TitleTexture>,
@@ -230,16 +230,16 @@ struct Thumbnail {
 }
 
 impl Thumbnail {
-    fn from_mapped(mapped: &Mapped, clock: Clock, config: niri_config::MruPreviews) -> Self {
+    fn from_mapped(mapped: &Mapped, clock: Clock, config: swayward_config::MruPreviews) -> Self {
         let app_id = with_toplevel_role(mapped.toplevel(), |role| role.app_id.clone());
 
-        let background = FocusRing::new(niri_config::FocusRing {
+        let background = FocusRing::new(swayward_config::FocusRing {
             off: false,
             width: 0.,
             active_gradient: None,
             ..Default::default()
         });
-        let border = FocusRing::new(niri_config::FocusRing {
+        let border = FocusRing::new(swayward_config::FocusRing {
             off: false,
             active_gradient: None,
             ..Default::default()
@@ -272,7 +272,7 @@ impl Thumbnail {
     }
 
     /// Animate thumbnail motion from given location.
-    fn animate_move_from_with_config(&mut self, from: f64, config: niri_config::Animation) {
+    fn animate_move_from_with_config(&mut self, from: f64, config: swayward_config::Animation) {
         let current_offset = self.render_offset();
 
         // Preserve the previous config if ongoing.
@@ -287,7 +287,7 @@ impl Thumbnail {
         });
     }
 
-    fn animate_open_with_config(&mut self, config: niri_config::Animation) {
+    fn animate_open_with_config(&mut self, config: swayward_config::Animation) {
         self.open_animation = Some(Animation::new(self.clock.clone(), 0., 1., 0., config));
     }
 
@@ -335,10 +335,11 @@ impl Thumbnail {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
-        config: &niri_config::RecentWindows,
+        config: &swayward_config::RecentWindows,
         mapped: &Mapped,
         preview_geo: Rectangle<f64, Logical>,
         scale: f64,
@@ -465,9 +466,6 @@ impl Thumbnail {
         // Hide title for blocked-out windows, but only after computing the title size. This way,
         // the background and the border won't have to oscillate in size between normal and
         // screencast renders, causing excessive damage.
-        //
-        // If the window is hidden (kind="hide"), it still makes sense to show its slot in the MRU,
-        // otherwise there would be a weird gap.
         let should_block_out = ctx.target.should_block_out(mapped.rules().block_out_from);
         let title_texture = title_texture.filter(|_| !should_block_out);
 
@@ -571,8 +569,8 @@ impl Thumbnail {
 }
 
 impl WindowMru {
-    pub fn new(niri: &Niri) -> Self {
-        let Some(output) = niri.layout.active_output() else {
+    pub fn new(swayward: &Swayward) -> Self {
+        let Some(output) = swayward.layout.active_output() else {
             return Self {
                 thumbnails: Vec::new(),
                 current_id: None,
@@ -581,15 +579,15 @@ impl WindowMru {
             };
         };
 
-        let config = niri.config.borrow().recent_windows.previews;
+        let config = swayward.config.borrow().recent_windows.previews;
         let mut thumbnails = Vec::new();
-        for (mon, ws_idx, ws) in niri.layout.workspaces() {
+        for (mon, ws_idx, ws) in swayward.layout.workspaces() {
             let mon = mon.expect("an active output exists so all workspaces have a monitor");
             let on_current_output = mon.output() == output;
             let on_current_workspace = on_current_output && mon.active_workspace_idx() == ws_idx;
 
             for mapped in ws.windows() {
-                let mut thumbnail = Thumbnail::from_mapped(mapped, niri.clock.clone(), config);
+                let mut thumbnail = Thumbnail::from_mapped(mapped, swayward.clock.clone(), config);
                 thumbnail.on_current_output = on_current_output;
                 thumbnail.on_current_workspace = on_current_workspace;
                 thumbnails.push(thumbnail);
@@ -879,7 +877,7 @@ impl ViewPos {
     fn animate_from_with_config(
         &mut self,
         from: f64,
-        config: niri_config::Animation,
+        config: swayward_config::Animation,
         clock: Clock,
     ) {
         // FIXME: also compute and use current velocity.
@@ -1097,7 +1095,7 @@ impl WindowMruUi {
 
     pub fn render_output<R: NiriRenderer>(
         &self,
-        niri: &Niri,
+        swayward: &Swayward,
         output: &Output,
         mut ctx: RenderCtx<R>,
         push: &mut dyn FnMut(WindowMruUiRenderElement<R>),
@@ -1140,7 +1138,7 @@ impl WindowMruUi {
             let mut ctx = ctx.as_gles();
 
             let mut elems = Vec::new();
-            inner.render(niri, ctx.r(), &mut |elem| elems.push(elem));
+            inner.render(swayward, ctx.r(), &mut |elem| elems.push(elem));
             elems.push(WindowMruUiRenderElement::SolidColor(render_backdrop(1.)));
 
             let scale = output.current_scale().fractional_scale();
@@ -1173,7 +1171,7 @@ impl WindowMruUi {
         // This is not used as fallback when offscreen fails to render because it looks better to
         // hide the previews immediately than to render them with alpha = 1. during a fade-out.
         if *output == inner.output && alpha == 1. {
-            inner.render(niri, ctx, &mut |elem| push(elem));
+            inner.render(swayward, ctx, &mut |elem| push(elem));
         }
 
         // This is used for both normal elems and for other outputs.
@@ -1554,7 +1552,7 @@ impl Inner {
 
     fn render<R: NiriRenderer>(
         &self,
-        niri: &Niri,
+        swayward: &Swayward,
         mut ctx: RenderCtx<R>,
         push: &mut dyn FnMut(WindowMruUiRenderElement<R>),
     ) {
@@ -1590,7 +1588,7 @@ impl Inner {
 
         for (thumbnail, geo) in self.thumbnails_in_view_render() {
             let id = thumbnail.id;
-            let Some((mapped, _)) = niri.find_mapped_output_by_id(id) else {
+            let Some((_, mapped)) = swayward.layout.windows().find(|(_, m)| m.id() == id) else {
                 error!("window in the MRU must be present in the layout");
                 continue;
             };
@@ -1836,9 +1834,12 @@ fn make_preset_opened_binds() -> Vec<Bind> {
                 // The modifier is filled dynamically.
                 modifiers: Modifiers::empty(),
             },
-            action: BoundAction::Press(action),
+            action,
+            mouse_regions: MouseRegions::empty(),
+            input_device: "*".into(),
+            group: None,
+            release: false,
             repeat: true,
-            pass_through: None,
             cooldown: None,
             allow_when_locked: false,
             allow_inhibiting: false,
@@ -1885,19 +1886,16 @@ fn make_dynamic_opened_binds(config: &Config) -> Vec<Bind> {
     let mut binds: HashMap<Trigger, Vec<Bind>> = HashMap::new();
 
     for bind in &config.binds.0 {
-        let Some(press_action) = bind.press_action() else {
-            continue;
-        };
-
-        // The idea with dynamic binds is that their modifiers are ignored
-        // (set to whatever the user is currently holding). This idea does not
-        // make sense with order-independent generic-modifier-only binds.
-        // Effectively, they would trigger on every key press.
-        if bind.key.trigger.is_generic_modifier() {
+        // Dynamic opened binds ignore modifiers, so an order-independent generic-modifier bind
+        // would trigger on every key press.
+        if bind.key.trigger.is_modifier() {
             continue;
         }
 
-        let action = match press_action {
+        // Keep inherited typed focus actions as compatibility aliases while the MRU is open. The
+        // shipped sway command binds do not enter this match, and these aliases only traverse the
+        // timestamp-sorted MRU list; they do not impose the old column order on the container tree.
+        let action = match &bind.action {
             Action::FocusColumnRight
             | Action::FocusColumnRightOrFirst
             | Action::FocusColumnOrMonitorRight
@@ -1917,12 +1915,12 @@ fn make_dynamic_opened_binds(config: &Config) -> Vec<Bind> {
             Action::FocusColumnFirst => Action::MruFirst,
             Action::FocusColumnLast => Action::MruLast,
             Action::CloseWindow => Action::MruCloseCurrentWindow,
-            x @ Action::Screenshot(_, _, _) => x.clone(),
+            x @ Action::Screenshot(_, _) => x.clone(),
             _ => continue,
         };
 
         binds.entry(bind.key.trigger).or_default().push(Bind {
-            action: BoundAction::Press(action),
+            action,
             ..bind.clone()
         });
     }

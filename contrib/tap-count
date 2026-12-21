@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Count TAP assertions from a conformance log, ignoring panic echoes.
+
+A Rust test failure repeats the whole child TAP stream inside its panic
+message, so counting every `ok` and `not ok` line in a log inflates the
+total. That mistake has been made repeatedly here, in both directions, and
+the convention that avoids it lives in prose in `tests/i3/README.md`. This
+applies the convention mechanically.
+
+Usage:
+    SWAYWARD_I3_TEST=NNN-name.t cargo test -p swayward --lib i3_conformance \\
+        -- --nocapture 2>&1 | contrib/tap-count
+    contrib/tap-count path/to/log
+
+Output is one line per stream found, with the authoritative first stream
+marked, plus the numbers to quote in a coverage row.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+
+PLAN = re.compile(r"^1\.\.(\d+)(?:\s+#\s*SKIP\b.*)?$", re.IGNORECASE)
+# Anchored at column 0: Test::More indents a subtest's own results, and only
+# the outer line that summarises the subtest belongs to the file's stream.
+RESULT = re.compile(r"^(not ok|ok) (\d+)(.*)$")
+DIRECTIVE = re.compile(r"^\s*(skip|todo)\b", re.IGNORECASE)
+
+
+def directive(trailer: str) -> str | None:
+    """Return "skip" or "todo" when the result line carries that directive.
+
+    A directive starts at the first `#` not escaped with a backslash.
+    Test::More escapes a `#` inside a description as `\\#`, so a description
+    that mentions "# skip" is not a skip.
+    """
+    match = re.search(r"(?<!\\)#", trailer)
+    if not match:
+        return None
+    found = DIRECTIVE.match(trailer[match.end():])
+    return found.group(1).lower() if found else None
+
+
+def split_streams(lines: list[str]) -> list[list[tuple[str, int]]]:
+    """Group results into streams, starting a new one when numbering restarts.
+
+    TAP reports a skip as `ok N # skip reason`, so counting `ok` lines alone
+    overstates the passes. Classify those separately. A `# TODO` result is
+    neither a pass nor a failure under TAP, whichever way it went.
+    """
+    streams: list[list[tuple[str, int]]] = []
+    current: list[tuple[str, int]] = []
+    previous = 0
+    for line in lines:
+        match = RESULT.match(line)
+        if not match:
+            continue
+        status, number, trailer = match.group(1), int(match.group(2)), match.group(3)
+        kind = directive(trailer)
+        if kind == "todo":
+            status = "todo"
+        elif kind == "skip" and status == "ok":
+            status = "skip"
+        if number <= previous and current:
+            streams.append(current)
+            current = []
+        current.append((status, number))
+        previous = number
+    if current:
+        streams.append(current)
+    return streams
+
+
+def main() -> int:
+    if len(sys.argv) > 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    if len(sys.argv) == 2:
+        with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    else:
+        lines = sys.stdin.read().splitlines()
+
+    # Only an unindented plan is the file's own; indented plans are subtests.
+    plans = [int(m.group(1)) for m in (PLAN.match(line) for line in lines) if m]
+    streams = split_streams(lines)
+
+    if not streams:
+        if plans and plans[0] == 0:
+            print("plan: 1..0 (file-level skip)")
+            print("report: 0 reached")
+            return 0
+        print("no TAP results found")
+        return 1
+
+    def tally(stream: list[tuple[str, int]]) -> tuple[int, int, int, int]:
+        passed = sum(1 for status, _ in stream if status == "ok")
+        skipped = sum(1 for status, _ in stream if status == "skip")
+        todo = sum(1 for status, _ in stream if status == "todo")
+        return passed, skipped, todo, len(stream) - passed - skipped - todo
+
+    for index, stream in enumerate(streams):
+        passed, skipped, todo, failed = tally(stream)
+        label = "authoritative" if index == 0 else "panic echo, ignore"
+        skips = f", {skipped} skip" if skipped else ""
+        skips += f", {todo} todo" if todo else ""
+        print(
+            f"stream {index + 1}: {len(stream)} checks, {passed} ok{skips}, "
+            f"{failed} not ok  ({label})"
+        )
+
+    first = streams[0]
+    passed, skipped, todo, failed = tally(first)
+    parts = [f"{passed} pass"]
+    if skipped:
+        parts.append(f"{skipped} skip")
+    if todo:
+        parts.append(f"{todo} todo")
+    if failed:
+        parts.append(f"{failed} fail")
+    verdict = "; ".join(parts)
+    print()
+    if plans:
+        print(f"plan: 1..{plans[0]}")
+        if len(first) < plans[0]:
+            print(f"report: {len(first)} of {plans[0]} reached; {verdict}")
+        else:
+            print(f"report: {verdict}")
+    else:
+        print("plan: none emitted (the file aborts before done_testing)")
+        print(f"report: {len(first)} reached; {verdict}")
+    if skipped:
+        print(
+            f"note: {skipped} assertions are TAP skips, so the runner can exit zero "
+            "while the file still does not pass in full"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

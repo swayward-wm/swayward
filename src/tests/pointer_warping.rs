@@ -1,6 +1,5 @@
-use niri_config::{Action, Config, WorkspaceReference};
-use smithay::backend::input::InputTime;
 use smithay::utils::Point;
+use swayward_config::{Action, Config, WorkspaceReference};
 
 use super::*;
 
@@ -26,7 +25,7 @@ workspace "two" {
 }
 
 fn pointer_location(f: &mut Fixture) -> Point<f64, smithay::utils::Logical> {
-    f.niri().seat.get_pointer().unwrap().current_location()
+    f.swayward().seat.get_pointer().unwrap().current_location()
 }
 
 #[test]
@@ -37,18 +36,17 @@ fn focus_workspace_on_other_output_keeps_pointer_already_there() {
     f.niri_state().move_cursor(Point::from((2000., 10.)));
 
     let out = f.niri_output(1);
-    assert_eq!(f.niri_state().niri.layout.active_output(), Some(&out));
+    assert_eq!(f.niri_state().swayward.layout.active_output(), Some(&out));
 
     f.niri_state().do_action(
-        Action::FocusWorkspace(WorkspaceReference::Name("two".into()), false),
+        Action::FocusWorkspace(WorkspaceReference::Name("two".into())),
         false,
-        InputTime::now(),
     );
 
     assert_eq!(pointer_location(&mut f), Point::from((2000., 10.)));
 
     let out = f.niri_output(2);
-    assert_eq!(f.niri_state().niri.layout.active_output(), Some(&out));
+    assert_eq!(f.niri_state().swayward.layout.active_output(), Some(&out));
 }
 
 #[test]
@@ -56,8 +54,7 @@ fn focus_monitor_moves_pointer_to_other_output() {
     let mut f = set_up();
     f.niri_state().move_cursor(Point::from((100., 10.)));
 
-    f.niri_state()
-        .do_action(Action::FocusMonitorRight, false, InputTime::now());
+    f.niri_state().do_action(Action::FocusMonitorRight, false);
 
     assert_eq!(pointer_location(&mut f), Point::from((2880., 540.)));
 }
