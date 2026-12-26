@@ -508,7 +508,25 @@ where
                     return;
                 };
 
-                state.apply_output_config(new_config.into_values().collect());
+                // Preserve all output configurations in case another is connected later
+                let mut applied = g_state.current_config.clone();
+                for (output, configured) in new_config {
+                    let existing_idx = g_state
+                        .current_state
+                        .get(&output)
+                        .and_then(|current| {
+                            let name = OutputName::from_ipc_output(current);
+                            applied.0.iter().position(|o| name.matches(&o.name))
+                        })
+                        .or_else(|| applied.0.iter().position(|o| o.name == configured.name));
+                    if let Some(idx) = existing_idx {
+                        applied.0[idx] = configured;
+                    } else {
+                        applied.0.push(configured);
+                    }
+                }
+
+                state.apply_output_config(applied);
                 // FIXME: verify that it had been applied successfully (which may be difficult).
                 conf.succeeded();
             }

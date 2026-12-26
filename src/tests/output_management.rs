@@ -1,4 +1,5 @@
 use wayland_client::protocol::wl_output::Transform;
+use swayward_config::Config;
 
 use super::client::{ClientId, OutputConfigurationResult};
 use super::Fixture;
@@ -23,6 +24,17 @@ fn output_manager_fixture() -> (
     let serial = *state.output_manager_serials.last().unwrap();
     let head = state.output_heads[0].proxy.clone();
     (fixture, client, manager, serial, head)
+}
+
+fn output_head(f: &mut Fixture, client: ClientId, name: &str) -> ZwlrOutputHeadV1 {
+    f.client(client)
+        .state
+        .output_heads
+        .iter()
+        .find(|head| head.name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("missing output head {name}"))
+        .proxy
+        .clone()
 }
 
 #[test]
@@ -229,4 +241,74 @@ fn apply_uses_the_persistent_output_config_path() {
         smithay_output.current_transform(),
         smithay::utils::Transform::_90
     );
+}
+
+#[test]
+fn reconnecting_an_output_restores_its_configured_layout() {
+    let config = Config::parse_mem(
+        r#"
+        output "headless-1" {
+            layout {
+                smart-gaps "inverse-outer"
+                outer-gaps { left 950; right 950; top 20; bottom 20; }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (1920, 1080));
+    f.add_output(2, (1920, 1080));
+    f.niri_state().refresh_ipc_outputs();
+    let client = f.add_client();
+    f.roundtrip(client);
+
+    // Disconnect headless-1, as a monitor hot-unplug would.
+    let output = f
+        .swayward()
+        .global_space
+        .outputs()
+        .find(|output| output.name() == "headless-1")
+        .unwrap()
+        .clone();
+    f.swayward().remove_output(&output);
+    f.niri_state()
+        .backend
+        .headless()
+        .retain_ipc_outputs(&["headless-2".to_owned()]);
+    f.swayward().ipc_outputs_changed = true;
+    f.niri_state().refresh_ipc_outputs();
+    f.roundtrip(client);
+
+    // Apply a configuration for the remaining head only.
+    let qh = f.client(client).qh.clone();
+    let head2 = output_head(&mut f, client, "headless-2");
+    let serial = *f
+        .client(client)
+        .state
+        .output_manager_serials
+        .last()
+        .unwrap();
+    let manager = f.client(client).state.output_manager.clone().unwrap();
+    let config = manager.create_configuration(serial, &qh, ());
+    config.enable_head(&head2, &qh, ());
+    config.apply();
+    f.roundtrip(client);
+    assert_eq!(
+        f.client(client).state.output_configuration_results,
+        [OutputConfigurationResult::Succeeded]
+    );
+
+    // Reconnect headless-1. Its monitor must use the preserved layout config.
+    f.add_output(1, (1920, 1080));
+    f.niri_state().refresh_ipc_outputs();
+    let output = f
+        .swayward()
+        .global_space
+        .outputs()
+        .find(|output| output.name() == "headless-1")
+        .unwrap()
+        .clone();
+    let monitor = f.swayward().layout.monitor_for_output(&output).unwrap();
+    assert!(monitor.layout_config().is_some());
 }
