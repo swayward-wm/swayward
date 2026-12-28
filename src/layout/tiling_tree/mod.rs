@@ -428,9 +428,8 @@ struct ResizeAxis {
     horizontal: bool,
     first: NodeId,
     second: NodeId,
-    initial_first: f64,
-    initial_second: f64,
-    axis_size: f64,
+    /// Extent of `first` in px when the drag began.
+    initial_extent: f64,
     sign: f64,
 }
 

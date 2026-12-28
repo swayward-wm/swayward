@@ -135,6 +135,39 @@ fn interactive_resize_uses_the_adjacent_sibling_boundary() {
 }
 
 #[test]
+fn interactive_resize_keeps_the_sane_minimum_on_each_axis() {
+    // [1 | [2 / 3]]: window 2's bottom-left corner moves both boundaries, and each axis
+    // refuses a step below 100x60 without holding up the other
+    // (`container_resize_tiled`, sway/commands/resize.c:113-120, 141-148).
+    let mut t = tree((1000., 800.), 0.);
+    let first = t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);
+    let second = t.add_tile(tile(2, t.view_size()), InsertTarget::Focused);
+    t.split(second, Layout::SplitV);
+    let third = t.add_tile(tile(3, t.view_size()), InsertTarget::Focused);
+    let sizes = |t: &TilingTree<TestWindow>| {
+        (
+            [first, second].map(|id| t.geometry(id).unwrap().size.w),
+            [second, third].map(|id| t.geometry(id).unwrap().size.h),
+        )
+    };
+
+    assert!(t.interactive_resize_begin(2, crate::utils::ResizeEdge::BOTTOM_LEFT));
+    assert!(t.interactive_resize_update(&2, Point::from((-400., 340.))));
+    assert_eq!(sizes(&t), ([100., 900.], [740., 60.]));
+
+    assert!(t.interactive_resize_update(&2, Point::from((-401., 0.))));
+    assert_eq!(sizes(&t), ([100., 900.], [400., 400.]));
+
+    // A refused step reports the resize as still ongoing, or the grab would end.
+    assert!(t.interactive_resize_update(&2, Point::from((-10000., -341.))));
+    assert_eq!(sizes(&t), ([100., 900.], [400., 400.]));
+
+    assert!(t.interactive_resize_update(&2, Point::from((400., -340.))));
+    assert_eq!(sizes(&t), ([900., 100.], [60., 740.]));
+    t.check_invariants();
+}
+
+#[test]
 fn corner_interactive_resize_moves_both_boundaries() {
     // [1 | [2 / 3]]: window 2's bottom-left corner borders 1 horizontally and
     // 3 vertically, so a diagonal drag moves both, as sway does.

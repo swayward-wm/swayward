@@ -148,6 +148,68 @@ fn dragging_a_shared_border_resizes_both_neighbours() {
 }
 
 #[test]
+fn dragging_a_shared_border_stops_at_the_minimum_width() {
+    // Sway refuses a drag step that takes either neighbour below MIN_SANE_W, 100px
+    // (`container_resize_tiled`, sway/commands/resize.c:113-120), and keeps the drag
+    // going (`handle_pointer_motion`, sway/input/seatop_resize_tiling.c:76-110).
+    for (direction, clamped) in [(-1., [100., 300.]), (1., [300., 100.])] {
+        let mut s = setup(true);
+        let (w, h) = (u32::from(OUTPUT.0), u32::from(OUTPUT.1));
+        s.pointer.motion_absolute(1, 198, h / 2, w, h);
+        s.pointer.frame();
+        s.f.roundtrip(s.id);
+        s.pointer.button(2, BTN_LEFT, ButtonState::Pressed);
+        s.pointer.frame();
+        s.f.roundtrip(s.id);
+
+        // One pixel at a time, almost to the output edge.
+        for _ in 0..195 {
+            s.pointer.motion(3, direction, 0.);
+            s.pointer.frame();
+            s.f.roundtrip(s.id);
+        }
+        settle(&mut s.f, s.id, &s.surfaces);
+        assert_eq!(tile_widths(&mut s.f), clamped);
+
+        // The button is still held, so moving back resizes again.
+        s.pointer.motion(4, -direction * 145., 0.);
+        s.pointer.frame();
+        s.f.double_roundtrip(s.id);
+        settle(&mut s.f, s.id, &s.surfaces);
+        assert_eq!(
+            tile_widths(&mut s.f),
+            [200. + direction * 50., 200. - direction * 50.]
+        );
+    }
+}
+
+#[test]
+fn dragging_a_floating_border_stops_at_the_floating_minimum() {
+    // Sway's default floating minimum is 75x50 (`floating_calculate_constraints`,
+    // sway/tree/container.c:793-829), and a drag adds the borders to it
+    // (sway/input/seatop_resize_floating.c:65-84).
+    let mut s = setup(true);
+    assert!(crate::command::execute(s.f.niri_state(), "floating enable")[0].success);
+    assert!(crate::command::execute(s.f.niri_state(), "border pixel 4")[0].success);
+    s.f.double_roundtrip(s.id);
+    settle(&mut s.f, s.id, &s.surfaces);
+    let floating = |f: &mut Fixture| {
+        let ws = f.swayward().layout.active_workspace().unwrap();
+        let (tile, pos, _) = ws
+            .tiles_with_render_positions()
+            .find(|(tile, _, _)| ws.is_floating(&tile.window().window))
+            .unwrap();
+        (pos.x, tile.tile_size().w)
+    };
+    let (x, width) = floating(&mut s.f);
+    assert_eq!(width, 108.);
+
+    drag(&mut s, (x + width) as u32 - 2, -390);
+
+    assert_eq!(floating(&mut s.f), (x, 75. + 2. * 4.));
+}
+
+#[test]
 fn an_outer_border_is_not_a_resize_handle() {
     let mut s = setup(true);
 

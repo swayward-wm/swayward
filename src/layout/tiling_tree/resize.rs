@@ -324,7 +324,7 @@ impl<W: LayoutElement> TilingTree<W> {
         };
         let before = edge.intersects(ResizeEdge::LEFT | ResizeEdge::TOP);
         let ipc_nodes = self.resize_boxes(&self.compute_geometry());
-        let Some((first, second, _, _, axis_size, _)) =
+        let Some((first, second, axis_size, _)) =
             self.resize_boundary(&ipc_nodes, id, layout, before)
         else {
             return false;
@@ -335,16 +335,7 @@ impl<W: LayoutElement> TilingTree<W> {
         // children's summed boxes. Under fullscreen that sum includes the
         // fullscreen child's output-sized box and exceeds the parent extent.
         let axis_size = self
-            .nodes
-            .get(&first)
-            .and_then(|node| node.parent)
-            .and_then(|parent| match &self.nodes.get(&parent)?.value {
-                TreeNode::Split { children, .. } => children
-                    .iter()
-                    .map(|child| ipc_nodes.get(child).map(|rect| axis_extent(layout, rect)))
-                    .sum::<Option<f64>>(),
-                TreeNode::Leaf { .. } => None,
-            })
+            .siblings_extent(&ipc_nodes, first, layout)
             .unwrap_or(axis_size);
         let delta = match change {
             SizeChange::AdjustFixed(value) => f64::from(value) / axis_size.max(1.),
@@ -486,7 +477,7 @@ impl<W: LayoutElement> TilingTree<W> {
         // as sway's seatop_begin_resize_tiling does
         // (`sway/input/seatop_resize_tiling.c:106-127`). An axis with no
         // boundary in that direction is skipped, not fatal.
-        let ipc_nodes = self.compute_geometry().ipc_nodes;
+        let ipc_nodes = self.resize_boxes(&self.compute_geometry());
         let axes: Vec<_> = [
             (true, edges.intersection(ResizeEdge::LEFT_RIGHT)),
             (false, edges.intersection(ResizeEdge::TOP_BOTTOM)),
@@ -500,15 +491,13 @@ impl<W: LayoutElement> TilingTree<W> {
                 Layout::SplitV
             };
             let toward_before = edge.intersects(ResizeEdge::LEFT | ResizeEdge::TOP);
-            let (first, second, initial_first, initial_second, axis_size, sign) =
+            let (first, second, _, sign) =
                 self.resize_boundary(&ipc_nodes, id, layout, toward_before)?;
             Some(ResizeAxis {
                 horizontal,
                 first,
                 second,
-                initial_first,
-                initial_second,
-                axis_size,
+                initial_extent: axis_extent(layout, ipc_nodes.get(&first)?),
                 sign,
             })
         })
@@ -536,29 +525,64 @@ impl<W: LayoutElement> TilingTree<W> {
         if &resize.window != window {
             return false;
         }
-        let axes = resize.axes.clone();
-        let mut changed = false;
-        for axis in axes {
+        for axis in resize.axes.clone() {
             let moved = if axis.horizontal { delta.x } else { delta.y };
-            let amount = moved * axis.sign / axis.axis_size.max(1.);
-            let Some((current_first, current_second)) =
-                self.sibling_percents(axis.first, axis.second)
-            else {
-                continue;
-            };
-            let target_first = axis.initial_first + amount;
-            let target_second = axis.initial_second - amount;
             // Each axis stops at its own limit without holding up the other.
-            if target_first <= 0. || target_second <= 0. {
-                continue;
-            }
-            let change = target_first - current_first;
-            if self.resize_adjacent_inner(axis.first, axis.second, change) {
-                debug_assert!((current_second - change - target_second).abs() <= 1e-6);
-                changed = true;
-            }
+            self.drag_boundary(axis, moved);
         }
-        changed
+        // A step refused at a limit leaves the drag going: false would end the grab.
+        true
+    }
+
+    /// One axis of sway's tiling resize motion (`handle_pointer_motion`,
+    /// sway/input/seatop_resize_tiling.c:76-110): moves the boundary to where the pointer
+    /// puts it, unless that takes either neighbour below its sane minimum.
+    fn drag_boundary(&mut self, axis: ResizeAxis, moved: f64) {
+        let ResizeAxis { first, second, .. } = axis;
+        if self.never_arranged_in_parent(first) {
+            return;
+        }
+        let layout = if axis.horizontal {
+            Layout::SplitH
+        } else {
+            Layout::SplitV
+        };
+        let old = self.compute_geometry();
+        let boxes = self.resize_boxes(&old);
+        let Some(current) = boxes.get(&first).map(|rect| axis_extent(layout, rect)) else {
+            return;
+        };
+        let amount = (axis.initial_extent + (moved * axis.sign).trunc() - current).trunc();
+        if amount == 0. || !fits_min_sane(&boxes, layout, [(first, amount), (second, -amount)]) {
+            return;
+        }
+        let Some(available) = self.siblings_extent(&boxes, first, layout) else {
+            return;
+        };
+        let snapped = self.snap_shares_to_pixels(&boxes, first);
+        if self.resize_adjacent_inner(first, second, amount / available.max(1.)) {
+            self.arrange_after_resize(&old, first);
+        } else if let Some((parent, percents)) = snapped {
+            self.restore_shares(parent, percents);
+        }
+    }
+
+    /// The summed extent of `child` and its siblings, sway's `child_total_width` or
+    /// `child_total_height`.
+    fn siblings_extent(
+        &self,
+        boxes: &HashMap<NodeId, Rectangle<f64, Logical>>,
+        child: NodeId,
+        layout: Layout,
+    ) -> Option<f64> {
+        let parent = self.nodes.get(&child)?.parent?;
+        let TreeNode::Split { children, .. } = &self.nodes.get(&parent)?.value else {
+            return None;
+        };
+        children
+            .iter()
+            .map(|child| boxes.get(child).map(|rect| axis_extent(layout, rect)))
+            .sum()
     }
 
     pub fn interactive_resize_end(&mut self, window: Option<&W::Id>) {
@@ -890,7 +914,7 @@ impl<W: LayoutElement> TilingTree<W> {
         id: NodeId,
         layout: Layout,
         toward_before: bool,
-    ) -> Option<(NodeId, NodeId, f64, f64, f64, f64)> {
+    ) -> Option<(NodeId, NodeId, f64, f64)> {
         let mut branch = id;
         let mut parent = self.nodes.get(&id)?.parent;
         while let Some(parent_id) = parent {
@@ -898,7 +922,6 @@ impl<W: LayoutElement> TilingTree<W> {
             let TreeNode::Split {
                 layout: parent_layout,
                 children,
-                percents,
                 ..
             } = &node.value
             else {
@@ -923,19 +946,8 @@ impl<W: LayoutElement> TilingTree<W> {
                         };
                         extent - self.gaps * children.len().saturating_sub(1) as f64
                     })?;
-                    let first = branch;
-                    let second = neighbor;
-                    let first_index = children.iter().position(|child| *child == first)?;
-                    let second_index = children.iter().position(|child| *child == second)?;
                     let drag_sign = if toward_before { -1. } else { 1. };
-                    return Some((
-                        first,
-                        second,
-                        *percents.get(first_index)?,
-                        *percents.get(second_index)?,
-                        axis_size,
-                        drag_sign,
-                    ));
+                    return Some((branch, neighbor, axis_size, drag_sign));
                 }
             }
             branch = parent_id;
