@@ -567,7 +567,7 @@ pub struct InteractiveResizeData {
     pub(self) edges: ResizeEdge,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigureIntent {
     /// A configure is not needed (no changes to server pending state).
     NotNeeded,

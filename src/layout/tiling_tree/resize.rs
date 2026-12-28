@@ -10,8 +10,9 @@ impl<W: LayoutElement> TilingTree<W> {
         if !self.adjacent_fits_min_sane(&boxes, first, second, delta) {
             return false;
         }
+        let shares = self.shares();
         let snapped = self.snap_shares_to_pixels(&boxes, first);
-        let changed = self.resize_adjacent_inner(first, second, delta);
+        let changed = self.resize_adjacent_inner(first, second, delta, shares);
         if !changed {
             if let Some((parent, percents)) = snapped {
                 self.restore_shares(parent, percents);
@@ -204,7 +205,14 @@ impl<W: LayoutElement> TilingTree<W> {
         }
     }
 
-    fn resize_adjacent_inner(&mut self, first: NodeId, second: NodeId, delta: f64) -> bool {
+    /// `shares` are the ones from before the resize, for [`Self::request_resized_window_sizes`].
+    fn resize_adjacent_inner(
+        &mut self,
+        first: NodeId,
+        second: NodeId,
+        delta: f64,
+        shares: geometry::Shares,
+    ) -> bool {
         if !delta.is_finite() {
             return false;
         }
@@ -248,7 +256,7 @@ impl<W: LayoutElement> TilingTree<W> {
         if let Some(percent) = percents.get_mut(second_index) {
             *percent = second_percent;
         }
-        self.request_window_sizes();
+        self.request_resized_window_sizes(shares);
         true
     }
 
@@ -559,8 +567,9 @@ impl<W: LayoutElement> TilingTree<W> {
         let Some(available) = self.siblings_extent(&boxes, first, layout) else {
             return;
         };
+        let shares = self.shares();
         let snapped = self.snap_shares_to_pixels(&boxes, first);
-        if self.resize_adjacent_inner(first, second, amount / available.max(1.)) {
+        if self.resize_adjacent_inner(first, second, amount / available.max(1.), shares) {
             self.arrange_after_resize(&old, first);
         } else if let Some((parent, percents)) = snapped {
             self.restore_shares(parent, percents);
@@ -830,6 +839,7 @@ impl<W: LayoutElement> TilingTree<W> {
         if check_min_sane && !fits_min_sane(&boxes, *layout, changes) {
             return false;
         }
+        let shares = self.shares();
         let snapped = self.snap_shares_to_pixels(&boxes, target);
         let Some(Node {
             value: TreeNode::Split { percents, .. },
@@ -862,7 +872,7 @@ impl<W: LayoutElement> TilingTree<W> {
         }
         self.arrange_after_resize(&old, target);
         self.interactive_resize = None;
-        self.request_window_sizes();
+        self.request_resized_window_sizes(shares);
         true
     }
 

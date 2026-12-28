@@ -1251,15 +1251,29 @@ impl<W: LayoutElement> Tile<W> {
         }
     }
 
+    fn content_size_for_tile_size(&self, size: Size<f64, Logical>) -> Size<f64, Logical> {
+        let (left, right, top, bottom) = self.decoration_insets();
+        Size::from((
+            f64::max(1., size.w - left - right),
+            f64::max(1., size.h - top - bottom),
+        ))
+    }
+
+    /// Bounds a tiled window by a container other than the one its size was requested for,
+    /// while that size is still on its way.
+    pub(super) fn update_tiled_slot(&mut self, tile_size: Size<f64, Logical>) {
+        if self.tiled_content_size.is_some() {
+            self.tiled_content_size = Some(self.content_size_for_tile_size(tile_size));
+        }
+    }
+
     pub fn request_tile_size(
         &mut self,
-        mut size: Size<f64, Logical>,
+        size: Size<f64, Logical>,
         animate: bool,
         transaction: Option<Transaction>,
     ) {
-        let (left, right, top, bottom) = self.decoration_insets();
-        size.w = f64::max(1., size.w - left - right);
-        size.h = f64::max(1., size.h - top - bottom);
+        let size = self.content_size_for_tile_size(size);
         self.tiled_content_size = Some(size);
         self.floating_content = None;
 

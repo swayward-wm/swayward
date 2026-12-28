@@ -423,6 +423,28 @@ struct InteractiveResize<I> {
     data: InteractiveResizeData,
 }
 
+/// How long a held resize waits for its clients, the same as a [`Transaction`] does.
+const HELD_RESIZE_LIMIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// A resize whose new sizes the clients have not all committed yet.
+///
+/// The compositor knows the new origins at once, but the new sizes only arrive with each
+/// client's commit. Drawing them as they come tears a shared border apart, so the old geometry
+/// stays on screen until the transaction completes, as sway keeps drawing a container's
+/// `current` state until its transaction applies (sway/desktop/transaction.c).
+#[derive(Debug)]
+struct HeldResize {
+    /// The shares on screen, which the committed sizes match.
+    shown: geometry::Shares,
+    /// The shares the clients were asked for. A drag may have moved on since.
+    requested: geometry::Shares,
+    blocker: TransactionBlocker,
+    /// Whether the configures are out. Until then a further resize amends this one.
+    configured: bool,
+    /// When `shown` fell behind. A client that never answers holds it for [`HELD_RESIZE_LIMIT`].
+    since: std::time::Duration,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ResizeAxis {
     horizontal: bool,
@@ -636,6 +658,7 @@ pub struct TilingTree<W: LayoutElement> {
     /// same `arrange_workspace` resets (sway/tree/arrange.c:310-316).
     arrange_epoch: u64,
     interactive_resize: Option<InteractiveResize<W::Id>>,
+    held_resize: Option<HeldResize>,
     tab_indicators: HashMap<NodeId, TabIndicator>,
     titlebars: super::titlebar::TitlebarRenderer,
     tab_active: HashMap<NodeId, NodeId>,

@@ -12,7 +12,7 @@ impl<W: LayoutElement> TilingTree<W> {
     pub fn active_window_visual_rectangle(&self) -> Option<Rectangle<f64, Logical>> {
         let id = self.focus?;
         let tile = self.tile(id)?;
-        let mut rect = self.geometry(id)?;
+        let mut rect = self.shown_geometry().leaf_boxes.remove(&id)?;
         rect.loc += tile.window_loc();
         rect.size = tile.window_size();
         Rectangle::from_size(self.view_size).intersection(rect)
@@ -24,7 +24,7 @@ impl<W: LayoutElement> TilingTree<W> {
         let id = self.node_for_window(window)?;
         let tile = self.tile(id)?;
         let mut target = Rectangle::from_size(output_box_size(self.view_size));
-        target.loc -= self.geometry(id)?.loc;
+        target.loc -= self.shown_geometry().leaf_boxes.remove(&id)?.loc;
         target.loc -= tile.window_loc();
         Some(target)
     }
@@ -60,7 +60,7 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub fn update_render_elements(&mut self, is_active: bool, layer: RenderLayer) {
-        let geometries = self.compute_geometry();
+        let geometries = self.shown_geometry();
         let visible = self.visible_leaves();
         let visually_focused: HashSet<NodeId> = self
             .nodes
@@ -109,7 +109,7 @@ impl<W: LayoutElement> TilingTree<W> {
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {
-        let geometries = self.compute_geometry();
+        let geometries = self.shown_geometry();
         let visible = self.visible_leaves();
         self.tile_render_positions(geometries.leaf_boxes, visible)
     }
@@ -137,7 +137,7 @@ impl<W: LayoutElement> TilingTree<W> {
         &mut self,
         round: bool,
     ) -> impl Iterator<Item = (&mut Tile<W>, Point<f64, Logical>)> {
-        let geometries = self.compute_geometry();
+        let geometries = self.shown_geometry();
         let scale = self.scale;
         self.nodes.iter_mut().filter_map(move |(id, node)| {
             let TreeNode::Leaf { tile } = &mut node.value else {
@@ -195,7 +195,7 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
-        let geometries = self.compute_geometry();
+        let geometries = self.shown_geometry();
         let titlebar = geometries
             .titlebars
             .iter()
@@ -247,7 +247,9 @@ impl<W: LayoutElement> TilingTree<W> {
             return;
         };
         let Some(pos) = self
-            .geometry(id)
+            .shown_geometry()
+            .leaf_boxes
+            .remove(&id)
             .and_then(|rect| self.tile(id).map(|tile| rect.loc + tile.render_offset()))
         else {
             return;
@@ -305,7 +307,7 @@ impl<W: LayoutElement> TilingTree<W> {
                 push(element.into())
             });
         }
-        let geometries = self.compute_geometry();
+        let geometries = self.shown_geometry();
         self.titlebars.retain(geometries.titlebars.keys().copied());
         // Collected front to back in DECORATION_LAYERS order; see its comment for
         // why the uncovered top border must come before titlebars.
@@ -456,7 +458,18 @@ impl<W: LayoutElement> TilingTree<W> {
             .map(|resize| (resize.window.clone(), resize.data));
         let individual =
             self.options.disable_transactions || self.options.disable_resize_throttling;
-        let shared_intent = self.shared_configure_intent(individual);
+        self.settle_resize();
+        let visible = self.visible_leaves();
+        let mut shared_intent = self.shared_configure_intent(individual, &visible);
+        if let Some(held) = &mut self.held_resize {
+            if !held.configured && shared_intent != ConfigureIntent::Throttled {
+                held.configured = true;
+                // Even with no size to change, this makes the windows let go of the transaction.
+                if shared_intent == ConfigureIntent::NotNeeded {
+                    shared_intent = ConfigureIntent::CanSend;
+                }
+            }
+        }
         let working_area = self.working_area();
         for (id, node) in &mut self.nodes {
             let TreeNode::Leaf { tile } = &mut node.value else {
@@ -481,7 +494,8 @@ impl<W: LayoutElement> TilingTree<W> {
                 self.gaps,
                 window.rules(),
             ));
-            let intent = if individual {
+            // A hidden window is not part of the transaction, so it goes at its own pace.
+            let intent = if individual || !visible.contains(id) {
                 window.configure_intent()
             } else {
                 shared_intent
@@ -494,23 +508,28 @@ impl<W: LayoutElement> TilingTree<W> {
             }
             window.refresh();
         }
+        self.settle_resize();
     }
 
-    fn shared_configure_intent(&self, individual: bool) -> ConfigureIntent {
+    fn shared_configure_intent(
+        &self,
+        individual: bool,
+        visible: &HashSet<NodeId>,
+    ) -> ConfigureIntent {
         if individual {
             return ConfigureIntent::CanSend;
         }
-        self.tiles()
-            .fold(ConfigureIntent::NotNeeded, |intent, tile| {
-                match (intent, tile.window().configure_intent()) {
-                    (_, ConfigureIntent::ShouldSend) => ConfigureIntent::ShouldSend,
-                    (ConfigureIntent::NotNeeded, next) => next,
-                    (ConfigureIntent::CanSend, ConfigureIntent::Throttled) => {
-                        ConfigureIntent::Throttled
-                    }
-                    (intent, _) => intent,
+        visible.iter().filter_map(|id| self.tile(*id)).fold(
+            ConfigureIntent::NotNeeded,
+            |intent, tile| match (intent, tile.window().configure_intent()) {
+                (_, ConfigureIntent::ShouldSend) => ConfigureIntent::ShouldSend,
+                (ConfigureIntent::NotNeeded, next) => next,
+                (ConfigureIntent::CanSend, ConfigureIntent::Throttled) => {
+                    ConfigureIntent::Throttled
                 }
-            })
+                (intent, _) => intent,
+            },
+        )
     }
 
     fn first_tile_in(&self, id: NodeId) -> Option<&Tile<W>> {

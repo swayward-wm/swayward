@@ -85,6 +85,7 @@ impl<W: LayoutElement> TilingTree<W> {
             fullscreen_pending_box: None,
             arrange_epoch: 0,
             interactive_resize: None,
+            held_resize: None,
             tab_indicators: HashMap::new(),
             titlebars: Default::default(),
             tab_active: HashMap::new(),
@@ -430,6 +431,7 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub fn advance_animations(&mut self) {
+        self.settle_resize();
         for tile in self.tiles_mut() {
             tile.advance_animations();
         }
@@ -443,7 +445,9 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub fn are_animations_ongoing(&self) -> bool {
-        self.tiles().any(Tile::are_animations_ongoing)
+        // Keep redrawing so that a held resize times out.
+        self.held_resize.is_some()
+            || self.tiles().any(Tile::are_animations_ongoing)
             || self
                 .tab_indicators
                 .values()

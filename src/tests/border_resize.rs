@@ -305,6 +305,16 @@ fn right_width(f: &mut Fixture) -> f64 {
         .unwrap()
 }
 
+/// Where C is drawn.
+fn right_x(f: &mut Fixture) -> f64 {
+    use crate::layout::LayoutElement as _;
+    let ws = f.swayward().layout.active_workspace().unwrap();
+    ws.tiles_with_render_positions()
+        .find(|(tile, _, _)| tile.window().title() == "C")
+        .map(|(_, pos, _)| pos.x)
+        .unwrap()
+}
+
 #[test]
 fn every_tab_resizes_from_the_border_it_shares_with_a_neighbour() {
     // The first tab once found its tab siblings as a "neighbour" across its
@@ -578,4 +588,188 @@ fn resizing_with_a_command_does_not_slide_the_tiles() {
             assert_eq!(edges, expected, "{command}: {ms} ms into the resize");
         }
     }
+}
+
+/// Every shared border must be drawn at one place: no gap, no overlap.
+#[track_caller]
+fn assert_lockstep(f: &mut Fixture, when: &str) {
+    let edges = rendered_edges(f);
+    let [a, b, c] = edges;
+    assert_eq!(a.0, 0., "{when}: {edges:?}");
+    assert_eq!(a.1, b.0, "A and B come apart {when}: {edges:?}");
+    assert_eq!(b.1, c.0, "B and C come apart {when}: {edges:?}");
+    assert_eq!(c.1, 600., "{when}: {edges:?}");
+}
+
+fn press_border(f: &mut Fixture, id: ClientId, pointer: &ZwlrVirtualPointerV1, x: u32) {
+    pointer.motion_absolute(1, x, 100, 600, 200);
+    pointer.frame();
+    f.roundtrip(id);
+    pointer.button(2, BTN_LEFT, ButtonState::Pressed);
+    pointer.frame();
+    f.roundtrip(id);
+}
+
+fn drag_step(f: &mut Fixture, id: ClientId, pointer: &ZwlrVirtualPointerV1, dx: f64) {
+    pointer.motion(3, dx, 0.);
+    pointer.frame();
+    f.double_roundtrip(id);
+}
+
+#[test]
+fn a_dragged_border_moves_in_lockstep_while_clients_catch_up() {
+    // Issue #69: the tiles took their new origins at once but their new sizes only as each
+    // client committed, so every step of a drag opened a gap as wide as the pointer had moved
+    // since. Both sides of the border have to move in the same frame.
+    for (x, dx, expected) in [
+        (201, -15., [(0., 140.), (140., 400.), (400., 600.)]),
+        (201, 15., [(0., 260.), (260., 400.), (400., 600.)]),
+        (398, -15., [(0., 200.), (200., 340.), (340., 600.)]),
+        (398, 15., [(0., 200.), (200., 460.), (460., 600.)]),
+    ] {
+        for reverse in [false, true] {
+            let (mut f, id, pointer, mut surfaces) = animated_columns();
+            if reverse {
+                surfaces.reverse();
+            }
+            press_border(&mut f, id, &pointer, x);
+            for step in 0..2 {
+                let when = |what: &str| format!("{what}, x {x} dx {dx} step {step}");
+                drag_step(&mut f, id, &pointer, dx);
+                assert_lockstep(&mut f, &when("before any commit"));
+                for (i, surface) in surfaces.iter().enumerate() {
+                    commit_configured(&mut f, id, surface);
+                    assert_lockstep(&mut f, &when(&format!("after commit {i}")));
+                    if i == 1 {
+                        // The pointer does not wait for the clients.
+                        drag_step(&mut f, id, &pointer, dx);
+                        assert_lockstep(&mut f, &when("after moving on"));
+                    }
+                }
+            }
+            // Releasing sends a configure of its own, without the `resizing` state.
+            pointer.button(4, BTN_LEFT, ButtonState::Released);
+            pointer.frame();
+            f.double_roundtrip(id);
+            assert_lockstep(&mut f, "after the release");
+            for _ in 0..3 {
+                for surface in &surfaces {
+                    commit_configured(&mut f, id, surface);
+                    assert_lockstep(&mut f, "while settling");
+                }
+            }
+            assert_eq!(rendered_edges(&mut f), expected, "x {x} dx {dx}");
+        }
+    }
+}
+
+#[test]
+fn a_command_resize_moves_in_lockstep_while_clients_catch_up() {
+    let (mut f, id, _pointer, surfaces) = animated_columns();
+    assert!(crate::command::execute(f.niri_state(), "focus left")[0].success);
+    assert!(crate::command::execute(f.niri_state(), "resize grow width 50 px")[0].success);
+    f.double_roundtrip(id);
+    assert_lockstep(&mut f, "before any commit");
+    for surface in &surfaces {
+        commit_configured(&mut f, id, surface);
+        assert_lockstep(&mut f, "between commits");
+    }
+    assert_eq!(
+        rendered_edges(&mut f),
+        [(0., 175.), (175., 425.), (425., 600.)]
+    );
+}
+
+#[test]
+fn a_client_that_never_answers_does_not_hold_the_border() {
+    let (mut f, id, pointer, _surfaces) = animated_columns();
+    press_border(&mut f, id, &pointer, 201);
+    drag_step(&mut f, id, &pointer, -50.);
+    assert_lockstep(&mut f, "before any commit");
+    assert_eq!(rendered_edges(&mut f)[1].0, 200.);
+
+    // No client commits; sway applies the layout anyway once its transaction times out
+    // (`handle_timeout`, sway/desktop/transaction.c).
+    let clock = &mut f.swayward().clock;
+    let start = clock.now_unadjusted();
+    clock.now();
+    clock.set_rate(1.);
+    clock.set_unadjusted(start + std::time::Duration::from_secs(1));
+    f.swayward().layout.advance_animations();
+    assert_eq!(rendered_edges(&mut f)[1].0, 150.);
+    assert!(!f.swayward().layout.are_animations_ongoing(None));
+}
+
+#[test]
+fn the_held_resize_limit_ignores_the_animation_speed() {
+    // `animations { slowdown }` scales the adjusted clock, but an unresponsive client must hold
+    // the border for 300 ms of real time either way.
+    for rate in [0.1, 10.] {
+        let (mut f, id, pointer, _surfaces) = animated_columns();
+        // Pin the clock to a base time with this rate already in effect.
+        let clock = &mut f.swayward().clock;
+        clock.now();
+        clock.set_rate(rate);
+        press_border(&mut f, id, &pointer, 201);
+        drag_step(&mut f, id, &pointer, -50.);
+        assert_eq!(rendered_edges(&mut f)[1].0, 200., "rate {rate}");
+
+        let start = f.swayward().clock.now_unadjusted();
+        for (ms, expected) in [(100, 200.), (400, 150.)] {
+            let state = f.swayward();
+            state
+                .clock
+                .set_unadjusted(start + std::time::Duration::from_millis(ms));
+            state.layout.advance_animations();
+            assert_eq!(
+                rendered_edges(&mut f)[1].0,
+                expected,
+                "rate {rate}, {ms} ms in"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hidden_tab_does_not_hold_the_border() {
+    // Sway configures hidden views but does not wait for them
+    // (`transaction_commit`, sway/desktop/transaction.c:853-862).
+    let (mut s, [a, b, c]) = tabbed_setup("B");
+    let configures = s.f.client(s.id).window(&a).configures_received.len();
+    let (w, h) = (u32::from(OUTPUT.0), u32::from(OUTPUT.1));
+    s.pointer.motion_absolute(1, 198, h / 2, w, h);
+    s.pointer.frame();
+    s.f.roundtrip(s.id);
+    s.pointer.button(2, BTN_LEFT, ButtonState::Pressed);
+    s.pointer.frame();
+    s.f.roundtrip(s.id);
+    // A never commits, so from the second step on it still owes an answer to the first.
+    for step in 1..=4 {
+        let old_x = 200. + f64::from(step - 1) * 20.;
+        let visible_configures =
+            [&b, &c].map(|surface| s.f.client(s.id).window(surface).configures_received.len());
+        drag_step(&mut s.f, s.id, &s.pointer, 20.);
+        for (surface, before) in [&b, &c].into_iter().zip(visible_configures) {
+            assert!(
+                s.f.client(s.id).window(surface).configures_received.len() > before,
+                "step {step}: a visible window was not asked to resize"
+            );
+        }
+        assert_eq!(right_x(&mut s.f), old_x, "step {step}: before any commit");
+        commit_configured(&mut s.f, s.id, &b);
+        assert_eq!(right_x(&mut s.f), old_x, "step {step}: C has not committed");
+        commit_configured(&mut s.f, s.id, &c);
+
+        assert_eq!(
+            right_x(&mut s.f),
+            old_x + 20.,
+            "step {step}: waits for the hidden tab"
+        );
+        assert_eq!(right_width(&mut s.f), 400. - (old_x + 20.), "step {step}");
+    }
+    let hidden = s.f.client(s.id).window(&a);
+    assert!(
+        hidden.configures_received.len() > configures,
+        "the hidden tab was not asked to resize"
+    );
 }
