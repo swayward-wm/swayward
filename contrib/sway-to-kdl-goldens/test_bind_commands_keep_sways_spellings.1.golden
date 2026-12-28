@@ -10,11 +10,11 @@ bindsym Mod4+s resize shrink height 5px
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+1 { command "move container to workspace number 1"; }
-    Super+h { command "splith"; }
-    Super+v { command "splitv"; }
-    Super+r { command "resize grow width 10px"; }
-    Super+s { command "resize shrink height 5px"; }
+    Mod+1 { command "move container to workspace number 1"; }
+    Mod+h { command "splith"; }
+    Mod+v { command "splitv"; }
+    Mod+r { command "resize grow width 10px"; }
+    Mod+s { command "resize shrink height 5px"; }
 }
 
 input {

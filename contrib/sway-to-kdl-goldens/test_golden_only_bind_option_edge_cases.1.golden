@@ -8,8 +8,8 @@ bindsym Mod4+b --foo exec x
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+a { command "--whole-window"; }
-    Super+b { command "--foo exec x"; }
+    Mod+a { command "--whole-window"; }
+    Mod+b { command "--foo exec x"; }
 }
 
 input {

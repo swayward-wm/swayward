@@ -13,7 +13,7 @@ for_window[app_id="x"] kill
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+Return { command "exec foot"; }
+    Mod+Return { command "exec foot"; }
 }
 
 mode "m" {

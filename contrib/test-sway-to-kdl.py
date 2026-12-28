@@ -190,7 +190,7 @@ mystery value
 bindsym $missing+x nop
 """
         )
-        self.assertIn('Super+Return allow-when-locked=true { command "exec foot"; }', result.stdout)
+        self.assertIn('Mod+Return allow-when-locked=true { command "exec foot"; }', result.stdout)
         self.assertIn('code:24 { command "kill"; }', result.stdout)
         self.assertIn("touchpad {", result.stdout)
         self.assertIn("tap", result.stdout)
@@ -274,8 +274,8 @@ bindsym Mod5+q workspace 1
 """
         )
         for expected in [
-            'Super+h repeat=false { command "focus left"; }',
-            'Super+Return repeat=false { command "exec foot"; }',
+            'Mod+h repeat=false { command "focus left"; }',
+            'Mod+Return repeat=false { command "exec foot"; }',
             'h { command "resize shrink width 10px"; }',
             'Escape { command "mode \\"default\\""; }',
             'spawn-sh-at-startup "mako"',
@@ -293,7 +293,7 @@ bindsym Mod5+q workspace 1
             'match app-id="dialog"',
             "default-column-width { fixed 640; }",
             "default-window-height { fixed 480; }",
-            'Super+Shift+x { command "kill"; }',
+            'Mod+Shift+x { command "kill"; }',
             'ISO_Level3_Shift+q { command "workspace 1"; }',
             'Ctrl+Shift+Print { command "exec grim"; }',
         ]:
@@ -475,7 +475,7 @@ bindsym Mod5+q workspace 1
     def test_top_level_exec_does_not_change_bind_exec_translation(self):
         result = self.translate("exec waybar\nbindsym Mod4+x exec fuzzel --show drun\n")
         self.assertIn('spawn-sh-at-startup "waybar"', result.stdout)
-        self.assertIn('Super+x { command "exec fuzzel --show drun"; }', result.stdout)
+        self.assertIn('Mod+x { command "exec fuzzel --show drun"; }', result.stdout)
         self.assertIn("manual attention: none", result.stderr)
 
     def test_bind_exec_keeps_its_quotes_for_the_command_parser(self):
@@ -487,7 +487,7 @@ bindsym Mod5+q workspace 1
             'bindsym Mod4+Return exec $term\n'
         )
         self.assertIn(
-            'Super+Return { command "exec \\"foot -e \'tmux\'\\""; }', result.stdout
+            'Mod+Return { command "exec \\"foot -e \'tmux\'\\""; }', result.stdout
         )
         self.assertIn("manual attention: none", result.stderr)
 
@@ -571,7 +571,7 @@ bindsym Mod5+q workspace 1
             "exec_always $XDG_CONFIG_HOME/sway/start\n"
         )
         self.assertIn(
-            'Super+q { command "exec \\"$HOME/bin/run\\""; }', result.stdout
+            'Mod+q { command "exec \\"$HOME/bin/run\\""; }', result.stdout
         )
         self.assertIn(
             'spawn-sh-at-startup "$XDG_CONFIG_HOME/sway/start"', result.stdout
@@ -671,9 +671,9 @@ bindsym Mod5+q workspace 1
             "Alt+e",
             "Alt+f",
             "Num+g",
-            "Super+i",
+            "Mod+i",
             "ISO_Level3_Shift+k",
-            "Super+j",
+            "Mod+j",
             "ISO_Level5_Shift+z",
         ]:
             self.assertIn(f"    {key} ", result.stdout)
@@ -683,6 +683,42 @@ bindsym Mod5+q workspace 1
         self.assertNotIn("command", result.stdout)
         self.assertIn("unsupported modifier Mod6", result.stdout)
         self.assertIn("manual attention: 1 directive(s)", result.stderr)
+
+    def test_mod4_and_super_bind_the_compositor_modifier(self):
+        # Mod is Super by default and Alt in a nested swayward (issue #70).
+        # Only the modifier names change: Super_L and Super_R are keysyms.
+        result = self.translate(
+            "bindsym Mod4+Return nop a\n"
+            "bindsym Super+Shift+q nop b\n"
+            "bindsym sUPER+c nop c\n"
+            "bindcode Super+38 nop d\n"
+            "bindsym Super_L nop e\n"
+            "bindsym Mod4+Super_R nop f\n"
+            "mode m {\n"
+            "    bindsym Super+g nop g\n"
+            "}\n"
+            "floating_modifier Super\n"
+        )
+        for bind in [
+            'Mod+Return { command "nop a"; }',
+            'Mod+Shift+q { command "nop b"; }',
+            'Mod+c { command "nop c"; }',
+            'Mod+code:38 { command "nop d"; }',
+            'Super_L { command "nop e"; }',
+            'Mod+Super_R { command "nop f"; }',
+            'Mod+g { command "nop g"; }',
+            # floating-modifier does not read Mod.
+            'floating-modifier "Super"',
+        ]:
+            self.assertIn(f"    {bind}", result.stdout)
+        self.assertNotIn("Super+", result.stdout)
+        self.assertNotIn("mod-key", result.stdout)
+        self.assertIn("manual attention: none", result.stderr)
+
+        # Both names are one modifier, so the later binding replaces the first.
+        result = self.translate("bindsym Mod4+a nop one\nbindsym Super+a nop two\n")
+        self.assertIn('Mod+a { command "nop two"; }', result.stdout)
+        self.assertNotIn('command "nop one"', result.stdout)
 
     def test_modifier_only_bindsyms_fail_loud_instead_of_emitting_a_modifier_key(self):
         # sway adds every modifier part to the binding's mask and keeps a
@@ -721,6 +757,7 @@ bindsym Mod5+q workspace 1
         self.assertIn(reason, result.stdout)
         self.assertIn('    Escape { command "mode default"; }', result.stdout)
         self.assertNotIn("    Mod4 {", result.stdout)
+        self.assertNotIn("    Mod {", result.stdout)
         self.assertNotIn("    Super {", result.stdout)
         self.assertIn("manual attention: 1 directive(s)", result.stderr)
         binary = ROOT / "target" / "debug" / "swayward"
@@ -738,7 +775,7 @@ bindsym Mod5+q workspace 1
         # (sway/input/keyboard.c:24-50).
         result = self.translate("bindsym --release Mod4+mode_switch exec menu\n")
         self.assertIn(
-            'Super+mode_switch release=true repeat=false { command "exec menu"; }',
+            'Mod+mode_switch release=true repeat=false { command "exec menu"; }',
             result.stdout,
         )
         self.assertIn("manual attention: none", result.stderr)
@@ -860,7 +897,7 @@ bindsym Mod5+q workspace 1
                 )
                 self.assertIn("manual attention: none", result.stderr)
         result = self.translate("bindsym Mod4+a --no-repeat nop a\n")
-        self.assertIn('Super+a { command "--no-repeat nop a"; }', result.stdout)
+        self.assertIn('Mod+a { command "--no-repeat nop a"; }', result.stdout)
 
     def test_mouse_binding_region_options_combine_like_sway(self):
         for options, regions in [
@@ -1086,8 +1123,8 @@ bindsym Mod5+q workspace 1
         # (sway/commands/bind.c:398-453).
         for directive, binding in [
             ("bindsym Mod3+a nop mod3", 'ISO_Level5_Shift+a { command "nop mod3"; }'),
-            ("bindsym b+MOD4 nop key-first", 'Super+b { command "nop key-first"; }'),
-            ("bindsym Mod4+Group2+c nop group", 'Group2+Super+c { command "nop group"; }'),
+            ("bindsym b+MOD4 nop key-first", 'Mod+b { command "nop key-first"; }'),
+            ("bindsym Mod4+Group2+c nop group", 'Group2+Mod+c { command "nop group"; }'),
         ]:
             with self.subTest(directive=directive):
                 result = self.translate(directive + "\n")
@@ -1148,9 +1185,9 @@ bindsym Mod5+q workspace 1
             'bindsym Mod4+b exec "a" "b"\n'
         )
         self.assertIn(
-            'Super+a { command "exec \'notify-send a; b\'"; }', result.stdout
+            'Mod+a { command "exec \'notify-send a; b\'"; }', result.stdout
         )
-        self.assertIn('Super+b { command "exec \\"a\\" \\"b\\""; }', result.stdout)
+        self.assertIn('Mod+b { command "exec \\"a\\" \\"b\\""; }', result.stdout)
 
     def test_bind_command_is_joined_from_unescaped_arguments(self):
         # config_command unescapes bind arguments and keeps their quotes
@@ -1161,10 +1198,10 @@ bindsym Mod5+q workspace 1
             "bindsym Mod4+b   nop   a    b\n"
             'bindsym Mod4+d exec notify-send "a   b"\n'
         )
-        self.assertIn('Super+a { command "exec echo \\"x\\""; }', result.stdout)
-        self.assertIn('Super+b { command "nop a b"; }', result.stdout)
+        self.assertIn('Mod+a { command "exec echo \\"x\\""; }', result.stdout)
+        self.assertIn('Mod+b { command "nop a b"; }', result.stdout)
         self.assertIn(
-            'Super+d { command "exec notify-send \\"a   b\\""; }', result.stdout
+            'Mod+d { command "exec notify-send \\"a   b\\""; }', result.stdout
         )
 
     def test_bind_command_keeps_a_backslash_before_at(self):
@@ -1174,7 +1211,7 @@ bindsym Mod5+q workspace 1
             "bindsym Mod4+c exec pactl set-sink-mute \\@DEFAULT_SINK@ toggle\n"
         )
         self.assertIn(
-            'Super+c { command "exec pactl set-sink-mute \\\\@DEFAULT_SINK@ toggle"; }',
+            'Mod+c { command "exec pactl set-sink-mute \\\\@DEFAULT_SINK@ toggle"; }',
             result.stdout,
         )
 
@@ -1191,11 +1228,11 @@ bindsym Mod5+q workspace 1
             "bindsym Mod4+s resize shrink height 5px\n"
         )
         for binding in [
-            'Super+1 { command "move container to workspace number 1"; }',
-            'Super+h { command "splith"; }',
-            'Super+v { command "splitv"; }',
-            'Super+r { command "resize grow width 10px"; }',
-            'Super+s { command "resize shrink height 5px"; }',
+            'Mod+1 { command "move container to workspace number 1"; }',
+            'Mod+h { command "splith"; }',
+            'Mod+v { command "splitv"; }',
+            'Mod+r { command "resize grow width 10px"; }',
+            'Mod+s { command "resize shrink height 5px"; }',
         ]:
             self.assertIn(binding, result.stdout)
         self.assertIn("manual attention: none", result.stderr)
@@ -1789,7 +1826,7 @@ bindsym Mod5+q workspace 1
 
     def test_last_line_without_newline_is_translated(self):
         result = self.translate("set $ws workspace eggs\nbindsym Mod4+0 $ws")
-        self.assertIn('Super+0 { command "workspace eggs"; }', result.stdout)
+        self.assertIn('Mod+0 { command "workspace eggs"; }', result.stdout)
         self.assertIn("manual attention: none", result.stderr)
 
     def test_popup_during_fullscreen_maps_all_modes_case_insensitively(self):
@@ -2008,8 +2045,8 @@ bindsym Mod5+q workspace 1
             "bindsym Mod4+h focus right\n"
         )
         self.assertIn(
-            '    Super+h { command "focus right"; }\n'
-            '    Super+j { command "focus down"; }\n',
+            '    Mod+h { command "focus right"; }\n'
+            '    Mod+j { command "focus down"; }\n',
             result.stdout,
         )
         self.assertNotIn('command "focus left"', result.stdout)
@@ -2155,7 +2192,7 @@ bindsym Mod5+q workspace 1
             "bindsym --input-device=a --input-device=b Mod4+q nop one\n"
             "bindsym --input-device=b Mod4+q nop two\n"
         )
-        self.assertIn('Super+q input-device="b" { command "nop two"; }', result.stdout)
+        self.assertIn('Mod+q input-device="b" { command "nop two"; }', result.stdout)
         self.assertNotIn('input-device="a"', result.stdout)
         self.assertIn(
             "config:2: overwriting binding Mod4+q for device 'b' to `nop two` "
@@ -2174,7 +2211,7 @@ bindsym Mod5+q workspace 1
         # docs/SWAY_COMPATIBILITY.md lists mode_toggle as supported, so the
         # binding translates.
         result = self.translate("bindsym Mod4+a focus mode_toggle\n")
-        self.assertIn('Super+a { command "focus mode_toggle"; }', result.stdout)
+        self.assertIn('Mod+a { command "focus mode_toggle"; }', result.stdout)
         self.assertIn("manual attention: none", result.stderr)
 
     def test_swaynag_exit_binding_warns_and_suggests_quit(self):
@@ -2183,7 +2220,7 @@ bindsym Mod5+q workspace 1
             "-B 'Yes' 'swaymsg exit'\n"
         )
         self.assertIn("swaymsg exit", result.stdout)
-        self.assertIn("Super+Shift+e { command", result.stdout)
+        self.assertIn("Mod+Shift+e { command", result.stdout)
         self.assertIn("swayward does not ship swaynag", result.stdout)
         self.assertIn("swayward does not ship swaynag", result.stderr)
         self.assertIn("`{ quit; }`", result.stdout)
@@ -2333,7 +2370,7 @@ bindsym Mod5+q workspace 1
             (root / "child").write_text("bindsym Mod4+h focus left\ninclude config\n")
             (root / "config").write_text("include child\ninclude ./child\n")
             result = self.run_translator(root / "config", tmp=root)
-        self.assertEqual(result.stdout.count('Super+h { command "focus left"; }'), 1)
+        self.assertEqual(result.stdout.count('Mod+h { command "focus left"; }'), 1)
         self.assertNotIn("include cycle", result.stdout)
         self.assertIn("manual attention: none", result.stderr)
 
@@ -2420,7 +2457,7 @@ bindsym Mod5+q workspace 1
             "\u017fmart_gaps on\n"
             'for_window[app_id="x"] kill\n'
         )
-        self.assertIn('Super+Return { command "exec foot"; }', result.stdout)
+        self.assertIn('Mod+Return { command "exec foot"; }', result.stdout)
         self.assertIn("    gaps 5\n", result.stdout)
         self.assertIn('output "DP-1" {\n    scale 2\n}', result.stdout)
         self.assertIn('mode "m" {\n    Escape {', result.stdout)
@@ -2945,7 +2982,7 @@ bindsym Mod5+q workspace 1
             with self.subTest(line=line):
                 self.assertIn(f"config:{line}: {reason}: {text}\n", err)
         self.assertIn("manual attention: 4 directive(s)", err)
-        self.assertIn('Super+a { command "exec ok"; }', out)
+        self.assertIn('Mod+a { command "exec ok"; }', out)
         self.assertIn("repeat-rate 25", out)
         self.assertNotIn("spawn-sh-at-startup", out)
         self.assertNotIn("mode", out.replace("mode \\xff", ""))

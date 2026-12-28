@@ -7,7 +7,7 @@ bindsym --input-device=b Mod4+q nop two
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+q input-device="b" { command "nop two"; }
+    Mod+q input-device="b" { command "nop two"; }
 }
 
 input {

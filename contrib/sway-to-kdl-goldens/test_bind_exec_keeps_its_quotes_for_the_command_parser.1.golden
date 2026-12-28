@@ -7,7 +7,7 @@ bindsym Mod4+Return exec $term
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+Return { command "exec \"foot -e 'tmux'\""; }
+    Mod+Return { command "exec \"foot -e 'tmux'\""; }
 }
 
 input {

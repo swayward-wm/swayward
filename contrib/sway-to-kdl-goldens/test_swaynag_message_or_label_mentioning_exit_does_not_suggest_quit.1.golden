@@ -6,7 +6,7 @@ bindsym Mod4+n exec swaynag -m 'Run swaymsg exit to close sway'
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+n { command "exec swaynag -m 'Run swaymsg exit to close sway'"; }
+    Mod+n { command "exec swaynag -m 'Run swaymsg exit to close sway'"; }
 }
 
 input {

@@ -7,7 +7,7 @@ bindsym Mod4+n exec true
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+n { command "exec true"; }
+    Mod+n { command "exec true"; }
 }
 
 input {

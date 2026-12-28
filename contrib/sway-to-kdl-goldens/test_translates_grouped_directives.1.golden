@@ -46,9 +46,9 @@ bindsym Mod5+q workspace 1
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+h repeat=false { command "focus left"; }
-    Super+Return repeat=false { command "exec foot"; }
-    Super+Shift+x { command "kill"; }
+    Mod+h repeat=false { command "focus left"; }
+    Mod+Return repeat=false { command "exec foot"; }
+    Mod+Shift+x { command "kill"; }
     Ctrl+Shift+Print { command "exec grim"; }
     ISO_Level3_Shift+q { command "workspace 1"; }
 }

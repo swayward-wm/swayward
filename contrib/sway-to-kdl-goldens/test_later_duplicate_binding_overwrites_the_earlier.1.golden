@@ -8,8 +8,8 @@ bindsym Mod4+h focus right
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+h { command "focus right"; }
-    Super+j { command "focus down"; }
+    Mod+h { command "focus right"; }
+    Mod+j { command "focus down"; }
 }
 
 input {

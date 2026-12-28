@@ -169,6 +169,65 @@ fn runtime_bindsym_duplicate_overwrites_the_old_command() {
     assert_eq!(fixture.swayward().config.borrow().binds.0.len(), 1);
 }
 
+/// The translator writes sway's `Mod4` as `Mod`, so a runtime `Mod4` combo must
+/// find the file's `Mod` binding for the same keys.
+#[test]
+fn runtime_mod4_binds_match_a_config_mod_binding() {
+    let config = || {
+        swayward_config::Config::parse_mem(
+            r#"binds { Mod+a { command "workspace from-config"; }; }"#,
+        )
+        .unwrap()
+    };
+
+    let mut fixture = Fixture::with_config(config());
+    fixture.add_output(1, (1280, 720));
+    let replaced = crate::command::execute(
+        fixture.niri_state(),
+        "bindsym Mod4+a workspace from-runtime",
+    );
+    assert!(replaced[0].success, "{replaced:?}");
+    assert_eq!(fixture.swayward().config.borrow().binds.0.len(), 1);
+    type_key_chords(&mut fixture, &[&[133, 38]]);
+    assert_eq!(
+        active_workspace_name(&mut fixture).as_deref(),
+        Some("from-runtime")
+    );
+
+    let mut fixture = Fixture::with_config(config());
+    fixture.add_output(1, (1280, 720));
+    let removed = crate::command::execute(fixture.niri_state(), "unbindsym Mod4+a");
+    assert!(removed[0].success, "{removed:?}");
+    assert!(fixture.swayward().config.borrow().binds.0.is_empty());
+}
+
+/// `Mod` stands for the configured modifier only, and for no keys at all when
+/// `mod-key` is None.
+#[test]
+fn runtime_binds_resolve_mod_through_the_active_mod_key() {
+    for (mod_key, matching, other) in [("Alt", Some("Mod1+a"), "Mod4+a"), ("None", None, "a")] {
+        let config = swayward_config::Config::parse_mem(&format!(
+            r#"
+input {{ mod-key "{mod_key}"; }}
+binds {{ Mod+a {{ command "nop"; }}; }}
+"#
+        ))
+        .unwrap();
+        let mut fixture = Fixture::with_config(config);
+
+        let outcome = crate::command::execute(fixture.niri_state(), &format!("unbindsym {other}"));
+        assert!(!outcome[0].success, "{mod_key}: {outcome:?}");
+        assert_eq!(fixture.swayward().config.borrow().binds.0.len(), 1);
+
+        if let Some(matching) = matching {
+            let outcome =
+                crate::command::execute(fixture.niri_state(), &format!("unbindsym {matching}"));
+            assert!(outcome[0].success, "{mod_key}: {outcome:?}");
+            assert!(fixture.swayward().config.borrow().binds.0.is_empty());
+        }
+    }
+}
+
 /// `unbind*` reports failure when no binding has the same key and flags
 /// (`sway/sway/commands/bind.c:304-321`) and leaves the table alone.
 #[test]

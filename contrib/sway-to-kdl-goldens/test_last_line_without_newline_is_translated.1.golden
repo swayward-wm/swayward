@@ -8,7 +8,7 @@ bindsym Mod4+0 $ws
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+0 { command "workspace eggs"; }
+    Mod+0 { command "workspace eggs"; }
 }
 
 input {

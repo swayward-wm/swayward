@@ -1215,7 +1215,8 @@ def shadow(value: str) -> Node:
 # with the wlr modifier bit sway stores, spelled as swayward's KDL key parser
 # reads them (swayward-config/src/binds/key.rs:70-101). That parser maps Mod3
 # and Mod5 to the ISO level shifts of the conventional XKB map, so they are
-# written by those names.
+# written by those names. Mod4 is written as Mod, which is Super by default but
+# Alt in a nested swayward, so a translated config can be tried in a window.
 SWAY_MODIFIERS: dict[str, tuple[str, int]] = {
     "shift": ("Shift", 1),
     "lock": ("Lock", 2),
@@ -1225,8 +1226,8 @@ SWAY_MODIFIERS: dict[str, tuple[str, int]] = {
     "alt": ("Alt", 8),
     "mod2": ("Num", 16),
     "mod3": ("ISO_Level5_Shift", 32),
-    "mod4": ("Super", 64),
-    "super": ("Super", 64),
+    "mod4": ("Mod", 64),
+    "super": ("Mod", 64),
     "mod5": ("ISO_Level3_Shift", 128),
 }
 
@@ -2204,6 +2205,10 @@ class Translator:
             if modifier.lower() == "none"
             else SWAY_MODIFIERS.get(ascii_lower(modifier), (None, 0))[0]
         )
+        # floating-modifier names a real modifier; it does not read Mod
+        # (swayward-config/src/input/pointer_policy.rs:121-136).
+        if translated == "Mod":
+            translated = "Super"
         if translated not in {"None", "Ctrl", "Shift", "Alt", "Super"}:
             self.warn(source, line, text, f"unsupported modifier {modifier}")
             return

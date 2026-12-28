@@ -6,7 +6,7 @@ bindsym Mod4+Group2+c nop group
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Group2+Super+c { command "nop group"; }
+    Group2+Mod+c { command "nop group"; }
 }
 
 input {

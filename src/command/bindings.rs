@@ -122,8 +122,11 @@ pub(super) fn mutate_key_binding(
             "runtime mouse bindings require exact pointer-region semantics".into(),
         ));
     }
+    let mod_key = state.backend.mod_key(&state.swayward.config.borrow());
+    let modifiers = crate::input::resolve_mod(key.modifiers, mod_key);
     let identity_matches = |bind: &swayward_config::Bind| {
-        bind.key == key
+        bind.key.trigger == key.trigger
+            && crate::input::resolve_mod(bind.key.modifiers, mod_key) == modifiers
             && bind.input_device == input_device
             && bind.release == release
             && bind.allow_when_locked == locked

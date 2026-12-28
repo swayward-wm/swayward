@@ -6,7 +6,7 @@ bindsym --release Mod4+mode_switch exec menu
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+mode_switch release=true repeat=false { command "exec menu"; }
+    Mod+mode_switch release=true repeat=false { command "exec menu"; }
 }
 
 input {

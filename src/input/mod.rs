@@ -84,6 +84,7 @@ mod touch;
 
 #[cfg(test)]
 pub(crate) use keyboard_bindings::hardcoded_overview_bind;
+pub(crate) use keyboard_bindings::resolve_mod;
 use keyboard_bindings::*;
 pub use libinput::{
     apply_libinput_settings, mods_with_binds, mods_with_finger_scroll_binds, mods_with_mouse_binds,

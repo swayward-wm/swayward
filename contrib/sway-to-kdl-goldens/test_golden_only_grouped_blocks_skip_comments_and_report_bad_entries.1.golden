@@ -23,7 +23,7 @@ for_window {
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+a { command "nop a"; }
+    Mod+a { command "nop a"; }
 }
 
 input {

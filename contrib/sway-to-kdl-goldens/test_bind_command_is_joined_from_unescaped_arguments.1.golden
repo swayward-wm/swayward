@@ -8,9 +8,9 @@ bindsym Mod4+d exec notify-send "a   b"
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+a { command "exec echo \"x\""; }
-    Super+b { command "nop a b"; }
-    Super+d { command "exec notify-send \"a   b\""; }
+    Mod+a { command "exec echo \"x\""; }
+    Mod+b { command "nop a b"; }
+    Mod+d { command "exec notify-send \"a   b\""; }
 }
 
 input {

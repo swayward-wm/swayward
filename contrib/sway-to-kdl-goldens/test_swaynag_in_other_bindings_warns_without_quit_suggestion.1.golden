@@ -10,7 +10,7 @@ mode nag {
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+n { command "mode nag; exec swaynag -m hi && swaynag -m two"; }
+    Mod+n { command "mode nag; exec swaynag -m hi && swaynag -m two"; }
 }
 
 mode "nag" {

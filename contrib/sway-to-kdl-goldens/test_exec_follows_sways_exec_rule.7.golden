@@ -7,8 +7,8 @@ bindsym Mod4+b exec "a" "b"
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+a { command "exec 'notify-send a; b'"; }
-    Super+b { command "exec \"a\" \"b\""; }
+    Mod+a { command "exec 'notify-send a; b'"; }
+    Mod+b { command "exec \"a\" \"b\""; }
 }
 
 input {

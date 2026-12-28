@@ -6,7 +6,7 @@ bindsym Mod4+n exec swaynag -m ';' -B swaymsg exit
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+n { command "exec swaynag -m ';' -B swaymsg exit"; }
+    Mod+n { command "exec swaynag -m ';' -B swaymsg exit"; }
 }
 
 input {

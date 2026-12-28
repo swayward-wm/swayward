@@ -6,7 +6,7 @@ bindsym Mod4+n exec swaynag -m "A\nB C"
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+n { command "exec swaynag -m \"A\nB C\""; }
+    Mod+n { command "exec swaynag -m \"A\nB C\""; }
 }
 
 input {

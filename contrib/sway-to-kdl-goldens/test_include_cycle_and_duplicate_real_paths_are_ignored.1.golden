@@ -10,7 +10,7 @@ include config
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+h { command "focus left"; }
+    Mod+h { command "focus left"; }
 }
 
 input {

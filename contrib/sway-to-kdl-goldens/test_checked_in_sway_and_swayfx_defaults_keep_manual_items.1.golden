@@ -246,59 +246,59 @@ include @sysconfdir@/sway/config.d/*
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+Return { command "exec foot"; }
-    Super+Shift+q { command "kill"; }
-    Super+d { command "exec wmenu-run"; }
-    Super+Shift+c { command "reload"; }
-    Super+Shift+e { command "exec swaynag -t warning -m 'You pressed the exit shortcut. Do you really want to exit sway? This will end your Wayland session.' -B 'Yes, exit sway' 'swaymsg exit'"; }
-    Super+h { command "focus left"; }
-    Super+j { command "focus down"; }
-    Super+k { command "focus up"; }
-    Super+l { command "focus right"; }
-    Super+Left { command "focus left"; }
-    Super+Down { command "focus down"; }
-    Super+Up { command "focus up"; }
-    Super+Right { command "focus right"; }
-    Super+Shift+h { command "move left"; }
-    Super+Shift+j { command "move down"; }
-    Super+Shift+k { command "move up"; }
-    Super+Shift+l { command "move right"; }
-    Super+Shift+Left { command "move left"; }
-    Super+Shift+Down { command "move down"; }
-    Super+Shift+Up { command "move up"; }
-    Super+Shift+Right { command "move right"; }
-    Super+1 { command "workspace number 1"; }
-    Super+2 { command "workspace number 2"; }
-    Super+3 { command "workspace number 3"; }
-    Super+4 { command "workspace number 4"; }
-    Super+5 { command "workspace number 5"; }
-    Super+6 { command "workspace number 6"; }
-    Super+7 { command "workspace number 7"; }
-    Super+8 { command "workspace number 8"; }
-    Super+9 { command "workspace number 9"; }
-    Super+0 { command "workspace number 10"; }
-    Super+Shift+1 { command "move container to workspace number 1"; }
-    Super+Shift+2 { command "move container to workspace number 2"; }
-    Super+Shift+3 { command "move container to workspace number 3"; }
-    Super+Shift+4 { command "move container to workspace number 4"; }
-    Super+Shift+5 { command "move container to workspace number 5"; }
-    Super+Shift+6 { command "move container to workspace number 6"; }
-    Super+Shift+7 { command "move container to workspace number 7"; }
-    Super+Shift+8 { command "move container to workspace number 8"; }
-    Super+Shift+9 { command "move container to workspace number 9"; }
-    Super+Shift+0 { command "move container to workspace number 10"; }
-    Super+b { command "splith"; }
-    Super+v { command "splitv"; }
-    Super+s { command "layout stacking"; }
-    Super+w { command "layout tabbed"; }
-    Super+e { command "layout toggle split"; }
-    Super+f { command "fullscreen"; }
-    Super+Shift+space { command "floating toggle"; }
-    Super+space { command "focus mode_toggle"; }
-    Super+a { command "focus parent"; }
-    Super+Shift+minus { command "move scratchpad"; }
-    Super+minus { command "scratchpad show"; }
-    Super+r { command "mode \"resize\""; }
+    Mod+Return { command "exec foot"; }
+    Mod+Shift+q { command "kill"; }
+    Mod+d { command "exec wmenu-run"; }
+    Mod+Shift+c { command "reload"; }
+    Mod+Shift+e { command "exec swaynag -t warning -m 'You pressed the exit shortcut. Do you really want to exit sway? This will end your Wayland session.' -B 'Yes, exit sway' 'swaymsg exit'"; }
+    Mod+h { command "focus left"; }
+    Mod+j { command "focus down"; }
+    Mod+k { command "focus up"; }
+    Mod+l { command "focus right"; }
+    Mod+Left { command "focus left"; }
+    Mod+Down { command "focus down"; }
+    Mod+Up { command "focus up"; }
+    Mod+Right { command "focus right"; }
+    Mod+Shift+h { command "move left"; }
+    Mod+Shift+j { command "move down"; }
+    Mod+Shift+k { command "move up"; }
+    Mod+Shift+l { command "move right"; }
+    Mod+Shift+Left { command "move left"; }
+    Mod+Shift+Down { command "move down"; }
+    Mod+Shift+Up { command "move up"; }
+    Mod+Shift+Right { command "move right"; }
+    Mod+1 { command "workspace number 1"; }
+    Mod+2 { command "workspace number 2"; }
+    Mod+3 { command "workspace number 3"; }
+    Mod+4 { command "workspace number 4"; }
+    Mod+5 { command "workspace number 5"; }
+    Mod+6 { command "workspace number 6"; }
+    Mod+7 { command "workspace number 7"; }
+    Mod+8 { command "workspace number 8"; }
+    Mod+9 { command "workspace number 9"; }
+    Mod+0 { command "workspace number 10"; }
+    Mod+Shift+1 { command "move container to workspace number 1"; }
+    Mod+Shift+2 { command "move container to workspace number 2"; }
+    Mod+Shift+3 { command "move container to workspace number 3"; }
+    Mod+Shift+4 { command "move container to workspace number 4"; }
+    Mod+Shift+5 { command "move container to workspace number 5"; }
+    Mod+Shift+6 { command "move container to workspace number 6"; }
+    Mod+Shift+7 { command "move container to workspace number 7"; }
+    Mod+Shift+8 { command "move container to workspace number 8"; }
+    Mod+Shift+9 { command "move container to workspace number 9"; }
+    Mod+Shift+0 { command "move container to workspace number 10"; }
+    Mod+b { command "splith"; }
+    Mod+v { command "splitv"; }
+    Mod+s { command "layout stacking"; }
+    Mod+w { command "layout tabbed"; }
+    Mod+e { command "layout toggle split"; }
+    Mod+f { command "fullscreen"; }
+    Mod+Shift+space { command "floating toggle"; }
+    Mod+space { command "focus mode_toggle"; }
+    Mod+a { command "focus parent"; }
+    Mod+Shift+minus { command "move scratchpad"; }
+    Mod+minus { command "scratchpad show"; }
+    Mod+r { command "mode \"resize\""; }
     XF86AudioMute allow-when-locked=true { command "exec pactl set-sink-mute \\@DEFAULT_SINK@ toggle"; }
     XF86AudioLowerVolume allow-when-locked=true { command "exec pactl set-sink-volume \\@DEFAULT_SINK@ -5%"; }
     XF86AudioRaiseVolume allow-when-locked=true { command "exec pactl set-sink-volume \\@DEFAULT_SINK@ +5%"; }

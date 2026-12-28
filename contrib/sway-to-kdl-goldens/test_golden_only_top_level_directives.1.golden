@@ -17,7 +17,7 @@ exec --no-startup-id
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+x { command "exec echo $HOME"; }
+    Mod+x { command "exec echo $HOME"; }
 }
 
 input {

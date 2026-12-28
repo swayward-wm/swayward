@@ -70,9 +70,24 @@ bindsym $mod+h focus left
 
 ```kdl
 binds {
-    Super+H { command "focus left"; }
+    Mod+h { command "focus left"; }
 }
 ```
+
+The sway modifiers `Mod4` and `Super` both become `Mod`. `Mod` is Super in a
+normal session and Alt when swayward runs nested in another compositor, so you
+can try the translated bindings in a window. In a nested session, a `Mod4`
+binding therefore uses the same keys as the `Mod1` or `Alt` binding for that key.
+A binding that holds both loses one: `Mod4+Mod1+b` becomes `Mod+Alt+b`, which is
+only `Alt+b` when nested. Set `mod-key-nested` to another modifier to keep them
+apart.
+
+`swaymsg bindsym` and `swaymsg unbindsym` read `Mod4` as Super, so in a normal
+session `Mod4+a` replaces or removes the translated `Mod+a` binding. When nested,
+name that binding `Mod+a` instead.
+
+`floating_modifier Mod4` becomes `floating-modifier "Super"`, which stays Super
+when nested. Set `mod-key` and `mod-key-nested` in `input {}` to change `Mod`.
 
 `bindcode` becomes a `code:N` binding. Variables are expanded in source order.
 The same command parser handles key bindings and `swaymsg` requests, so a

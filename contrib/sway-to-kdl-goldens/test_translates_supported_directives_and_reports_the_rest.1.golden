@@ -32,7 +32,7 @@ bindsym $missing+x nop
 // keep their full option sets. Review every sway-to-kdl comment below.
 
 binds {
-    Super+Return allow-when-locked=true { command "exec foot"; }
+    Mod+Return allow-when-locked=true { command "exec foot"; }
     code:24 { command "kill"; }
 }
 
