@@ -7,8 +7,8 @@
 use git_version::git_version;
 
 /// Swayward's human release name. Cargo carries the same release as ordered SemVer
-/// (beta4 is `26.10.0-beta.4`).
-pub const SWAYWARD_VERSION: &str = "beta4";
+/// (beta5 is `26.10.0-beta.5`).
+pub const SWAYWARD_VERSION: &str = "beta5";
 
 /// The release name followed by the commit this binary was built from.
 ///
@@ -39,8 +39,8 @@ mod tests {
     #[test]
     fn the_override_replaces_the_whole_string() {
         assert_eq!(
-            format_version(Some("beta4 (packaged)"), Some("1a2b3c4d"), "described"),
-            "beta4 (packaged)"
+            format_version(Some("beta5 (packaged)"), Some("1a2b3c4d"), "described"),
+            "beta5 (packaged)"
         );
     }
 
@@ -55,8 +55,8 @@ mod tests {
     #[test]
     fn without_a_packager_commit_git_describe_or_its_fallback_is_used() {
         assert_eq!(
-            format_version(None, None, "swayward-v26.10.0-beta.4-12-g1a2b3c4d"),
-            format!("{SWAYWARD_VERSION} (swayward-v26.10.0-beta.4-12-g1a2b3c4d)")
+            format_version(None, None, "swayward-v26.10.0-beta.5-12-g1a2b3c4d"),
+            format!("{SWAYWARD_VERSION} (swayward-v26.10.0-beta.5-12-g1a2b3c4d)")
         );
         assert_eq!(
             format_version(None, None, "unknown commit"),

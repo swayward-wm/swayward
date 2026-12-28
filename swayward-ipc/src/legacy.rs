@@ -43,7 +43,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! swayward-ipc = "=26.10.0-beta.4"
+//! swayward-ipc = "=26.10.0-beta.5"
 //! ```
 //!
 //! ## Features
