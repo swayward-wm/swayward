@@ -24,6 +24,10 @@ pub struct Config {
     pub focus_on_window_activation: FocusOnWindowActivation,
     /// Time in milliseconds before an urgent window loses urgency automatically.
     pub urgent_timeout_ms: UrgentTimeout,
+    /// Time in milliseconds before an IPC client that stops reading is disconnected.
+    ///
+    /// `None` keeps sway's behavior: only the write-buffer limit disconnects a client.
+    pub ipc_kill_timeout_ms: Option<u32>,
     /// Cursor appearance and visibility settings.
     pub cursor: Cursor,
     /// Expanded screenshot path template.

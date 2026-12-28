@@ -126,6 +126,16 @@ fn urgent_timeout_parses_milliseconds() {
 }
 
 #[test]
+fn ipc_kill_timeout_is_off_by_default_and_parses_milliseconds() {
+    assert_eq!(Config::parse_mem("").unwrap().ipc_kill_timeout_ms, None);
+    let config = Config::parse_mem("ipc-kill-timeout-ms 500").unwrap();
+    assert_eq!(config.ipc_kill_timeout_ms, Some(500));
+    for source in ["ipc-kill-timeout-ms", "ipc-kill-timeout-ms -1"] {
+        assert!(Config::parse_mem(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
 fn sway_runtime_settings_decode_from_kdl() {
     let config = Config::parse_mem(
         r#"

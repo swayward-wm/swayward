@@ -255,10 +255,10 @@ and the failing and unreached assertions counted.
 | Measure | Count |
 |---|---:|
 | Files | 242 |
-| Fully green files | 94 |
+| Fully green files | 95 |
 | Declared assertions | 3,298 |
-| Pass | 1,959 |
-| Documented skip | 931 |
+| Pass | 1,960 |
+| Documented skip | 930 |
 | Fail | 352 |
 | Unreached | 56 |
 <!-- end coverage-report -->

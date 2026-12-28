@@ -44,6 +44,8 @@ clipboard {
     disable-primary
 }
 
+ipc-kill-timeout-ms 10000
+
 hotkey-overlay {
     skip-at-startup
     hide-not-bound
@@ -227,6 +229,19 @@ Toggling this flag will only apply to applications started afterward.
 clipboard {
     disable-primary
 }
+```
+
+### `ipc-kill-timeout-ms`
+
+Disconnect an IPC client whose socket has accepted no data for this many milliseconds.
+Any progress restarts the timeout, so a slow client that keeps reading stays connected.
+
+This is i3's `ipc_kill_timeout`, which `swayward-sway-to-kdl` translates.
+Sway has no such setting, so it is off by default: a client that stops reading is then disconnected only when too much unread data is queued for it.
+A changed value applies the next time a client stops reading.
+
+```kdl
+ipc-kill-timeout-ms 10000
 ```
 
 ### `hotkey-overlay`

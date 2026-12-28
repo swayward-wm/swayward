@@ -409,6 +409,20 @@ bindsym Mod5+q workspace 1
                 self.assertIn(f"urgent-timeout-ms {expected}", result.stdout)
                 self.assertIn("manual attention: none", result.stderr)
 
+    def test_ipc_kill_timeout_translates_and_keeps_the_last(self):
+        result = self.translate("ipc_kill_timeout 9000\nipc_kill_timeout 500\n")
+        self.assertEqual(result.stdout.count("ipc-kill-timeout-ms"), 1)
+        self.assertIn("ipc-kill-timeout-ms 500", result.stdout)
+        self.assertIn("manual attention: none", result.stderr)
+
+    def test_ipc_kill_timeout_rejects_invalid_values(self):
+        for value in ["", " -1", " soon", " 4294967296", " " + "9" * 5000]:
+            with self.subTest(value=value[:12]):
+                result = self.translate(f"ipc_kill_timeout{value}\n")
+                self.assertNotIn("ipc-kill-timeout-ms", result.stdout)
+                self.assertIn("expected ipc_kill_timeout <milliseconds>", result.stderr)
+                self.assertIn("manual attention: 1 directive(s)", result.stderr)
+
     def test_titlebar_padding_maps_one_and_two_argument_forms(self):
         for directive, horizontal, vertical in [
             ("titlebar_padding 6", 6, 6),

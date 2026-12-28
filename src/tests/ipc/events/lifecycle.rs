@@ -374,6 +374,120 @@ fn non_reading_event_subscriber_is_disconnected_without_blocking_ipc() {
     assert_eq!(reply["variant"], "swayward");
 }
 
+/// Connect a client whose socket is already full of unread tick events, so
+/// further writes block, far below the write-buffer limit.
+fn stalled_tick_subscriber(timeout_ms: Option<u32>) -> (Fixture, std::path::PathBuf, UnixStream) {
+    let (mut fixture, socket) = ipc_fixture_with_config(swayward_config::Config {
+        ipc_kill_timeout_ms: timeout_ms,
+        ..Default::default()
+    });
+    let mut subscriber = UnixStream::connect(&socket).unwrap();
+    subscriber
+        .write_all(&swayward_ipc::wire::encode(
+            MessageType::Subscribe,
+            r#"["tick"]"#,
+        ))
+        .unwrap();
+    let (_, reply) = read_ipc_reply(&mut fixture, &mut subscriber);
+    assert_eq!(reply, r#"{"success": true}"#);
+    let payload = "x".repeat(1024 * 1024);
+    fixture
+        .swayward()
+        .ipc_server
+        .as_ref()
+        .unwrap()
+        .send_event(swayward_ipc::legacy::Event::Tick {
+            payload: payload.into_bytes(),
+            first: false,
+        });
+    fixture.dispatch();
+    (fixture, socket, subscriber)
+}
+
+fn event_stream_count(fixture: &mut Fixture) -> usize {
+    let server = fixture.swayward().ipc_server.as_ref().unwrap();
+    server.event_stream_count()
+}
+
+/// `Fixture::dispatch` runs the server's loop only when its fd is readable,
+/// which an expired timer does not make it.
+fn dispatch_with_timers(fixture: &mut Fixture) {
+    fixture.dispatch();
+    fixture.state.server.dispatch();
+}
+
+fn dispatch_for(fixture: &mut Fixture, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        dispatch_with_timers(fixture);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn ipc_kill_timeout_disconnects_a_stalled_subscriber() {
+    let (mut fixture, socket, mut subscriber) = stalled_tick_subscriber(Some(300));
+    assert_eq!(event_stream_count(&mut fixture), 1, "dropped too early");
+
+    dispatch_for(&mut fixture, Duration::from_millis(600));
+    assert_eq!(event_stream_count(&mut fixture), 0);
+    // The kernel still delivers what was queued, then EOF.
+    subscriber
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    subscriber.read_to_end(&mut Vec::new()).unwrap();
+
+    let mut liveness = UnixStream::connect(&socket).unwrap();
+    let reply = query_ipc(&mut fixture, &mut liveness, MessageType::GetVersion);
+    assert_eq!(reply["variant"], "swayward");
+}
+
+#[test]
+fn stalled_subscriber_stays_connected_without_ipc_kill_timeout() {
+    // Sway has no timeout, only the write-buffer limit.
+    let (mut fixture, _socket, _subscriber) = stalled_tick_subscriber(None);
+    dispatch_for(&mut fixture, Duration::from_millis(600));
+    assert_eq!(event_stream_count(&mut fixture), 1);
+}
+
+#[test]
+fn ipc_kill_timeout_spares_a_slow_reader_that_makes_progress() {
+    let (mut fixture, _socket, mut subscriber) = stalled_tick_subscriber(Some(400));
+    let mut buffer = vec![0; 128 * 1024];
+    // Longer than the timeout in total, while the socket is still full.
+    for _ in 0..5 {
+        dispatch_for(&mut fixture, Duration::from_millis(150));
+        assert!(subscriber.read(&mut buffer).unwrap() > 0);
+    }
+    dispatch_with_timers(&mut fixture);
+    assert_eq!(event_stream_count(&mut fixture), 1);
+}
+
+#[test]
+fn ipc_kill_timeout_disconnects_a_client_that_never_reads_replies() {
+    let (mut fixture, socket) = ipc_fixture_with_config(swayward_config::Config {
+        ipc_kill_timeout_ms: Some(200),
+        ..Default::default()
+    });
+    let mut client = UnixStream::connect(&socket).unwrap();
+    client.set_nonblocking(true).unwrap();
+    let request = swayward_ipc::wire::encode(MessageType::GetVersion, "");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Once the replies fill the socket, the server stops reading requests
+    // too. Only a disconnect turns the full socket into a write error.
+    loop {
+        assert!(Instant::now() < deadline, "client was not disconnected");
+        match client.write(&request) {
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => break,
+        }
+        dispatch_with_timers(&mut fixture);
+    }
+}
+
 #[test]
 fn event_subscription_does_not_block_a_concurrent_query() {
     let (mut fixture, socket) = ipc_fixture();

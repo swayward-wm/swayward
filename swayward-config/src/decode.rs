@@ -153,6 +153,11 @@ where
                         UrgentTimeout(parse_arg_node("urgent-timeout-ms", node, ctx)?)
                 }
 
+                "ipc-kill-timeout-ms" => {
+                    config.borrow_mut().ipc_kill_timeout_ms =
+                        Some(parse_arg_node("ipc-kill-timeout-ms", node, ctx)?)
+                }
+
                 "screenshot-path" => {
                     let part = knuffel::Decode::decode_node(node, ctx)?;
                     config.borrow_mut().screenshot_path = part;

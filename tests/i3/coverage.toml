@@ -4275,18 +4275,10 @@ reason_verified = true
 note = "`launch_with_config('-default')` uses the fixture's minimal default config. It does not translate i3's 99-line `i3-test.config`, whose obsolete and i3-only bound commands would fail swayward's eager validation. The unchanged file reaches `1..14` with real pointer motion and wheel-axis input and no rejected commands. Assertions 1–4 and 7 show that wheel events over the title strip do not select the"
 
 [files."298-ipc-misbehaving-connection.t"]
-adapt = ["strip_kill_timeout"]
 assertions = 2
 tap_plan = 2
-pass = 1
-reason = "i3_only_semantics"
-reason_verified = true
-note = "The unchanged file's 500 workspace switches complete without a rejected command or compositor stall after the adapter removes only i3's `ipc_kill_timeout 500`; sway has no timeout setting and instead queues nonblocking writes, doubling the allocation until it exceeds 4 MB (`sway/sway/ipc-server.c:942-956`). Those small workspace events do not cross sway's size threshold, so the connection remains open after one second. Native test `non_reading_event_subscriber_is_disconnected_without_blocking_ipc` drives the real overflow path and verifies both disconnect and concurrent IPC liveness. The old note already identified this policy mismatch but left assertion 2 classified as a defect."
-[[files."298-ipc-misbehaving-connection.t".skip]]
-n = 2
-desc = "non-reading subscription socket closes after the i3 timeout"
-reason = "Sway disconnects a non-reading IPC client when its queued write buffer exceeds 4 MB, not after i3's configurable timeout; 500 small events do not reach that threshold."
-citation = "sway/sway/ipc-server.c:942-956"
+pass = 2
+note = "The unchanged file runs with its own `ipc_kill_timeout 500`, which `sway-to-kdl` translates to `ipc-kill-timeout-ms 500`. The 500 workspace switches complete without a stall, and the subscriber that never reads reaches EOF after the timeout. Sway has no such directive and only bounds the write buffer (`sway/sway/ipc-server.c:946-955`), so swayward leaves the timeout off unless configured. Native tests in `src/tests/ipc/events/lifecycle.rs` cover the timeout, the default without it, and the write-buffer limit."
 
 [files."299-regress-scratchpad-focus.t"]
 assertions = 1

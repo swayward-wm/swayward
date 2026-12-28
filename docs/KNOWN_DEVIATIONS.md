@@ -311,6 +311,17 @@ failure. See
 the [compatibility matrix](SWAY_COMPATIBILITY.md) for the supported subset and
 the [IPC oracle coverage](IPC_ORACLE_COVERAGE.md) for its test boundary.
 
+### IPC client timeout
+
+**Deliberate.**
+
+`ipc-kill-timeout-ms` disconnects an IPC client that stops reading for the given
+time. It is i3's `ipc_kill_timeout` (`i3/src/ipc.c:33-88`), which sway does not
+have: sway only disconnects a client whose write buffer grows too big
+(`sway/sway/ipc-server.c:946-955`). Swayward applies the same buffer limit and
+leaves the timeout off unless it is configured, where i3 defaults to 10 seconds.
+As in sway, `ipc_kill_timeout` is not a runtime command.
+
 ### Malformed IPC frames
 
 **Deliberate.**

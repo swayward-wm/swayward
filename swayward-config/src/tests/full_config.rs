@@ -980,6 +980,7 @@ fn parse() {
             popup_during_fullscreen: Smart,
             focus_on_window_activation: Urgent,
             urgent_timeout_ms: 500,
+            ipc_kill_timeout_ms: None,
             cursor: Cursor {
                 xcursor_theme: "breeze_cursors",
                 xcursor_size: 16,

@@ -10,7 +10,7 @@ use std::{env, io, process};
 use anyhow::Context;
 use async_channel::{Receiver, Sender};
 use calloop::io::Async;
-use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use futures_util::io::{AsyncRead, AsyncReadExt};
 use futures_util::{select_biased, AsyncWrite, FutureExt as _};
 use smithay::reexports::calloop::channel::{self, Event as ChannelEvent};
 use smithay::reexports::calloop::generic::Generic;
@@ -35,6 +35,7 @@ use crate::window::Mapped;
 mod event_bridge;
 mod query_state;
 mod requests;
+mod stall;
 mod transport;
 
 pub(crate) use event_bridge::ScratchpadEventOrder;
@@ -43,6 +44,7 @@ use event_bridge::WorkspaceEventTransaction;
 pub(crate) use query_state::ipc_outputs_snapshot;
 pub(crate) use query_state::{find_node_by_id, keyboard_layouts};
 use query_state::{query_reply, serialize_outcomes, QueryState};
+use stall::StallTimer;
 use transport::{
     bind_listener, default_socket_path, on_new_ipc_client, select_socket_path, socket_dir,
     ClientCtx, CommandRequest, EventStreamSender, RequestKind,

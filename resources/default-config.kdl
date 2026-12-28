@@ -375,6 +375,9 @@ hotkey-overlay {
 
 // urgent-timeout-ms 500
 
+// Disconnect IPC clients that stop reading for this long. Off by default, as in sway.
+// ipc-kill-timeout-ms 10000
+
 // Tell clients they are tiled, which removes rounded corners from clients that
 // honour the hint. This does not control xdg-decoration negotiation: swayward
 // always uses server-side decorations for tiled windows and honours the client's

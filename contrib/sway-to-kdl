@@ -1981,6 +1981,21 @@ class Translator:
             return False
         return True
 
+    def h_ipc_kill_timeout(self, d: Directive) -> bool:
+        # An i3 directive (i3/parser-specs/config.spec:366-369); sway has none.
+        # The last one wins (i3/src/config_directives.c:707-709).
+        match = re.fullmatch(r"ipc_kill_timeout\s+0*([0-9]{1,10})", d.text, re.IGNORECASE)
+        if match is None or int(match.group(1)) > 0xFFFFFFFF:
+            self.warn(
+                d.pos.path,
+                d.pos.line,
+                d.text,
+                "expected ipc_kill_timeout <milliseconds>, at most 4294967295",
+            )
+        else:
+            self.doc.body.set(Node("ipc-kill-timeout-ms", [int(match.group(1))]))
+        return True
+
     def h_primary_selection(self, d: Directive) -> bool:
         text = d.text
         if match := re.fullmatch(r"primary_selection\s+(\S+)", text, re.IGNORECASE):
@@ -3630,6 +3645,7 @@ HANDLERS: dict[str, Handler] = {
     "floating_modifier": Translator.h_floating_modifier,
     "focus_on_window_activation": Translator.h_focus_on_window_activation,
     "force_display_urgency_hint": Translator.h_force_display_urgency_hint,
+    "ipc_kill_timeout": Translator.h_ipc_kill_timeout,
     "primary_selection": Translator.h_primary_selection,
     "xwayland": Translator.h_xwayland,
     "mouse_warping": Translator.h_mouse_warping,
@@ -3758,7 +3774,8 @@ SINGULAR: dict[str, frozenset[str]] = {
     "": frozenset({
         "animations", "binds", "blur", "clipboard", "config-notification",
         "cursor", "debug", "environment", "focus-on-window-activation",
-        "gestures", "hotkey-overlay", "input", "layout", "overview",
+        "gestures", "hotkey-overlay", "input", "ipc-kill-timeout-ms", "layout",
+        "overview",
         "popup-during-fullscreen", "prefer-no-csd", "recent-windows",
         "screenshot-path", "switch-events", "urgent-timeout-ms",
         "xwayland-satellite",

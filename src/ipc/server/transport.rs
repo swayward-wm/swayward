@@ -18,6 +18,7 @@ struct EventStreamClient {
     pub(super) subscriptions: HashSet<String>,
     /// Shared with this client's [`EventStreamSender::tick`].
     pub(super) tick: Rc<Cell<bool>>,
+    pub(super) stall: StallTimer,
     pub(super) ctx: ClientCtx,
 }
 
@@ -119,6 +120,10 @@ pub(super) fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
         next_event_stream_id: server.next_event_stream_id.clone(),
         commands: server.commands.clone(),
     };
+    let stall = StallTimer::new(
+        state.swayward.event_loop.clone(),
+        state.swayward.config.clone(),
+    );
     let stream = match state.swayward.event_loop.adapt_io(stream) {
         Ok(stream) => stream,
         Err(err) => {
@@ -127,7 +132,7 @@ pub(super) fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
         }
     };
     let future = async move {
-        if let Err(err) = handle_client(ctx, stream).await {
+        if let Err(err) = handle_client(ctx, stream, stall).await {
             warn!("error handling IPC client: {err:?}");
         }
     };
@@ -139,6 +144,7 @@ pub(super) fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
 pub(super) async fn handle_client(
     ctx: ClientCtx,
     stream: Async<'static, UnixStream>,
+    mut stall: StallTimer,
 ) -> anyhow::Result<()> {
     let (mut read, mut write) = stream.split();
     loop {
@@ -177,8 +183,8 @@ pub(super) async fn handle_client(
             let msg_type = MessageType::Subscribe;
             let Subscriptions { applied, valid } = parse_subscriptions(&payload);
             if !valid && applied.is_empty() {
-                write
-                    .write_all(&encode(msg_type, r#"{"success": false}"#))
+                stall
+                    .write_all(&mut write, &encode(msg_type, r#"{"success": false}"#))
                     .await
                     .context("error writing IPC reply")?;
                 continue;
@@ -209,17 +215,17 @@ pub(super) async fn handle_client(
             } else {
                 r#"{"success": false}"#
             };
-            write
-                .write_all(&encode(msg_type, reply))
+            stall
+                .write_all(&mut write, &encode(msg_type, reply))
                 .await
                 .context("error writing IPC reply")?;
 
             if valid && subscriptions.iter().any(|event| event == "tick") {
-                write
-                    .write_all(&swayward_ipc::wire::encode_raw(
-                        SwayEventType::Tick as u32,
-                        FIRST_TICK,
-                    ))
+                stall
+                    .write_all(
+                        &mut write,
+                        &swayward_ipc::wire::encode_raw(SwayEventType::Tick as u32, FIRST_TICK),
+                    )
                     .await
                     .context("error writing initial tick event")?;
             }
@@ -231,6 +237,7 @@ pub(super) async fn handle_client(
                 write: Box::new(write),
                 subscriptions: subscriptions.into_iter().collect(),
                 tick,
+                stall,
                 ctx: ctx.clone(),
             })
             .await;
@@ -243,8 +250,11 @@ pub(super) async fn handle_client(
             None if raw_type == IPC_SYNC => br#"{"success": false}"#.to_vec(),
             None => br#"{"success":false,"error":"not implemented"}"#.to_vec(),
         };
-        write
-            .write_all(&swayward_ipc::wire::encode_raw_bytes(raw_type, &reply))
+        stall
+            .write_all(
+                &mut write,
+                &swayward_ipc::wire::encode_raw_bytes(raw_type, &reply),
+            )
             .await
             .context("error writing IPC reply")?;
     }
@@ -338,6 +348,7 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
         mut write,
         mut subscriptions,
         tick,
+        mut stall,
         ctx,
     } = client;
     let query_state = ctx.query_state.clone();
@@ -356,7 +367,7 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
         let write_ready = if write_buffer.is_empty() {
             futures_util::future::Either::Left(futures_util::future::pending())
         } else {
-            futures_util::future::Either::Right(write.write(&write_buffer))
+            futures_util::future::Either::Right(stall.write(&mut write, &write_buffer))
         };
         let input = select_biased! {
             _ = disconnect.recv().fuse() => return Ok(()),

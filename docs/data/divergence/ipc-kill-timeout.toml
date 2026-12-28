@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/ipc/server.rs", "swayward-config/src/config.rs", "swayward-config/src/decode.rs", "resources/default-config.kdl"]
+what = "`ipc-kill-timeout-ms` disconnects an IPC client whose socket accepts no bytes for the configured time. The timer lives in the new `src/ipc/server/stall.rs`."
+why = "i3's `ipc_kill_timeout` (i3/src/ipc.c:33-88) drops a client that stops reading. Sway has no such directive and only bounds the write buffer (sway/sway/ipc-server.c:946-955), so the setting is off by default. See #37."
