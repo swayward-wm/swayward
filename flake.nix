@@ -77,6 +77,11 @@
           cargoLock = {
             # NOTE: This is only used for Git dependencies
             allowBuiltinFetchGit = true;
+            # The pinned libdisplay-info commit is no longer on a branch in the
+            # fork, so provide its hash and let fetchgit fetch the SHA directly.
+            outputHashes = {
+              "libdisplay-info-0.3.0" = "sha256-aP/ZTATArRJDxAf8vXTVBh+UFQTVungUYXk5ifr70rI=";
+            };
             lockFile = ./Cargo.lock;
           };
 
