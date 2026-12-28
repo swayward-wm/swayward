@@ -8,7 +8,6 @@ use swayward_ipc::{
 };
 
 use crate::layout::tiling_tree::{IpcNode, Layout as TreeLayout, NodeId};
-use crate::layout::workspace::WorkspaceId;
 use crate::layout::{Layout, LayoutElement as _};
 use crate::swayward::{ContainerMarks, WindowMarks};
 use crate::utils::{with_toplevel_role, ResizeEdge};
@@ -27,7 +26,7 @@ pub(crate) use ids::{container_id, window_id, window_id_from_raw, workspace_id};
 use ids::{ipc_layout, orientation, output_id};
 pub(crate) use node::describe_tiling;
 use node::*;
-use outputs::describe_output_node;
+use outputs::{describe_output_node, output_focus_rank};
 pub use outputs::{describe_outputs, describe_outputs_with_power};
 #[cfg(test)]
 pub(crate) use outputs::{sway_subpixel_hinting, sway_transform};
@@ -93,12 +92,7 @@ pub fn describe_tree_with_power(
     focused_outputs.sort_by_key(|monitor| {
         (
             monitor.output() != active_output.unwrap_or(monitor.output()),
-            Reverse(
-                monitor
-                    .windows()
-                    .filter_map(|window| window.focus_timestamp())
-                    .max(),
-            ),
+            Reverse(output_focus_rank(monitor)),
         )
     });
     let focus = focused_outputs

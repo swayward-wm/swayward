@@ -38,8 +38,8 @@ use crate::swayward_render_elements;
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
 use crate::utils::{
-    ensure_min_max_size, ensure_min_max_size_maybe_zero, output_size, send_scale_transform,
-    ResizeEdge,
+    ensure_min_max_size, ensure_min_max_size_maybe_zero, get_monotonic_time, output_size,
+    send_scale_transform, ResizeEdge,
 };
 use crate::window::ResolvedWindowRules;
 
@@ -125,6 +125,9 @@ pub struct Workspace<W: LayoutElement> {
 
     /// This workspace's place in sway's one seat focus stack; see [`Self::focus_seq`].
     focus_seq: i64,
+
+    /// When [`Self::focus_seq`] was last raised; see [`Self::focus_timestamp`].
+    focus_timestamp: Option<Duration>,
 }
 
 static WORKSPACE_ID_COUNTER: IdCounter = IdCounter::new();
@@ -328,6 +331,7 @@ impl<W: LayoutElement> Workspace<W> {
             outer_gaps,
             id: WorkspaceId::next(),
             focus_seq: creation_focus_seq(),
+            focus_timestamp: None,
         }
     }
 
@@ -396,6 +400,7 @@ impl<W: LayoutElement> Workspace<W> {
             outer_gaps,
             id: WorkspaceId::next(),
             focus_seq: creation_focus_seq(),
+            focus_timestamp: None,
         }
     }
 
@@ -417,11 +422,24 @@ impl<W: LayoutElement> Workspace<W> {
     /// does (sway/sway/input/seat.c:1116-1128).
     pub fn mark_focused(&mut self) {
         self.focus_seq = WORKSPACE_FOCUS_COUNTER.next() as i64;
+        self.focus_timestamp = Some(get_monotonic_time());
     }
 
-    /// Restores a rank saved from [`Self::focus_seq`].
-    pub(super) fn set_focus_seq(&mut self, seq: i64) {
+    /// When this workspace was last raised in the seat focus stack, on the clock of the
+    /// windows' focus timestamps, so the two can be ranked together.
+    pub fn focus_timestamp(&self) -> Option<Duration> {
+        self.focus_timestamp
+    }
+
+    /// The workspace's place in the seat focus stack, for [`Self::restore_focus_rank`].
+    pub(super) fn focus_rank(&self) -> (i64, Option<Duration>) {
+        (self.focus_seq, self.focus_timestamp)
+    }
+
+    /// Restores a rank saved from [`Self::focus_rank`].
+    pub(super) fn restore_focus_rank(&mut self, (seq, timestamp): (i64, Option<Duration>)) {
         self.focus_seq = seq;
+        self.focus_timestamp = timestamp;
     }
 
     pub fn name(&self) -> Option<&String> {

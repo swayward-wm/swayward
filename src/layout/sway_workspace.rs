@@ -398,6 +398,15 @@ impl<W: LayoutElement> Layout<W> {
         self.switch_workspace(index);
     }
 
+    /// Focuses a workspace that `move workspace to output` moved, taking the output's sticky
+    /// floaters along only if `carry_sticky`.
+    pub fn activate_moved_workspace(&mut self, output: &Output, index: usize, carry_sticky: bool) {
+        self.focus_output(output);
+        if let Some(monitor) = self.active_monitor() {
+            monitor.activate_workspace_inner(index, None, carry_sticky);
+        }
+    }
+
     pub fn rename_sway_workspace(
         &mut self,
         old: Option<crate::command::WorkspaceTarget>,

@@ -637,7 +637,7 @@ impl<W: LayoutElement> Monitor<W> {
         self.activate_workspace_inner(idx, config, true);
     }
 
-    fn activate_workspace_inner(
+    pub(super) fn activate_workspace_inner(
         &mut self,
         idx: usize,
         config: Option<swayward_config::Animation>,
@@ -951,7 +951,10 @@ impl<W: LayoutElement> Monitor<W> {
 
         if activate {
             self.workspace_switch = None;
-            self.activate_workspace(idx);
+            // Only the seat's focused workspace arrives active. It is already the output's most
+            // recent one when sway focuses it, so the sticky floaters stay where they are
+            // (sway/desktop/output.c:76-86; sway/input/seat.c:1159-1164,1209-1221).
+            self.activate_workspace_inner(idx, None, false);
         }
 
         self.workspace_switch = None;

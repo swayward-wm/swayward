@@ -881,6 +881,120 @@ fn move_workspace_to_output_keeps_the_back_and_forth_record() {
     swayward.layout.verify_invariants();
 }
 
+/// `move workspace to output` ends by focusing the moved workspace's focus-inactive node
+/// (sway/commands/move.c:664-666), once per criteria match (sway/commands.c:305-323), so the
+/// last match keeps the focus. A match already on the output is focused too, and each match
+/// records the workspace focus left. Oracle scenarios i3-derived/8b2eea30ee35df2d and
+/// 461f78eb0f70c989 (i3 543-move-workspace-to-multiple-outputs.t); issue #36.
+#[test]
+fn criteria_move_workspace_to_output_focuses_the_last_match() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1280, 720));
+    f.add_output(2, (1280, 720));
+    let client = f.add_client();
+    for (output, workspace, mark) in [
+        ("headless-1", "1", "aa"),
+        ("headless-2", "3", "ab"),
+        ("headless-1", "5", "other"),
+    ] {
+        let place = format!("focus output {output}, workspace {workspace}");
+        let outcomes = crate::command::execute(f.niri_state(), &place);
+        assert!(outcomes.iter().all(|o| o.success), "{outcomes:?}");
+        map_test_window(&mut f, client, mark);
+        assert!(crate::command::execute(f.niri_state(), &format!("mark {mark}"))[0].success);
+    }
+
+    let mut run = |command: &str| {
+        let outcomes = crate::command::execute(f.niri_state(), command);
+        assert!(
+            outcomes.iter().all(|o| o.success),
+            "{command}: {outcomes:?}"
+        );
+        f.double_roundtrip(client);
+        let swayward = f.swayward();
+        swayward.layout.verify_invariants();
+        let workspaces = describe_workspaces(&swayward.layout, &swayward.global_space);
+        let names = |keep: fn(&swayward_ipc::Workspace) -> bool| {
+            workspaces
+                .iter()
+                .filter(|workspace| keep(workspace))
+                .map(|workspace| format!("{}@{}", workspace.name, workspace.output))
+                .collect::<Vec<_>>()
+        };
+        let focused_app = swayward.layout.focus().and_then(|mapped| {
+            crate::utils::with_toplevel_role(mapped.toplevel(), |role| role.app_id.clone())
+        });
+        (names(|w| w.focused), names(|w| w.visible), focused_app)
+    };
+
+    // Workspace 1 is already on the output; workspace 3 moves there and empties the other.
+    let (focused, visible, app) = run("[con_mark=a] move workspace to output headless-1");
+    assert_eq!(focused, ["3@headless-1"]);
+    assert!(visible.contains(&"3@headless-1".to_owned()), "{visible:?}");
+    assert!(!visible.contains(&"5@headless-1".to_owned()), "{visible:?}");
+    assert_eq!(app.as_deref(), Some("ab"));
+
+    // The first match took the focus before the second, so it is the previous workspace.
+    let (focused, _, app) = run("workspace back_and_forth");
+    assert_eq!(focused, ["1@headless-1"]);
+    assert_eq!(app.as_deref(), Some("aa"));
+
+    // Moving a hidden workspace to the other output focuses it there and leaves the source
+    // output's visible workspace alone.
+    let (focused, visible, app) = run("[con_mark=ab] move workspace to output headless-2");
+    assert_eq!(focused, ["3@headless-2"]);
+    assert_eq!(visible.len(), 2, "{visible:?}");
+    assert!(visible.contains(&"1@headless-1".to_owned()), "{visible:?}");
+    assert_eq!(app.as_deref(), Some("ab"));
+}
+
+/// The root's `focus` orders outputs by their topmost node in the seat's focus stack,
+/// whatever its kind (sway/ipc-json.c:786-803). The empty replacement workspace that `move
+/// workspace to output` raw-focuses counts (sway/tree/workspace.c:1148-1154), and so does a
+/// view focused before it moved to a workspace that never was. Oracle scenarios
+/// i3-derived/8b2eea30ee35df2d and 236d22f3f8a398cb; issue #36.
+#[test]
+fn root_focus_ranks_outputs_by_empty_workspaces_and_moved_views() {
+    let mut f = Fixture::new();
+    for n in 1..=3 {
+        f.add_output(n, (1280, 720));
+    }
+    let client = f.add_client();
+    let order = |f: &mut Fixture| {
+        let swayward = f.swayward();
+        let tree = describe_tree(
+            &swayward.layout,
+            &swayward.global_space,
+            &swayward.marks_by_window,
+            &swayward.marks_by_container,
+        );
+        tree.focus
+            .iter()
+            .filter_map(|id| tree.nodes.iter().find(|node| node.id == *id))
+            .filter_map(|node| node.name.clone())
+            .collect::<Vec<_>>()
+    };
+
+    for (output, app_id) in [("headless-2", "earlier"), ("headless-1", "moved")] {
+        let focus = format!("focus output {output}");
+        assert!(crate::command::execute(f.niri_state(), &focus)[0].success);
+        map_test_window(&mut f, client, app_id);
+    }
+    assert!(
+        crate::command::execute(f.niri_state(), "move workspace to output headless-3")[0].success
+    );
+    f.double_roundtrip(client);
+    assert_eq!(order(&mut f), ["headless-3", "headless-1", "headless-2"]);
+
+    // The view takes its place in the stack along to an output whose workspace ranks lower.
+    map_test_window(&mut f, client, "carried");
+    assert!(
+        crate::command::execute(f.niri_state(), "move container to output headless-2")[0].success
+    );
+    f.double_roundtrip(client);
+    assert_eq!(order(&mut f), ["headless-3", "headless-2", "headless-1"]);
+}
+
 /// `move workspace to output` detaches the workspace before naming the
 /// replacement for the emptied output (`workspace_move_to_output`,
 /// sway/sway/tree/workspace.c:1131-1161), and `workspace back_and_forth` has

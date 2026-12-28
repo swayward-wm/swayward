@@ -145,7 +145,11 @@ fn criteria_move_workspace_to_output_uses_the_matched_workspace() {
         Some("Can't find output with name/direction 'missing'")
     );
     assert_eq!(workspace_output(&mut f), "middle");
-    assert_eq!(f.swayward().layout.active_output().unwrap().name(), "west");
+    // Each successful move focused the moved workspace (sway/commands/move.c:664-666).
+    assert_eq!(
+        f.swayward().layout.active_output().unwrap().name(),
+        "middle"
+    );
 
     let mut f = Fixture::new();
     f.add_named_output_at("middle".into(), (100, 100), Some((100, 0)));
@@ -2439,4 +2443,91 @@ fn a_focused_dialog_swapped_into_a_fresh_tabbed_wrapper_leaves_it_unraised() {
         serde_json::json!([tabs[0]["id"], tabs[1]["id"]]),
         "{workspace:#}"
     );
+}
+
+/// Focusing the workspace `move workspace to output` moved carries the sticky floaters of the
+/// output's active workspace over, which sway reads after the move: the most recently focused of
+/// the two (sway/desktop/output.c:76-86; sway/input/seat.c:1159-1164,1209-1221). A moved
+/// workspace focused more recently than the target's therefore leaves them behind. Expectations
+/// captured from sway 1.12; issue #36.
+#[test]
+fn move_workspace_to_output_carries_sticky_floaters_only_from_a_more_recent_workspace() {
+    const STICK: [&str; 3] = ["@base", "@stick", "floating enable, sticky enable"];
+    let run = |steps: &[&str]| {
+        let mut f = Fixture::new();
+        f.add_output(1, (1280, 720));
+        f.add_output(2, (1280, 720));
+        let client = f.add_client();
+        for step in steps {
+            if let Some(app_id) = step.strip_prefix('@') {
+                map_test_window(&mut f, client, app_id);
+                continue;
+            }
+            let outcomes = crate::command::execute(f.niri_state(), step);
+            assert!(outcomes.iter().all(|o| o.success), "{step}: {outcomes:?}");
+            f.double_roundtrip(client);
+        }
+        let swayward = f.swayward();
+        swayward.layout.verify_invariants();
+        let stick = swayward
+            .layout
+            .workspaces()
+            .find(|(_, _, workspace)| {
+                workspace.windows().any(|mapped| {
+                    crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                        role.app_id.as_deref() == Some("stick")
+                    })
+                })
+            })
+            .and_then(|(_, _, workspace)| workspace.sway_name());
+        let focused = swayward.layout.active_workspace().unwrap().sway_name();
+        let output = swayward.layout.active_output().unwrap().name();
+        assert_eq!(output, "headless-2", "{steps:?}");
+        (stick.unwrap(), focused.unwrap())
+    };
+    let on = |stick: &str, focused: &str| (stick.to_owned(), focused.to_owned());
+
+    // The moved workspace was focused after the target's, though it is not focused now.
+    let mut steps = vec!["focus output headless-2, workspace 2"];
+    steps.extend(STICK);
+    steps.extend([
+        "focus output headless-1, workspace 3",
+        "@ab",
+        "mark ab",
+        "workspace 1",
+        "@aa",
+        "[con_mark=ab] move workspace to output headless-2",
+    ]);
+    assert_eq!(run(&steps), on("2", "3"));
+
+    // The moved workspace is the focused one.
+    let mut steps = vec!["focus output headless-2, workspace 2"];
+    steps.extend(STICK);
+    steps.extend([
+        "focus output headless-1, workspace 3",
+        "@ab",
+        "move workspace to output headless-2",
+    ]);
+    assert_eq!(run(&steps), on("2", "3"));
+
+    // The target's workspace was focused last, so its sticky floater comes along.
+    let mut steps = vec![
+        "focus output headless-1, workspace 3",
+        "@ab",
+        "mark ab",
+        "focus output headless-2, workspace 2",
+    ];
+    steps.extend(STICK);
+    steps.push("[con_mark=ab] move workspace to output headless-2");
+    assert_eq!(run(&steps), on("3", "3"));
+
+    // A match already on the output takes the floater from the workspace visible there.
+    let mut steps = vec!["focus output headless-2, workspace 3", "@ab", "mark ab"];
+    steps.push("workspace 2");
+    steps.extend(STICK);
+    steps.extend([
+        "focus output headless-1",
+        "[con_mark=ab] move workspace to output headless-2",
+    ]);
+    assert_eq!(run(&steps), on("3", "3"));
 }

@@ -166,25 +166,53 @@ fn output_properties(
 /// GET_TREE output node list every workspace on the output, not just the
 /// active one. Only workspaces the replies describe are included: an empty,
 /// non-persistent, inactive workspace is already gone in sway.
-fn output_focus(monitor: &crate::layout::monitor::Monitor<Mapped>) -> Vec<i64> {
+fn workspaces_by_focus(
+    monitor: &crate::layout::monitor::Monitor<Mapped>,
+) -> Vec<&crate::layout::workspace::Workspace<Mapped>> {
     let active = monitor.active_workspace_ref().id();
-    let described = |id: WorkspaceId| {
-        monitor.sway_workspaces().any(|(_, workspace)| {
-            workspace.id() == id && (workspace.must_be_kept() || id == active)
-        })
-    };
     // The seat focus stack is one list across outputs, so a workspace evacuated from a
     // disabled output keeps its rank among the survivor's (sway/sway/tree/output.c:205-253).
     let mut workspaces = monitor
         .sway_workspaces()
         .map(|(_, workspace)| workspace)
-        .filter(|workspace| described(workspace.id()))
+        .filter(|workspace| workspace.must_be_kept() || workspace.id() == active)
         .collect::<Vec<_>>();
     workspaces.sort_by_key(|workspace| std::cmp::Reverse(workspace.focus_seq()));
     workspaces
+}
+
+fn output_focus(monitor: &crate::layout::monitor::Monitor<Mapped>) -> Vec<i64> {
+    workspaces_by_focus(monitor)
         .into_iter()
         .map(|workspace| workspace_id(workspace.id().get()))
         .collect()
+}
+
+/// The output's rank in sway's seat focus stack, higher for more recent.
+///
+/// Sway orders the root's `focus` by each output's topmost node of any kind
+/// (`focus_inactive_children_iterator`, sway/sway/ipc-json.c:786-803). An empty workspace
+/// counts, such as the replacement `workspace_move_to_output` raw-focuses
+/// (sway/sway/tree/workspace.c:1148-1154), and so does a view that was focused before it
+/// moved to a workspace that never was. Outputs never focused keep their workspaces'
+/// creation order.
+pub(super) fn output_focus_rank(
+    monitor: &crate::layout::monitor::Monitor<Mapped>,
+) -> (Option<std::time::Duration>, Option<i64>) {
+    let workspaces = workspaces_by_focus(monitor);
+    let newest = workspaces
+        .iter()
+        .filter_map(|workspace| workspace.focus_timestamp())
+        .chain(
+            monitor
+                .windows()
+                .filter_map(|window| window.focus_timestamp()),
+        )
+        .max();
+    (
+        newest,
+        workspaces.first().map(|workspace| workspace.focus_seq()),
+    )
 }
 
 pub(super) fn describe_output_node(

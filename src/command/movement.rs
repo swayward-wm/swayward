@@ -509,10 +509,48 @@ pub(super) fn move_workspace_to_output(
         Ok(output) => output,
         Err(error) => return failure(error),
     };
-    state
-        .swayward
-        .layout
-        .move_workspace_to_output_by_id(workspace_id, Some(reference), &output);
+    let layout = &mut state.swayward.layout;
+    let focus = !layout.global_fullscreen_active();
+    let switched = layout.active_workspace().map(|workspace| workspace.id()) != Some(workspace_id);
+    // The switch takes sticky floaters from the target output's active workspace, which sway
+    // reads only once the moved workspace is there: the most recently focused of the two
+    // (sway/desktop/output.c:76-86; sway/input/seat.c:1159-1164,1209-1221). If that is the
+    // moved workspace, nothing is carried.
+    let carry_sticky = reference == output
+        || layout.monitor_for_output(&output).is_some_and(|monitor| {
+            let moved = layout.find_workspace_by_id(workspace_id);
+            moved.is_some_and(|(_, moved)| {
+                monitor.active_workspace_ref().focus_seq() > moved.focus_seq()
+            })
+        });
+    if focus {
+        // Settle the focus-inactive node before the switch carries the sticky floaters over,
+        // as `seat_get_focus_inactive` runs before `seat_set_focus` does that
+        // (sway/input/seat.c:1209-1221).
+        if let Some(workspace) = layout.workspace_mut(workspace_id) {
+            if switched {
+                workspace.raise_tiling_focus_on_switch();
+            }
+            workspace.focus_inactive_below_workspace();
+        }
+    }
+    layout.move_workspace_to_output_by_id(workspace_id, Some(reference), &output);
+    // `cmd_move_workspace` ends by focusing the moved workspace's focus-inactive node, even
+    // when the workspace was not focused or was already on that output
+    // (sway/commands/move.c:664-666). Global fullscreen denies that focus
+    // (sway/input/seat.c:1148-1156).
+    if focus && switched {
+        let index = layout
+            .workspaces()
+            .find(|(_, _, workspace)| workspace.id() == workspace_id)
+            .map(|(_, index, _)| index);
+        if let Some(index) = index {
+            layout.activate_moved_workspace(&output, index, carry_sticky);
+            // With several criteria matches each one is a seat focus change of its own, so
+            // the next match's `back_and_forth` record is this workspace.
+            layout.sync_seat_workspace();
+        }
+    }
     state.swayward.queue_redraw_all();
     success()
 }
