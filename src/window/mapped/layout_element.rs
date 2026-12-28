@@ -412,7 +412,14 @@ impl LayoutElement for Mapped {
     }
 
     fn set_untiled(&mut self, untiled: bool) {
+        if self.is_untiled == untiled {
+            return;
+        }
         self.is_untiled = untiled;
+        // The layout sends a pending configure right after this, so the tiled
+        // edges must change with the size. A client that sees the new size with
+        // the old edges first commits a size sway never asks for.
+        self.update_tiled_state(self.prefer_no_csd);
     }
 
     fn has_xdg_decoration(&self) -> bool {

@@ -112,6 +112,9 @@ pub struct Mapped {
     /// Whether this window is a floating root, configured without tiled edges.
     is_untiled: bool,
 
+    /// The `prefer-no-csd` value last given to [`Self::update_tiled_state`].
+    prefer_no_csd: bool,
+
     /// Client geometry captured when the window first mapped.
     natural_size: Size<i32, Logical>,
 

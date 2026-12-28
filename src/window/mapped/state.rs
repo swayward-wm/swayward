@@ -24,6 +24,7 @@ impl Mapped {
             is_active_in_column: true,
             is_floating: false,
             is_untiled: false,
+            prefer_no_csd: false,
             natural_size,
             is_window_cast_target: false,
             shortcuts_inhibit_policy: ShortcutsInhibitPolicy::Default,
@@ -433,7 +434,8 @@ impl Mapped {
 
     /// Sway clears the tiled edges of a floating view and sets them on a tiled one
     /// (`container_set_floating`, sway/tree/container.c:955-956, 998-999).
-    pub fn update_tiled_state(&self, prefer_no_csd: bool) {
+    pub fn update_tiled_state(&mut self, prefer_no_csd: bool) {
+        self.prefer_no_csd = prefer_no_csd;
         let force_tiled = self.rules.tiled_state.or(self.is_untiled.then_some(false));
         update_tiled_state(self.toplevel(), prefer_no_csd, force_tiled);
     }

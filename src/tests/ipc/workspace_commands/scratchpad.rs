@@ -1683,3 +1683,55 @@ fn closing_the_scratchpad_view_of_a_shown_split_keeps_the_split_in_the_scratchpa
         );
     }
 }
+
+/// Sway clears the tiled edges in `container_set_floating`
+/// (sway/tree/container.c:955-956) before it configures the floating view, so
+/// the client sees the floating size and the untiled state together. A first
+/// configure that still carries the tiled edges makes a grid-snapping client
+/// (foot) commit the exact size, and a split that follows keeps that box
+/// (random seed 249, step 20).
+#[test]
+fn scratchpad_show_configures_the_floating_size_without_tiled_edges_once() {
+    use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel::State;
+
+    let config = swayward_config::Config {
+        prefer_no_csd: true,
+        ..Default::default()
+    };
+    let (mut f, _) = ipc_fixture_with_config(config);
+    f.add_output(1, (1280, 720));
+    let client = f.add_client();
+    map_scratchpad_test_window(&mut f, client, "a");
+    let surface = map_scratchpad_test_window(&mut f, client, "b");
+    let window = f.client(client).window(&surface);
+    let tiled = window.recent_configures().last().unwrap().clone();
+    assert!(tiled.states.contains(&State::TiledLeft), "{tiled}");
+    window.ack_last_and_commit();
+    f.double_roundtrip(client);
+
+    run_scratchpad_commands(&mut f, &["move scratchpad"]);
+    f.double_roundtrip(client);
+    f.client(client)
+        .window(&surface)
+        .recent_configures()
+        .count();
+    run_scratchpad_commands(&mut f, &["scratchpad show"]);
+    f.double_roundtrip(client);
+
+    let window = f.client(client).window(&surface);
+    let shown = window.recent_configures().cloned().collect::<Vec<_>>();
+    assert_eq!(shown.len(), 1, "one configure for the float: {shown:#?}");
+    assert_eq!(shown[0].size, (640, 540));
+    assert!(!shown[0].states.contains(&State::TiledLeft), "{}", shown[0]);
+
+    // The split hands the tiled edges back with the child's size, also at once
+    // (`container_split`, sway/tree/container.c:1535-1536).
+    window.ack_last_and_commit();
+    f.double_roundtrip(client);
+    run_scratchpad_commands(&mut f, &["splitv"]);
+    f.double_roundtrip(client);
+    let window = f.client(client).window(&surface);
+    let split = window.recent_configures().cloned().collect::<Vec<_>>();
+    assert_eq!(split.len(), 1, "one configure for the split: {split:#?}");
+    assert!(split[0].states.contains(&State::TiledLeft), "{}", split[0]);
+}
