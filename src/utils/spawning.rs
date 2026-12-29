@@ -12,9 +12,9 @@ use anyhow::{bail, Context};
 use atomic::Atomic;
 use futures_util::AsyncWriteExt;
 use libc::{getrlimit, rlim_t, rlimit, setrlimit, RLIMIT_NOFILE};
-use niri_config::Environment;
 use smithay::reexports::rustix;
 use smithay::wayland::xdg_activation::XdgActivationToken;
+use swayward_config::Environment;
 
 use crate::utils::expand_home;
 
@@ -26,7 +26,7 @@ pub static CHILD_DISPLAY: RwLock<Option<String>> = RwLock::new(None);
 static ORIGINAL_NOFILE_RLIMIT_CUR: Atomic<rlim_t> = Atomic::new(0);
 static ORIGINAL_NOFILE_RLIMIT_MAX: Atomic<rlim_t> = Atomic::new(0);
 
-type Message = (Vec<String>, Option<XdgActivationToken>);
+type Message = (Vec<String>, Option<XdgActivationToken>, bool);
 pub struct Spawner(async_channel::Sender<Message>);
 
 impl Spawner {
@@ -38,11 +38,11 @@ impl Spawner {
             .spawn(move || {
                 async_io::block_on(async {
                     let mut spawnserver = prepare_spawnserver();
-                    while let Ok((command, token)) = receiver.recv().await {
+                    while let Ok((command, token, set_startup_id)) = receiver.recv().await {
                         let Some((command, args)) = command.split_first() else {
                             continue;
                         };
-                        let spawnee = prepare_command(command, args, token);
+                        let spawnee = prepare_command(command, args, token, set_startup_id);
 
                         let server = spawnserver.take();
                         if let Some(server) = server {
@@ -61,13 +61,22 @@ impl Spawner {
 
     /// Spawns the command to run independently of the compositor.
     pub fn spawn(&self, command: Vec<String>, token: Option<XdgActivationToken>) {
+        self.spawn_with_startup_id(command, token, true);
+    }
+
+    fn spawn_with_startup_id(
+        &self,
+        command: Vec<String>,
+        token: Option<XdgActivationToken>,
+        set_startup_id: bool,
+    ) {
         let _span = tracy_client::span!();
 
         if command.is_empty() {
             return;
         }
 
-        if let Err(err) = self.0.send_blocking((command, token)) {
+        if let Err(err) = self.0.send_blocking((command, token, set_startup_id)) {
             warn!("error sending command to the spawning thread: {err:?}");
         }
     }
@@ -81,6 +90,34 @@ impl Spawner {
     pub fn spawn_sh(&self, command: String, token: Option<XdgActivationToken>) {
         self.spawn(vec![String::from("sh"), String::from("-c"), command], token);
     }
+
+    pub fn spawn_sh_without_startup_id(&self, command: String, token: Option<XdgActivationToken>) {
+        self.spawn_with_startup_id(
+            vec![String::from("sh"), String::from("-c"), command],
+            token,
+            false,
+        );
+    }
+}
+
+static SPAWNER: std::sync::OnceLock<Spawner> = std::sync::OnceLock::new();
+
+pub fn spawn<T: AsRef<OsStr>>(command: Vec<T>, token: Option<XdgActivationToken>) {
+    let command = command
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+        .collect();
+    SPAWNER.get_or_init(Spawner::new).spawn(command, token);
+}
+
+pub fn spawn_sh(command: String, token: Option<XdgActivationToken>) {
+    SPAWNER.get_or_init(Spawner::new).spawn_sh(command, token);
+}
+
+pub fn spawn_sh_without_startup_id(command: String, token: Option<XdgActivationToken>) {
+    SPAWNER
+        .get_or_init(Spawner::new)
+        .spawn_sh_without_startup_id(command, token);
 }
 
 /// Increases the nofile rlimit to the maximum and stores the original value.
@@ -138,6 +175,7 @@ fn prepare_command(
     command: impl AsRef<OsStr>,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     token: Option<XdgActivationToken>,
+    set_startup_id: bool,
 ) -> async_process::Command {
     let _span = tracy_client::span!();
 
@@ -190,7 +228,11 @@ fn prepare_command(
 
     if let Some(token) = token.as_ref() {
         process.env("XDG_ACTIVATION_TOKEN", token.as_str());
-        process.env("DESKTOP_STARTUP_ID", token.as_str());
+        if set_startup_id {
+            process.env("DESKTOP_STARTUP_ID", token.as_str());
+        } else {
+            process.env_remove("DESKTOP_STARTUP_ID");
+        }
     }
 
     unsafe {
@@ -212,7 +254,7 @@ fn prepare_command(
 pub fn run_spawnserver() -> anyhow::Result<()> {
     let mut limits = env::args().skip(1).map(|arg| arg.parse::<rlim_t>());
     let (Some(Ok(cur)), Some(Ok(max))) = (limits.next(), limits.next()) else {
-        bail!("usage: niri-spawnserver <nofile_rlim_cur> <nofile_rlim_max>");
+        bail!("usage: swayward-spawnserver <nofile_rlim_cur> <nofile_rlim_max>");
     };
     ORIGINAL_NOFILE_RLIMIT_CUR.store(cur, Ordering::Relaxed);
     ORIGINAL_NOFILE_RLIMIT_MAX.store(max, Ordering::Relaxed);
@@ -302,6 +344,10 @@ pub fn run_spawnserver() -> anyhow::Result<()> {
 }
 
 fn prepare_spawnserver() -> Option<async_process::Child> {
+    if cfg!(test) {
+        return None;
+    }
+
     let _span = tracy_client::span!();
 
     let mut spawnserver = if std::fs::exists("/proc/self/exe").map_err(|_| ()) == Ok(true) {
@@ -310,7 +356,7 @@ fn prepare_spawnserver() -> Option<async_process::Child> {
         std::process::Command::new(env::current_exe().ok()?)
     };
 
-    spawnserver.arg0("niri-spawnserver");
+    spawnserver.arg0("swayward-spawnserver");
     let limit_args = [&ORIGINAL_NOFILE_RLIMIT_CUR, &ORIGINAL_NOFILE_RLIMIT_MAX]
         .map(|limit| limit.load(Ordering::SeqCst).to_string());
     spawnserver.args(limit_args);

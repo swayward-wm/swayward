@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Context as _;
 use futures_util::StreamExt as _;
-use niri_config::{Action, Bind, BoundAction, Key, Trigger};
 use serde::Deserialize;
 use smithay::backend::input::InputTime;
 use smithay::wayland::xdg_activation::XdgActivationState;
+use swayward_config::{Action, Bind, Key, MouseRegions, Trigger};
 use zbus::blocking::object_server::InterfaceRef;
 use zbus::fdo::{self};
 use zbus::interface;
@@ -62,10 +62,8 @@ impl GlobalShortcutsPortalBinds {
     pub fn ungrab_accelerators(&mut self, actions: &[ActionId]) -> bool {
         let mut unbound = false;
         self.binds.retain(|bind| {
-            let BoundAction::Both {
-                press: Action::GlobalShortcutActivateAction(bound_action),
-                ..
-            } = bind.action
+            let (Action::GlobalShortcutActivateAction(bound_action)
+            | Action::GlobalShortcutDeactivateAction(bound_action)) = bind.action
             else {
                 // We only ever create this pattern of Bind in `binds`.
                 unreachable!()
@@ -134,19 +132,24 @@ impl GlobalShortcutsPortalBinds {
             // action.
             return action;
         }
-        self.binds.push(Bind {
-            key,
-            action: BoundAction::Both {
-                press: Action::GlobalShortcutActivateAction(action),
-                release: Action::GlobalShortcutDeactivateAction(action),
-            },
-            repeat: false,
-            pass_through: None,
-            cooldown: None,
-            allow_when_locked: false,
-            allow_inhibiting: true,
-            hotkey_overlay_title: None,
-        });
+        for (action_variant, release) in [
+            (Action::GlobalShortcutActivateAction(action), false),
+            (Action::GlobalShortcutDeactivateAction(action), true),
+        ] {
+            self.binds.push(Bind {
+                key,
+                action: action_variant,
+                mouse_regions: MouseRegions::empty(),
+                input_device: "*".into(),
+                group: None,
+                release,
+                repeat: false,
+                cooldown: None,
+                allow_when_locked: false,
+                allow_inhibiting: true,
+                hotkey_overlay_title: None,
+            });
+        }
         action
     }
 
@@ -604,8 +607,8 @@ fn convert_gnome_modifiers(input: &str) -> Result<Cow<'_, str>, &str> {
 
 #[cfg(test)]
 mod tests {
-    use niri_config::{ModKey, Modifiers, Trigger};
     use smithay::input::keyboard::Keysym;
+    use swayward_config::{ModKey, Modifiers, Trigger};
 
     use super::*;
 

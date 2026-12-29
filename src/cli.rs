@@ -1,20 +1,20 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
-use niri_ipc::{Action, OutputAction};
 
-use crate::utils::version;
+use crate::utils::{long_version, version};
 
 #[derive(Parser)]
-#[command(author, version = version(), about, long_about = None)]
+#[command(author, version = version(), long_version = long_version(), about, long_about = None)]
 #[command(args_conflicts_with_subcommands = true)]
 #[command(subcommand_value_name = "SUBCOMMAND")]
 #[command(subcommand_help_heading = "Subcommands")]
 pub struct Cli {
-    /// Path to config file (default: `$XDG_CONFIG_HOME/niri/config.kdl`).
+    /// Path to config file (default: `$XDG_CONFIG_HOME/swayward/config.kdl`).
     ///
-    /// This can also be set with the `NIRI_CONFIG` environment variable. If both are set, the
+    /// This can also be set with the `SWAYWARD_CONFIG` environment variable. If both are set, the
     /// command line argument takes precedence.
     #[arg(short, long)]
     pub config: Option<PathBuf>,
@@ -27,92 +27,94 @@ pub struct Cli {
     pub session: bool,
     /// Command to run upon compositor startup.
     #[arg(last = true)]
-    pub command: Vec<String>,
+    pub command: Vec<OsString>,
 
     #[command(subcommand)]
     pub subcommand: Option<Sub>,
 }
 
+#[cfg(test)]
+mod tests {
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn version_flag_reports_the_swayward_version_then_the_niri_base() {
+        let Err(error) = Cli::try_parse_from(["swayward", "--version"]) else {
+            panic!("--version should exit through clap")
+        };
+
+        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "swayward {}\nniri base: {}\n",
+                crate::utils::version(),
+                crate::utils::NIRI_BASE
+            )
+        );
+        assert!(
+            crate::utils::version().starts_with(&format!("{} (", crate::utils::SWAYWARD_VERSION))
+        );
+    }
+
+    #[test]
+    fn short_version_flag_prints_only_the_version_line() {
+        let Err(error) = Cli::try_parse_from(["swayward", "-V"]) else {
+            panic!("-V should exit through clap")
+        };
+
+        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(
+            error.to_string(),
+            format!("swayward {}\n", crate::utils::version())
+        );
+    }
+
+    #[test]
+    fn niri_base_matches_the_fork_base_record() {
+        let record = include_str!("../docs/FORK-BASE.md");
+        let commit = record
+            .split("commit ")
+            .nth(1)
+            .and_then(|rest| rest.get(..40))
+            .expect("docs/FORK-BASE.md names the full base commit");
+        let short = crate::utils::NIRI_BASE.split_whitespace().next().unwrap();
+
+        assert!(
+            short.len() >= 8 && commit.starts_with(short),
+            "NIRI_BASE {:?} does not match docs/FORK-BASE.md (commit {commit})",
+            crate::utils::NIRI_BASE
+        );
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Sub {
-    /// Communicate with the running niri instance.
+    /// The legacy msg client was removed; use swaymsg.
+    #[command(hide = true)]
     Msg {
-        #[command(subcommand)]
-        msg: Msg,
-        /// Format output as JSON.
-        #[arg(short, long)]
-        json: bool,
-        /// Print the IPC request as JSON instead of sending it.
-        #[arg(long)]
-        print_request: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
     },
     /// Validate the config file.
     Validate {
-        /// Path to config file (default: `$XDG_CONFIG_HOME/niri/config.kdl`).
+        /// Path to config file (default: `$XDG_CONFIG_HOME/swayward/config.kdl`).
         ///
-        /// This can also be set with the `NIRI_CONFIG` environment variable. If both are set, the
-        /// command line argument takes precedence.
+        /// This can also be set with the `SWAYWARD_CONFIG` environment variable. If both are set,
+        /// the command line argument takes precedence.
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Fail, instead of warning, when a bind or window rule holds a sway command that would be
+        /// refused.
+        #[arg(long)]
+        strict: bool,
     },
     /// Cause a panic to check if the backtraces are good.
     Panic,
     /// Generate shell completions.
     Completions { shell: CompletionShell },
-}
-
-#[derive(Subcommand)]
-pub enum Msg {
-    /// List connected outputs.
-    Outputs,
-    /// List workspaces.
-    Workspaces,
-    /// List open windows.
-    Windows,
-    /// List open layer-shell surfaces.
-    Layers,
-    /// Get the configured keyboard layouts.
-    KeyboardLayouts,
-    /// Print information about the focused output.
-    FocusedOutput,
-    /// Print information about the focused window.
-    FocusedWindow,
-    /// Pick a window with the mouse and print information about it.
-    PickWindow,
-    /// Pick a color from the screen with the mouse.
-    PickColor,
-    /// Perform an action.
-    Action {
-        #[command(subcommand)]
-        action: Action,
-    },
-    /// Change output configuration temporarily.
-    ///
-    /// The configuration is changed temporarily and not saved into the config file. If the output
-    /// configuration subsequently changes in the config file, these temporary changes will be
-    /// forgotten.
-    Output {
-        /// Output name.
-        ///
-        /// Run `niri msg outputs` to see the output names.
-        #[arg()]
-        output: String,
-        /// Configuration to apply.
-        #[command(subcommand)]
-        action: OutputAction,
-    },
-    /// Start continuously receiving events from the compositor.
-    EventStream,
-    /// Print the version of the running niri instance.
-    Version,
-    /// Request an error from the running niri instance.
-    RequestError,
-    /// Print the overview state.
-    OverviewState,
-    /// List screencasts.
-    Casts,
-    /// Send a raw JSON request to the compositor, reading from stdin.
-    RawRequest,
 }
 
 #[derive(Clone, Debug, clap::ValueEnum)]

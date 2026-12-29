@@ -1,0 +1,5 @@
+[[edit]]
+migrated = true
+paths = ["Cargo.toml", "resources/swayward-portals.conf"]
+what = "keep niri's GNOME capture integration as an intentional product deviation from sway while routing general desktop portals through GTK, disabling unsupported RemoteDesktop, retaining xdg-desktop-portal-wlr as an optional fallback, and recommending the GTK, GNOME, and gnome-keyring backends in package metadata."
+why = ""

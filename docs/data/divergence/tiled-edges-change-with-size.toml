@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/window/mapped/layout_element.rs", "src/window/mapped/mod.rs", "src/window/mapped/state.rs"]
+what = "`Mapped::set_untiled` updates the pending tiled edges when a window becomes or stops being a floating root, using the last `prefer-no-csd` value."
+why = "Sway sets the tiled edges in `container_set_floating` and `container_split` (sway/tree/container.c:955-956, 1535-1536), before the configure. Swayward refreshed them only on the next cycle, so the first floating configure still carried the tiled edges and foot committed a size it does not snap to its grid."

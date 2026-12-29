@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/layout/workspace.rs"]
+what = "Apply live outer gaps through the command AST's named side selectors."
+why = "Keep side selection typed across parsing and layout, without relying on positional arrays."

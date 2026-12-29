@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/protocols/output_management.rs", "src/tests/output_management.rs"]
+what = "Merge an applied output-management configuration onto the existing runtime output config instead of replacing it, preserving entries for outputs omitted by the client, and test omitted-output and disconnected-output reconnection."
+why = "Output-management clients such as Kanshi apply profiles that omit a temporarily disconnected output; replacing the whole list dropped that output's per-output layout overrides until restart."

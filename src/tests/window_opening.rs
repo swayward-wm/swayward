@@ -1,8 +1,8 @@
 use std::fmt::{self, Write as _};
 
 use insta::assert_snapshot;
-use niri_config::Config;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use swayward_config::Config;
 
 use super::*;
 use crate::layout::LayoutElement as _;
@@ -33,7 +33,7 @@ fn simple_no_workspaces() {
     let window = f.client(id).window(&surface);
     assert_snapshot!(
         window.format_recent_configures(),
-        @"size: 100 × 688, bounds: 1248 × 688, states: []"
+        @"size: 1280 × 720, bounds: 1280 × 720, states: []"
     );
 }
 
@@ -51,7 +51,7 @@ fn simple() {
     let window = f.client(id).window(&surface);
     assert_snapshot!(
         window.format_recent_configures(),
-        @"size: 936 × 1048, bounds: 1888 × 1048, states: []"
+        @"size: 0 × 0, bounds: 1920 × 1080, states: []"
     );
 
     window.attach_new_buffer();
@@ -61,7 +61,7 @@ fn simple() {
     let window = f.client(id).window(&surface);
     assert_snapshot!(
         window.format_recent_configures(),
-        @"size: 936 × 1048, bounds: 1888 × 1048, states: [Activated]"
+        @"size: 1920 × 1080, bounds: 1920 × 1080, states: [Activated]"
     );
 }
 
@@ -141,23 +141,6 @@ impl fmt::Display for SetParent {
             SetParent::AfterInitial(m) => write!(f, "A{m}")?,
         }
         Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
-enum DefaultSize {
-    WindowChooses,
-    Proportion(&'static str),
-    Fixed(&'static str),
-}
-
-impl fmt::Display for DefaultSize {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DefaultSize::WindowChooses => write!(f, "U"),
-            DefaultSize::Proportion(prop) => write!(f, "P{prop}"),
-            DefaultSize::Fixed(fixed) => write!(f, "F{fixed}"),
-        }
     }
 }
 
@@ -378,8 +361,8 @@ window-rule {{
         f.double_roundtrip(id);
     }
 
-    let niri = f.niri();
-    let (mon, ws_idx, ws, mapped) = niri
+    let swayward = f.swayward();
+    let (mon, ws_idx, ws, mapped) = swayward
         .layout
         .workspaces()
         .find_map(|(mon, ws_idx, ws)| {
@@ -405,7 +388,7 @@ window-rule {{
     // If the window ended up fullscreen, unfullscreen it and output the configure.
     let mut post_unfullscreen = String::new();
     if is_fullscreen {
-        f.niri().layout.set_fullscreen(&win, false);
+        f.swayward().layout.set_fullscreen(&win, false);
         f.double_roundtrip(id);
 
         let window = f.client(id).window(&surface);
@@ -436,22 +419,16 @@ post-map configures:
 
 #[test]
 fn target_size() {
-    if std::env::var_os("RUN_SLOW_TESTS").is_none() {
-        eprintln!("ignoring slow test");
-        return;
-    }
-
     store_and_increase_nofile_rlimit();
 
-    // Here we test a massive powerset of settings that can affect the window size:
+    // Exercise the sizing rules that can change a sole i3 leaf. Fixed and proportional
+    // column widths and window heights, and within-column tab strips, do not affect it.
     //
     // * want fullscreen
     // * open-fullscreen
     // * open-maximized
     // * open-floating
-    // * default-column-width
     // * border
-    // * default-column-display normal, tabbed
 
     let open_fullscreen = [None, Some("false"), Some("true")];
     let want_fullscreen = [
@@ -464,57 +441,46 @@ fn target_size() {
     ];
     let open_maximized = [None, Some("true")];
     let open_floating = [None, Some("true")];
-    let default_column_width = [
-        None,
-        Some(DefaultSize::WindowChooses),
-        Some(DefaultSize::Proportion("0.25")),
-        Some(DefaultSize::Fixed("1000")),
-    ];
-    let default_window_height = [
-        None,
-        Some(DefaultSize::WindowChooses),
-        Some(DefaultSize::Proportion("0.5")),
-        Some(DefaultSize::Fixed("500")),
-    ];
     let border = [false, true];
-    let tabbed = [false, true];
 
     let mut powerset = Vec::new();
-    for fs in open_fullscreen {
-        for wfs in want_fullscreen {
-            for om in open_maximized {
-                for of in open_floating {
-                    for dw in default_column_width {
-                        for dh in default_window_height {
-                            for b in border {
-                                for t in tabbed {
-                                    powerset.push((fs, wfs, om, of, dw, dh, b, t));
-                                }
-                            }
-                        }
+    for open_fullscreen in open_fullscreen {
+        for want_fullscreen in want_fullscreen {
+            for open_maximized in open_maximized {
+                for open_floating in open_floating {
+                    for border in border {
+                        powerset.push(TargetSizeCase {
+                            open_fullscreen,
+                            want_fullscreen,
+                            open_maximized,
+                            open_floating,
+                            border,
+                        });
                     }
                 }
             }
         }
     }
 
-    powerset
-        .into_par_iter()
-        .for_each(|(fs, wfs, om, of, dw, dh, b, t)| {
-            check_target_size(fs, wfs, om, of, dw, dh, b, t);
-        });
+    powerset.into_par_iter().for_each(check_target_size);
 }
 
-fn check_target_size(
-    open_fullscreen: Option<&str>,
+struct TargetSizeCase {
+    open_fullscreen: Option<&'static str>,
     want_fullscreen: WantFullscreen,
-    open_maximized: Option<&str>,
-    open_floating: Option<&str>,
-    default_width: Option<DefaultSize>,
-    default_height: Option<DefaultSize>,
+    open_maximized: Option<&'static str>,
+    open_floating: Option<&'static str>,
     border: bool,
-    tabbed: bool,
-) {
+}
+
+fn check_target_size(case: TargetSizeCase) {
+    let TargetSizeCase {
+        open_fullscreen,
+        want_fullscreen,
+        open_maximized,
+        open_floating,
+        border,
+    } = case;
     let mut snapshot_desc = Vec::new();
     let mut snapshot_suffix = Vec::new();
 
@@ -545,35 +511,9 @@ window-rule {
         snapshot_suffix.push(format!("of{x}"));
     }
 
-    if let Some(x) = default_width {
-        let value = match x {
-            DefaultSize::WindowChooses => String::new(),
-            DefaultSize::Proportion(prop) => format!("proportion {prop};"),
-            DefaultSize::Fixed(fixed) => format!("fixed {fixed};"),
-        };
-        writeln!(config, "    default-column-width {{ {value} }}").unwrap();
-
-        snapshot_suffix.push(format!("dw{x}"));
-    }
-
-    if let Some(x) = default_height {
-        let value = match x {
-            DefaultSize::WindowChooses => String::new(),
-            DefaultSize::Proportion(prop) => format!("proportion {prop};"),
-            DefaultSize::Fixed(fixed) => format!("fixed {fixed};"),
-        };
-        writeln!(config, "    default-window-height {{ {value} }}").unwrap();
-
-        snapshot_suffix.push(format!("dh{x}"));
-    }
-
     if border {
         writeln!(config, "    border {{ on; }}").unwrap();
         snapshot_suffix.push(String::from("b"));
-    }
-
-    if tabbed {
-        writeln!(config, "    default-column-display \"tabbed\"").unwrap();
     }
 
     config.push('}');
@@ -584,18 +524,6 @@ window-rule {
             snapshot_desc.push(format!("want fullscreen: {x}"));
             snapshot_suffix.push(format!("wfs{x}"));
         }
-    }
-
-    if tabbed {
-        config.push_str(
-            "\n
-layout {
-    tab-indicator {
-        place-within-column
-    }
-}",
-        );
-        snapshot_suffix.push(String::from("t"));
     }
 
     snapshot_desc.push(format!("config:{config}"));
@@ -654,11 +582,11 @@ layout {
 
     // If the window ended up fullscreen, unfullscreen it and output the configure.
     let mut post_unfullscreen = String::new();
-    let mapped = f.niri().layout.windows().next().unwrap().1;
+    let mapped = f.swayward().layout.windows().next().unwrap().1;
     let is_fullscreen = mapped.sizing_mode().is_fullscreen();
     let win = mapped.window.clone();
     if is_fullscreen {
-        f.niri().layout.set_fullscreen(&win, false);
+        f.swayward().layout.set_fullscreen(&win, false);
         f.double_roundtrip(id);
 
         let window = f.client(id).window(&surface);
@@ -837,11 +765,11 @@ window-rule {
 
     // If the window ended up fullscreen, unfullscreen it and output the configure.
     let mut post_unfullscreen = String::new();
-    let mapped = f.niri().layout.windows().next().unwrap().1;
+    let mapped = f.swayward().layout.windows().next().unwrap().1;
     let is_fullscreen = mapped.sizing_mode().is_fullscreen();
     let win = mapped.window.clone();
     if is_fullscreen {
-        f.niri().layout.set_fullscreen(&win, false);
+        f.swayward().layout.set_fullscreen(&win, false);
         f.double_roundtrip(id);
 
         let window = f.client(id).window(&surface);
@@ -857,11 +785,11 @@ window-rule {
 
     // If the window ended up maximized, unmaximize it and output the configure.
     let mut post_unmaximize = String::new();
-    let mapped = f.niri().layout.windows().next().unwrap().1;
+    let mapped = f.swayward().layout.windows().next().unwrap().1;
     let is_maximized = mapped.sizing_mode().is_maximized();
     let win = mapped.window.clone();
     if is_maximized {
-        f.niri().layout.set_maximized(&win, false);
+        f.swayward().layout.set_maximized(&win, false);
         f.double_roundtrip(id);
 
         let window = f.client(id).window(&surface);

@@ -1,6 +1,5 @@
 use std::sync::{Arc, Mutex};
 
-use niri_config::{Action, Bind, BoundAction, Key, Modifiers, Trigger};
 use smithay::input::keyboard::{keysyms, Keysym};
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::{
@@ -8,11 +7,12 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::utils::Serial;
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
+use swayward_config::{Action, Bind, Key, Modifiers, MouseRegions, Trigger};
 use xx_hotkey_manager_v1::XxHotkeyManagerV1;
 use xx_hotkey_v1::XxHotkeyV1;
 
 use super::raw::xx_hotkey::v1::server::{xx_hotkey_manager_v1, xx_hotkey_v1};
-use crate::niri::ClientState;
+use crate::swayward::ClientState;
 
 const VERSION: u32 = 1;
 
@@ -50,7 +50,8 @@ struct Hotkey {
     /// Changes on every commit, so that a release recorded for the previous trigger can't act on
     /// the new one.
     id: u32,
-    bind: Bind,
+    key: Key,
+    binds: Vec<Bind>,
     /// Id of the press that triggered this hotkey, until the matching release.
     triggered_by: Option<u32>,
 }
@@ -92,7 +93,7 @@ impl XxHotkeyManagerState {
 
     /// Returns the binds of all bound hotkeys.
     pub fn binds(&self) -> impl Iterator<Item = &Bind> + Clone {
-        self.hotkeys.iter().map(|hotkey| &hotkey.bind)
+        self.hotkeys.iter().flat_map(|hotkey| hotkey.binds.iter())
     }
 
     /// Returns whether any hotkey is bound to a mouse button with exactly these modifiers.
@@ -108,7 +109,7 @@ impl XxHotkeyManagerState {
         };
 
         // Triggers aren't exclusive: every hotkey bound to this one fires.
-        for hotkey in self.hotkeys.iter_mut().filter(|h| h.bind.key == key) {
+        for hotkey in self.hotkeys.iter_mut().filter(|h| h.key == key) {
             // A hotkey can already be held in these cases:
             // - two physical keys can trigger the same hotkey (e.g. BTN_BACK and BTN_SIDE)
             // - a client changes the hotkey while it's held, and the user presses the new one
@@ -143,7 +144,7 @@ impl XxHotkeyManagerState {
             return;
         };
 
-        for hotkey in self.hotkeys.iter().filter(|h| h.bind.key == key) {
+        for hotkey in self.hotkeys.iter().filter(|h| h.key == key) {
             // Don't send a tap if the hotkey is still pressed, which can happen when the hotkey
             // changes (see comment in press()).
             if hotkey.triggered_by.is_some() {
@@ -159,7 +160,7 @@ impl XxHotkeyManagerState {
     /// Revokes the hotkeys whose key the compositor now binds itself.
     pub fn revoke_bound_by_compositor(&mut self, is_bound: impl Fn(Key) -> bool) {
         self.hotkeys.retain(|hotkey| {
-            if !is_bound(hotkey.bind.key) {
+            if !is_bound(hotkey.key) {
                 return true;
             }
 
@@ -170,7 +171,7 @@ impl XxHotkeyManagerState {
 
     fn key(&self, id: u32) -> Option<Key> {
         let hotkey = self.hotkeys.iter().find(|hotkey| hotkey.id == id)?;
-        Some(hotkey.bind.key)
+        Some(hotkey.key)
     }
 }
 
@@ -338,18 +339,20 @@ where
                 let id = state.next_id;
                 state.next_id = state.next_id.wrapping_add(1);
 
-                let bind = make_bind(key, id);
+                let binds = make_binds(key, id);
                 let hotkeys = &mut state.hotkeys;
                 if let Some(hotkey) = hotkeys.iter_mut().find(|h| h.resource == *resource) {
                     // Replacing the ID here is fine even for a held bind:
                     // the release will be delivered because the old ID is stored in triggered_by.
                     hotkey.id = id;
-                    hotkey.bind = bind;
+                    hotkey.key = key;
+                    hotkey.binds = binds;
                 } else {
                     hotkeys.push(Hotkey {
                         resource: resource.clone(),
                         id,
-                        bind,
+                        key,
+                        binds,
                         triggered_by: None,
                     });
                 }
@@ -366,26 +369,29 @@ where
     }
 }
 
-fn make_bind(key: Key, id: u32) -> Bind {
-    let action = if is_tap(key) {
-        // A release bind is what a tap is: it passes the key through, and other presses cancel it.
-        BoundAction::Release(Action::XxHotkeyRelease(id))
-    } else {
-        BoundAction::Both {
-            press: Action::XxHotkeyPress(id),
-            release: Action::XxHotkeyRelease(id),
-        }
-    };
-
-    Bind {
+fn make_binds(key: Key, id: u32) -> Vec<Bind> {
+    let make = |action, release| Bind {
         key,
         action,
+        mouse_regions: MouseRegions::empty(),
+        input_device: "*".into(),
+        group: None,
+        release,
         repeat: false,
-        pass_through: None,
         cooldown: None,
         allow_when_locked: false,
         allow_inhibiting: true,
         hotkey_overlay_title: None,
+    };
+
+    if is_tap(key) {
+        // Modifier-only hotkeys fire on release (tap).
+        vec![make(Action::XxHotkeyRelease(id), true)]
+    } else {
+        vec![
+            make(Action::XxHotkeyPress(id), false),
+            make(Action::XxHotkeyRelease(id), true),
+        ]
     }
 }
 

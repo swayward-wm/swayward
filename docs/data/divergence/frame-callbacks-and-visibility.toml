@@ -1,0 +1,11 @@
+[[edit]]
+migrated = false
+paths = [
+  "src/backend/headless.rs",
+  "src/backend/mod.rs",
+  "src/handlers/xdg_shell.rs",
+  "src/layout/tile.rs",
+  "src/window/mapped.rs",
+]
+what = "exempt the headless backend from the suspended state and keep it at 1 FPS (`Backend::tracks_visibility`), suspend windows without an output from the timer itself, unsuspend through `Mapped::send_pending_configure`, take per-output power into account for frame callbacks, and make `force-send-frame-callbacks` a bind action."
+why = "swayward's headless backend runs real sessions and the oracle but never composites, so every surface looks invisible there. `Layout::refresh` doesn't reach hidden scratchpad windows, which also keep the scanout output of their last render. A bare toplevel configure carries the last requested size, which a floating client that has resized itself would take back (sway/sway/desktop/xdg_shell.c:319-331). Sway powers outputs one by one, and swayward has no `niri msg`."

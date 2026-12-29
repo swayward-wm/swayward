@@ -5,7 +5,7 @@
 Applications can add hotkeys that work across the desktop using the [Global Shortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html) or the [xx-hotkey-v1] Wayland protocol.
 For example, Discord uses the portal for their keybinds like push-to-talk.
 
-This page describes hotkeys registered by applications; for niri binds see [the Key Bindings page](./Configuration:-Key-Bindings.md).
+This page describes hotkeys registered by applications; for swayward binds see [the Key Bindings page](./Configuration:-Key-Bindings.md).
 
 <video controls src="https://github.com/user-attachments/assets/9ee9657d-76b0-4679-980e-10da85f5de15">
 
@@ -39,7 +39,7 @@ No special setup is necessary and there's no confirmation dialog.
 
 >[!NOTE]
 >
-> Since niri doesn't currently have any confirmation for xx-hotkey-v1, this protocol is not exposed to sandboxed clients (such as Flatpak apps).
+> Since swayward doesn't currently have any confirmation for xx-hotkey-v1, this protocol is not exposed to sandboxed clients (such as Flatpak apps).
 > Those apps should use the global shortcuts portal instead.
 
 <video controls src="https://github.com/user-attachments/assets/fd93d928-4572-4b90-8b9d-395af0c1a1b4">

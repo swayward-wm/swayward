@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/layout/tests.rs", "src/tests/screencopy.rs", "src/utils/mod.rs"]
+what = "import `layer_map_for_output` for the ported `Op::SetOutputScale`, test the portal screenshot of outputs with different scales, and name the screenshot notification's icon `swayward`."
+why = "swayward's layout ops live in src/layout/tests/operations/, and its screenshot code in src/swayward/capture.rs, so the ports of niri 67e8d74d, 06cf14fb, ee8a04bb and 73f503ec land outside niri's files."
