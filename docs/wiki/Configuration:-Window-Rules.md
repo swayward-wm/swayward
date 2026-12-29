@@ -60,12 +60,14 @@ window-rule {
     opacity 0.5
     block-out-from "screencast"
     // block-out-from "screen-capture"
+    // block-out-from "screen-capture" kind="hide"
     variable-refresh-rate true
     default-column-display "tabbed"
     default-floating-position x=100 y=200 relative-to="bottom-left"
     scroll-factor 0.75
     pinch-sensitivity 1.25
     on-xdg-activate "focus"
+    grab-mouse-when-focused false
 
     focus-ring {
         // off
@@ -650,6 +652,26 @@ window-rule {
 > This is because window title (and app ID) are not double-buffered in the Wayland protocol, so they are not tied to specific window contents.
 > There's no reliable way for Firefox to synchronize visibly showing a different tab and changing the window title.
 
+<sup>Since: 26.12</sup> You can set `kind="hide"` to hide the window completely instead of drawing a black rectangle.
+
+> [!WARNING]
+>
+> With `kind="hide"`, it's easy to unintentionally show something on the screencast.
+> You could be looking at a blocked-out window that covers some sensitive data, but the screencast will be showing the sensitive data underneath, since the covering window is hidden from the screencast.
+>
+> ![Blocked-out password manager covering a terminal where unbeknownst to the user, some sensitive information got shown.](./img/block-out-from-hide.jpg)
+>
+> The default block-out kind doesn't have this problem because the screencast would show a black rectangle.
+
+```kdl
+// Hide a password manager entirely instead of showing a black rectangle.
+window-rule {
+    match app-id=r#"^org\.keepassxc\.KeePassXC$"#
+
+    block-out-from "screen-capture" kind="hide"
+}
+```
+
 #### `on-xdg-activate`
 
 <sup>Since: 26.12</sup>
@@ -676,6 +698,22 @@ window-rule {
 
     open-floating true
     on-xdg-activate "set-urgent"
+}
+```
+
+#### `grab-mouse-when-focused`
+
+<sup>Since: 26.12</sup>
+
+Forces the mouse pointer to stay within the window while the window is in focus.
+Primarily intended for games that do not properly grab the mouse.
+
+```kdl
+// Confine the pointer while the game is focused.
+window-rule {
+    match app-id=r#"^com\.faultygrab\.game$"#
+
+    grab-mouse-when-focused true
 }
 ```
 
@@ -719,6 +757,15 @@ window-rule {
     match app-id="^mpv$"
 
     variable-refresh-rate true
+}
+```
+
+<sup>Since: 26.12</sup> You can set `variable-refresh-rate` to `"fullscreen-only"` to activate on-demand VRR only when this window is fullscreen on this output (covering the entire screen, when swayward hides the top layer-shell layer). This works even when overlays are shown over the fullscreen window.
+
+```kdl
+// Enable on-demand VRR when any window is fullscreen.
+window-rule {
+    variable-refresh-rate "fullscreen-only"
 }
 ```
 

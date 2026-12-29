@@ -247,6 +247,20 @@ layout {
 `background-color` sets the colour behind windows when no wallpaper surface
 covers the workspace.
 
+### `fullscreen-backdrop-color`
+
+<sup>Since: 26.12</sup>
+
+Sets the backdrop colour drawn behind fullscreen windows (black by default).
+Set it to `"transparent"`, or any colour with alpha, to allow transparency
+behind fullscreen windows.
+
+```kdl
+layout {
+    fullscreen-backdrop-color "transparent"
+}
+```
+
 ## Pop-ups during fullscreen
 
 `popup-during-fullscreen` is a top-level setting that controls new windows whose

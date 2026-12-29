@@ -15,6 +15,10 @@ Valid modifiers include `Ctrl`, `Shift`, `Alt`, `Super`, `Mod3`, `Mod5`, and
 `Mod`. `Mod` defaults to `Super` in a full session and `Alt` in a nested window.
 Use `wev` to find XKB key names.
 
+<sup>Since: 26.12</sup> You can omit the `XF86` prefix and write `AudioMute`
+instead of `XF86AudioMute` if you prefer; the `XF86` prefix is added
+automatically if the original key name is not found.
+
 Use `command "..."` to run a sway command. The command must be one quoted KDL
 string. Swayward stores the string when loading the config, then parses and
 executes it when the key is pressed, as sway does.

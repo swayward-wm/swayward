@@ -37,16 +37,16 @@ same black-box runners that record sway itself. Anyone can rerun it from a
 clean checkout.
 
 <!-- i3-suite-summary:sway-compat generated from the pinned oracle; do not edit by hand -->
-Swayward snapshot `swayward-fc39ac88` against sway 1.12, from oracle [`92945a6e`](https://github.com/swayward-wm/sway-ipc-oracle/tree/92945a6ea5137be392f0db677b45b822c9bb505b).
+Swayward snapshot `swayward-7969db65` against sway 1.12, from oracle [`a5214391`](https://github.com/swayward-wm/sway-ipc-oracle/tree/a5214391565f55b760dcf867c209b2f09d4ca063).
 
-| Sway-compatibility corpus (reference: sway 1.12) | Match | Mismatch | Unstable |
-|---|---:|---:|---:|
-| Hand-picked state scenarios | 4,970 | 17 | 0 |
-| Event streams | 45 | 0 | 0 |
-| States reached by i3's test sequences | 4,151 | 9 | 0 |
-| Random 20-step sequences | 466 | 33 | 1 |
-| Malformed commands | 195 | 0 | 0 |
-| Broken IPC framing | 6 | 4 | 0 |
+| Sway-compatibility corpus (reference: sway 1.12) | Match | Mismatch |
+|---|---:|---:|
+| Hand-picked state scenarios | 4,970 | 17 |
+| Event streams | 44 | 1 |
+| States reached by i3's test sequences | 4,157 | 3 |
+| Random 20-step sequences | 467 | 33 |
+| Malformed commands | 195 | 0 |
+| Broken IPC framing | 6 | 4 |
 <!-- end i3-suite-summary:sway-compat -->
 
 The oracle lists every mismatch with its reason. A random sequence records only
@@ -79,85 +79,9 @@ ran, what happened, and what you expected.
 
 ## Install
 
-Prebuilt x86_64 packages are on the
-[release page](https://github.com/swayward-wm/swayward/releases):
+Prebuilt `x86_64` packages are published for **Ubuntu 24.04** (APT), **Arch Linux** (Pacman), **Fedora 44/45** (Copr), **Nix / NixOS**, and as `.deb`/`.rpm`/`.pkg.tar.zst`/tarball assets on the [Releases page](https://github.com/swayward-wm/swayward/releases).
 
-| File | For |
-|---|---|
-| `swayward_VERSION_amd64.deb` | Ubuntu 24.04 |
-| `swayward-VERSION-fedora44-x86_64.rpm` | Fedora 44 |
-| `swayward-VERSION-fedora45-x86_64.rpm` | Fedora 45 |
-| `swayward-VERSION-arch-x86_64.pkg.tar.zst` | Arch |
-| `swayward-VERSION-ubuntu24.04-x86_64.tar.gz` | prebuilt binaries, with a `.sha256` |
-
-Each package is installed and executed in a clean container before release. The
-tarball targets Ubuntu 24.04 (GLIBC 2.39 and `libdisplay-info.so.1`). See
-[docs/INSTALL.md](docs/INSTALL.md) for APT, Arch Pacman, Fedora Copr, and Nix
-install instructions, and
-[Getting started](https://github.com/swayward-wm/swayward/wiki/Getting-Started)
-for session setup.
-
-Use a `swayward-v*` release tag or a `release/YY.MM` branch (such as
-`release/26.12`); `main` is the development branch
-([Release lifecycle](docs/UPSTREAM.md#release-lifecycle)).
-
-With Nix, where `VERSION` is the release version:
-
-```sh
-nix profile install github:swayward-wm/swayward/swayward-vVERSION
-```
-
-The flake provides `swayward`, `swayward-debug`, `swayward-swaymsg-shim`, a
-NixOS module, and a dev shell (`nix flake check` runs the tests that work in the
-Nix sandbox).
-
-### NixOS
-
-`nixosModules.default` installs the package and wires up a session:
-
-```nix
-{
-  inputs.swayward.url = "github:swayward-wm/swayward/swayward-vVERSION";
-
-  outputs = { nixpkgs, swayward, ... }: {
-    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
-      modules = [
-        swayward.nixosModules.default
-        {
-          nixpkgs.hostPlatform = "x86_64-linux";
-          programs.swayward.enable = true;
-        }
-        ({ pkgs, ... }: {
-          # X11 applications need the satellite compositor on PATH.
-          environment.systemPackages = [ pkgs.xwayland-satellite ];
-        })
-      ];
-    };
-  };
-}
-```
-
-`programs.swayward.enable` installs the package, registers the session with the
-display manager, ships its systemd user units, and configures `xdg.portal` from
-the package's `swayward-portals.conf` together with both backends that file
-names: `xdg-desktop-portal-gnome` for screenshots, screencasts, and global
-shortcuts, `gnome-keyring` for secrets, and `xdg-desktop-portal-gtk` as the
-fallback (with `RemoteDesktop` disabled). Your own `xdg.portal.extraPortals`
-entries merge with the shipped list; everything else it turns on (polkit,
-gnome-keyring, `dconf`, `hardware.graphics`) is `lib.mkDefault`, so your own
-settings win.
-
-| Option | Default | Effect |
-|---|---|---|
-| `package` | the flake's `swayward` | which build to install; the flake's own, so it does not follow your nixpkgs pin |
-| `swaymsgShim` | `false` | add the `bin/swaymsg` symlink for scripts that call sway's client by name |
-
-Leave `swaymsgShim` off when `sway` is installed too: both provide
-`bin/swaymsg`, and the two collide in `environment.systemPackages`.
-
-Without Nix, see
-[Build swayward](docs/BUILDING.md) (needs Rust 1.88+ and standard Wayland
-compositor build dependencies).
+See **[docs/INSTALL.md](docs/INSTALL.md)** for repository setup, NixOS module options, and building from source, and [Getting started](https://github.com/swayward-wm/swayward/wiki/Getting-Started) for session setup. Use a `swayward-v*` tag or `release/YY.MM` branch (`main` is the development branch).
 
 ## First run
 

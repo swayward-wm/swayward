@@ -99,12 +99,28 @@ contributors for the 26.12 release this is built on.
 
 ## Oracle
 
-No oracle run was made for 26.12.0, and the 26.12 line had no release candidate
-that measured it. The published compatibility counts are still those of
-`swayward-v26.10.0-beta.3` (`fc39ac88`), measured before the move to niri 26.12,
-in [sway-ipc-oracle](https://github.com/swayward-wm/sway-ipc-oracle) at
-[`92945a6e`](https://github.com/swayward-wm/sway-ipc-oracle/tree/92945a6ea5137be392f0db677b45b822c9bb505b),
-pinned by [`tests/oracle.toml`](../tests/oracle.toml). See the
-[beta3 release notes](RELEASE-NOTES-beta3.md#oracle) for the full tables. The
-fixes above are covered by headless tests; those that need a GPU, a real
-touchpad or a TTY switch were not tested on hardware.
+Compatibility counts were measured on `swayward-v26.12.0` (`7969db65`) in
+[sway-ipc-oracle](https://github.com/swayward-wm/sway-ipc-oracle) at
+[`a5214391`](https://github.com/swayward-wm/sway-ipc-oracle/tree/a5214391565f55b760dcf867c209b2f09d4ca063),
+pinned by [`tests/oracle.toml`](../tests/oracle.toml). See
+[`docs/I3_SUITE_RESULTS.md`](I3_SUITE_RESULTS.md) and the oracle's
+[results page](https://github.com/swayward-wm/sway-ipc-oracle/blob/a5214391565f55b760dcf867c209b2f09d4ca063/docs/results.md)
+for the full tables:
+
+| Sway-compatibility corpus (reference: sway 1.12) | Match | Mismatch | Unstable |
+|---|---:|---:|---:|
+| Hand-picked state scenarios | 4,970 | 17 | 0 |
+| Event streams | 44 | 1 | 0 |
+| States reached by i3's test sequences | 4,157 | 3 | 0 |
+| Random 20-step sequences | 467 | 33 | 0 |
+| Malformed commands | 195 | 0 | 0 |
+| Broken IPC framing | 6 | 4 | 0 |
+
+In the upstream i3 test suite (stable filter over 3,755 assertions):
+1,464 pass / 12 skip / 786 fail / 1,469 unreached / 0 unstable / 24 flaky.
+Relative to `swayward-v26.10.0-beta.3` (`fc39ac88`), i3-derived states gained
+6 matches (3 remaining, all harness issues) and random sequences moved from
+466 match / 1 unstable to 467 match / 0 unstable; `scratchpad_shown` in events
+(1 mismatch) and 6 assertions in `167-workspace_layout.t` regressed and are
+classified in the oracle. The fixes above are covered by headless tests; those
+that need a GPU, a real touchpad or a TTY switch were not tested on hardware.
