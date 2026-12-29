@@ -10,7 +10,7 @@ description = "Types and helpers for interfacing with swayward, forked from niri
 keywords = ["wayland"]
 categories = ["api-bindings", "os"]
 readme = "README.md"
-# Not published to crates.io for beta1; reconsider at the first stable release.
+# Not published to crates.io. Dependents use a release tag of the repository.
 publish = false
 
 [dependencies]

@@ -97,16 +97,16 @@ You may also want to set the `RUN_SLOW_TESTS=1` environment variable to run the 
 
 The swayward version string includes its public version and the output of
 `git describe --always` for the source tree, which names the nearest tag. A
-build of the beta4 tag, and a build a few commits after it, look like this:
+build of the 26.12.0 tag, and a build a few commits after it, look like this:
 
 ```
 $ swayward -V
-swayward beta4 (swayward-v26.10.0-beta.4)
-swayward beta4 (swayward-v26.10.0-beta.4-12-g1a2b3c4d)
+swayward 26.12.0 (swayward-v26.12.0)
+swayward 26.12.0 (swayward-v26.12.0-12-g1a2b3c4d)
 ```
 
 `swayward --version` adds a second line naming the niri commit swayward is
-based on, such as `niri base: 9e72e491 (93 commits after v26.04)`.
+based on, such as `niri base: 916ab0ab (v26.12)`.
 `swaywardmsg --version` prints the same string as `swayward -V`, prefixed
 with `swaywardmsg`.
 
@@ -114,16 +114,15 @@ The RPM recipe records `git describe` while rpkg still has the repository,
 the PKGBUILD names the release tag it downloads, and the Nix flake uses the
 flake's Git revision.
 
-The public version is the human release name, such as `beta4`. Cargo's package
-version is the same swayward release as ordered Semantic Versioning, such as
-`26.10.0-beta.4`. Its `YY.MM` names the niri release the line is based on;
-the 26.10 line, based on a niri commit after `v26.04`, is the exception.
+The public version is the human release name. It equals Cargo's package
+version, except that a prerelease is named by its suffix alone: `rc1` for
+`26.12.0-rc.1`. The `YY.MM` part names the niri release the line is based on.
 
 When building in a packaging system, there's usually no repository, so the git description is unavailable and the version will show "unknown commit".
 In this case, please set it to the commit or release tag you build from:
 
 ```
-$ export SWAYWARD_BUILD_COMMIT="swayward-v26.10.0-beta.4"
+$ export SWAYWARD_BUILD_COMMIT="swayward-v26.12.0"
 ...proceed to build swayward
 ```
 
@@ -131,7 +130,7 @@ You can also override the version string entirely. Preserve the public
 swayward version and the source description:
 
 ```
-$ export SWAYWARD_BUILD_VERSION_STRING="beta4 (swayward-v26.10.0-beta.4)"
+$ export SWAYWARD_BUILD_VERSION_STRING="26.12.0 (swayward-v26.12.0)"
 ...proceed to build swayward
 ```
 

@@ -23,7 +23,7 @@
 # `git rebase --continue`, and rerun this script with --resume <rebased-head>.
 set -eu
 
-FORK_BASE=9e72e4917ca31baf4010496bf7f4aaf78d34d236
+FORK_BASE=916ab0abcf2f5cb1021fd9c8e10689c01908aa54
 MARKER_SUBJECT='Start the merging-rebase to'
 
 apply=0

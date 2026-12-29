@@ -3,10 +3,6 @@
 > along with the options themselves. swayward is a fork of niri and has not
 > made releases under those numbers; treat the annotation as "this option has
 > existed for a while" rather than as swayward release history.
->
-> A few options say `Since: unreleased niri`. Those landed in niri after its
-> last release and before our fork point, so they work here but carry no niri
-> version number to cite.
 
 ### Per-Section Documentation
 

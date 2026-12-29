@@ -145,7 +145,7 @@ pub use swayward_ipc::version::{version, SWAYWARD_VERSION};
 /// The niri commit swayward is based on, for the second line of
 /// `swayward --version`. `docs/FORK-BASE.md` is the record; the merging-rebase
 /// runbook updates both.
-pub const NIRI_BASE: &str = "d6754e6c (398 commits after v26.04)";
+pub const NIRI_BASE: &str = "916ab0ab (v26.12)";
 
 /// Numeric IPC identity for clients that model sway's GET_VERSION fields.
 pub const SWAYWARD_IPC_VERSION: (u32, u32, u32) = (1, 0, 0);

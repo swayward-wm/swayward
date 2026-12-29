@@ -4,8 +4,8 @@ much confidence, “yes, those belong in one process.” They do, it turns out.
 This wiki is the paperwork.
 
 > [!NOTE]
-> swayward is beta. Keep another compositor or desktop session available so
-> that you can recover from a startup or display failure.
+> Keep another compositor or desktop session available so that you can
+> recover from a startup or display failure.
 
 ## Pick a door
 

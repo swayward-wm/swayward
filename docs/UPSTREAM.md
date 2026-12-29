@@ -9,8 +9,8 @@ See [`docs/FORK-BASE.md`](https://github.com/swayward-wm/swayward/blob/main/docs
 
 **Release lines live on protected branches. main follows niri by merging-rebase.**
 
-- Every release line has a branch, `release/<YY.MM>` (the first is
-  `release/26.10`). It is protected: no force-push, no deletion. Releases are
+- Every release line has a branch, `release/<YY.MM>`, such as
+  `release/26.12`. It is protected: no force-push, no deletion. Releases are
   tagged there (`swayward-v<version>`). The branch follows `main` until the
   line's first release candidate or until `main` rebases onto a newer niri
   base, whichever comes first, then takes only the fixes described in
@@ -104,11 +104,12 @@ When resolving a conflict:
 
 ### History shape
 
-The fork base is upstream commit `9e72e491` (2026-09-11), 93 commits after
-`v26.04`; rebasing back onto `v26.04` was rejected because it would have
-discarded upstream fixes we depend on (a screenshot-UI deadlock with a
-tablet, multi-GPU copy formats, GLES2 blur, and others). The first
-merging-rebase starts from that commit. `main` may be rewritten only above
+The fork base is niri `v26.12`, commit `916ab0ab` (2026-12-29). The first
+merging-rebase starts from that commit. swayward's earlier history was squashed
+when it moved there from `9e72e491` (2026-09-11), 93 commits after `v26.04`.
+That base was a commit rather than a tag because `v26.04` lacked upstream fixes
+we depend on (a screenshot-UI deadlock with a tablet, multi-GPU copy formats,
+GLES2 blur, and others). `main` may be rewritten only above
 the latest release tag on it, to keep the replayed stack small; release tags
 never move, and every oracle-pinned swayward sha is reachable from one.
 
@@ -127,10 +128,7 @@ starts when `main` absorbs that tag by merging-rebase. Its versions are
 `YY.MM.N` and its branch is `release/YY.MM`.
 
 The 26.10 line is the one exception. It predates this scheme and is based on
-niri commit `9e72e491`, 93 commits after `v26.04` (see
-[`FORK-BASE.md`](https://github.com/swayward-wm/swayward/blob/main/docs/FORK-BASE.md)).
-It keeps the 26.10 name through its release candidates, 26.10.0 and its patch
-releases.
+niri commit `9e72e491`, 93 commits after `v26.04`. It keeps the 26.10 name.
 
 `N` is swayward's release counter on that base, starting at 0. It is not
 niri's point number: swayward 26.12.3 is a release of the 26.12 line, and its
@@ -259,7 +257,7 @@ that base. Prereleases carry a SemVer suffix and a human name:
 
 | Kind | Cargo version and tag | Human name | Debian and RPM | Arch `pkgver` |
 |---|---|---|---|---|
-| beta | `26.10.0-beta.1`, `swayward-v26.10.0-beta.1` | `beta1` | `26.10.0~beta.1` | `26.10.0beta1` |
+| beta | `26.12.0-beta.1`, `swayward-v26.12.0-beta.1` | `beta1` | `26.12.0~beta.1` | `26.12.0beta1` |
 | rc | `26.12.0-rc.1`, `swayward-v26.12.0-rc.1` | `rc1` | `26.12.0~rc.1` | `26.12.0rc1` |
 | release | `26.12.0`, `swayward-v26.12.0` | `26.12.0` | `26.12.0` | `26.12.0` |
 | patch or feature rc | `26.12.3-rc.1`, `swayward-v26.12.3-rc.1` | `rc1` | `26.12.3~rc.1` | `26.12.3rc1` |
@@ -273,7 +271,7 @@ build commit. `get_version` over IPC reports that string, `"variant":
 family rather than the swayward release.
 
 `swayward --version` adds the niri base as a second line, such as
-`niri base: 9e72e491 (93 commits after v26.04)`, from `NIRI_BASE` in
+`niri base: 916ab0ab (v26.12)`, from `NIRI_BASE` in
 `src/utils/mod.rs`, which a test keeps equal to `FORK-BASE.md`.
 `swayward -V` prints the first line only; `swaywardmsg --version` prints
 `swaywardmsg <name> (<commit>)`.

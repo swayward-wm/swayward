@@ -7,14 +7,12 @@
 //! ## Backwards compatibility
 //!
 //! These types are not stable under Rust semantic versioning. New struct fields and enum
-//! variants can appear in patch releases. Pin an exact version if those additions would break
-//! your client.
-//!
-//! Use an exact version requirement to avoid breaking changes:
+//! variants can appear in patch releases. The crate is not published to
+//! crates.io. Depend on a release tag, which also keeps breaking changes out:
 //!
 //! ```toml
 //! [dependencies]
-//! swayward-ipc = "=26.10.0-beta.4"
+//! swayward-ipc = { git = "https://github.com/swayward-wm/swayward", tag = "swayward-v26.12.0" }
 //! ```
 //!
 //! ## Features

@@ -42,8 +42,8 @@ compositor pays for asking you to risk a session on it.
 
 It is also not proof that swayward is ready for your machine. Outside the
 maintainer's machines and a contributor's multi-monitor setup, hardware coverage
-and time in live sessions remain thin. The suite is why we think the beta is
-worth testing, not why we think testing is finished.
+and time in live sessions remain thin. The suite is why we think swayward
+is worth trying, not why we think testing is finished.
 
 ### Doesn't SwayFX already do this?
 
@@ -152,8 +152,8 @@ immediate problem.
 
 ### Is swayward ready for daily use?
 
-It is a beta. It is daily-driven on two Fedora 45 work machines (one monitor
-with Waybar and kanshi, and two monitors with DankMaterialShell and Noctalia 5,
+26.12.0 is the first stable release. swayward is daily-driven on two Fedora 45
+work machines (one monitor with Waybar and kanshi, and two monitors with DankMaterialShell and Noctalia 5,
 with outputs configured in `config.kdl`), and on a multi-monitor setup by a
 contributor. Outside those setups, hardware coverage and outside use are still
 thin. Try it if you know how to recover from a broken compositor session and can
@@ -257,10 +257,10 @@ fetched oracle or an EGL display run in CI. You can also [build
 from
 source](https://github.com/swayward-wm/swayward/blob/main/docs/BUILDING.md).
 
-COPR and AUR publication are deliberately waiting until the release-page
-packages have survived real installations. We would prefer the first package
-review not double as the first installation test, thrilling though that would
-be.
+The same packages are published to an APT repository (Ubuntu 24.04), a Pacman
+repository (Arch), and Fedora Copr. See
+[docs/INSTALL.md](https://github.com/swayward-wm/swayward/blob/main/docs/INSTALL.md)
+for the setup commands. There is no AUR package yet.
 
 ### Where should I report a difference from sway?
 

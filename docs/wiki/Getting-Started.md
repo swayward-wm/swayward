@@ -3,7 +3,7 @@
 ### Which version should I use?
 
 Use a release: a `swayward-v*` tag, which the packages below are built from,
-or a line's `release/YY.MM` branch, such as `release/26.10`, for the latest
+or a line's `release/YY.MM` branch, such as `release/26.12`, for the latest
 fixes on that line. `main` is the development branch and is not meant for
 users. [Release
 lifecycle](https://github.com/swayward-wm/swayward/blob/main/docs/UPSTREAM.md#release-lifecycle)
@@ -12,7 +12,7 @@ says how versions name their niri base and which lines get fixes.
 ### Packages
 
 Prebuilt x86_64 packages are published to our live Linux package repositories
-(Debian/Ubuntu APT, Arch Linux Pacman, and Fedora Copr — see
+(Ubuntu 24.04 APT, Arch Linux Pacman, and Fedora Copr — see
 [docs/INSTALL.md](https://github.com/swayward-wm/swayward/blob/main/docs/INSTALL.md)
 for copy-paste setup commands) and are also attached directly to each release on
 the [releases page](https://github.com/swayward-wm/swayward/releases), where
@@ -57,7 +57,7 @@ nix profile install github:swayward-wm/swayward/swayward-vVERSION
 ```
 
 On NixOS, consume `github:swayward-wm/swayward/swayward-vVERSION` as a flake
-input (or `github:swayward-wm/swayward?ref=release/26.10` to follow a line's
+input (or `github:swayward-wm/swayward?ref=release/26.12` to follow a line's
 fixes), and follow your system's `nixpkgs` so swayward links against the same
 `glibc` as the host's `/run/opengl-driver` Mesa drivers:
 
@@ -105,8 +105,8 @@ the equivalent files listed in [Packaging swayward](./Packaging-swayward.md).
 You can also run `swayward-session` from a TTY after installing a package.
 
 > [!NOTE]
-> swayward is beta. Keep another compositor or desktop session available so
-> that you can recover from a startup or display failure.
+> Keep another compositor or desktop session available so that you can
+> recover from a startup or display failure.
 
 ## Configuration
 

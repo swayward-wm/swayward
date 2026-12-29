@@ -14,9 +14,10 @@ Waybar's sway modules, `swaymsg`, i3ipc-python, autotiling, Quickshell's I3
 model, and DankMaterialShell work unmodified for the surfaces tested in the
 [client coverage matrix](docs/SWAY_IPC_ECOSYSTEM.md).
 
-Status: beta. Daily-driven on Fedora 45 (single-monitor with Waybar and kanshi,
-and dual-monitor with DankMaterialShell and Noctalia 5), and on a multi-monitor
-setup by a contributor. It is a compositor, so a crash takes your session.
+Status: 26.12.0 is the first stable release. Daily-driven on Fedora 45
+(single-monitor with Waybar and kanshi, and dual-monitor with DankMaterialShell
+and Noctalia 5), and on a multi-monitor setup by a contributor. It is a
+compositor, so a crash takes your session.
 
 ![Four windows tiled by swayward over a wallpaper, with Waybar across the top: a terminal on the left, and on the right a tabbed container whose visible tab splits a terminal above Yazi](docs/wiki/_assets/shots/readme-desktop-v2.png)
 
@@ -66,10 +67,10 @@ Other checks (details in
 - The oracle's [results page](https://github.com/swayward-wm/sway-ipc-oracle/blob/main/docs/results.md)
   measures i3, sway, and other sway-IPC compositors under the same rules.
 
-## Beta feedback
+## Feedback
 
-If you try it, the most helpful reports are: running your sway or i3 config
-through [`contrib/sway-to-kdl`](contrib/sway-to-kdl), differences from sway not
+The most helpful reports are: running your sway or i3 config through
+[`contrib/sway-to-kdl`](contrib/sway-to-kdl), differences from sway not
 already listed in
 [Differences from sway](https://github.com/swayward-wm/swayward/wiki/Differences-from-Sway),
 edge cases with deeply nested splits or scratchpad timing, and confusing docs.
@@ -97,7 +98,7 @@ install instructions, and
 for session setup.
 
 Use a `swayward-v*` release tag or a `release/YY.MM` branch (such as
-`release/26.10`); `main` is the development branch
+`release/26.12`); `main` is the development branch
 ([Release lifecycle](docs/UPSTREAM.md#release-lifecycle)).
 
 With Nix, where `VERSION` is the release version:
@@ -256,8 +257,8 @@ Much of that effort went into the test machinery described above.
 
 ## Credits
 
-swayward is forked from niri at commit `9e72e491` and keeps its git history
-([Fork base](docs/FORK-BASE.md)).
+swayward is a fork of niri, currently based on niri `v26.12` (`916ab0ab`), and
+keeps its git history ([Fork base](docs/FORK-BASE.md)).
 
 - [niri](https://github.com/YaLTeR/niri) by Ivan Molodetskikh: the compositor
   this is built on.

@@ -45,7 +45,7 @@ across the full corpus, so they run outside CI against pinned commits.
 
 ## Inherited niri unit tests
 
-Swayward forked niri at commit `9e72e491`
+Swayward is based on niri `v26.12` (`916ab0ab`)
 ([`docs/FORK-BASE.md`](https://github.com/swayward-wm/swayward/blob/main/docs/FORK-BASE.md)).
 The niri test suite came with it, and most of it survives. To count how many
 tests the fork base had, how many still exist here, and which were removed, run

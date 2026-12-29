@@ -22,9 +22,9 @@ This crate follows the swayward version.
 It is **not** API-stable in terms of the Rust semver.
 In particular, expect new struct fields and enum variants to be added in patch version bumps.
 
-Use an exact version requirement to avoid breaking changes:
+It is not published to crates.io. Depend on a release tag, which also keeps breaking changes out:
 
 ```toml
 [dependencies]
-swayward-ipc = "=26.10.0-beta.4"
+swayward-ipc = { git = "https://github.com/swayward-wm/swayward", tag = "swayward-v26.12.0" }
 ```

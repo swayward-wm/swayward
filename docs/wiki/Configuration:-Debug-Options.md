@@ -325,7 +325,7 @@ debug {
 
 ### `disable-10bit-output`
 
-<sup>Since: unreleased niri</sup>
+<sup>Since: 26.12</sup>
 
 By default, swayward will try to output a 10-bit color format to the monitor (before falling back to 8-bit).
 However, this can currently cause problems on some Intel + NVIDIA mixed-GPU setups: the screen doesn't light up, or displays only white, etc.

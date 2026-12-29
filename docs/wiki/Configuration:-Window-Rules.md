@@ -652,7 +652,7 @@ window-rule {
 
 #### `on-xdg-activate`
 
-<sup>Since: unreleased niri</sup>
+<sup>Since: 26.12</sup>
 
 Set what swayward does when a window requests activation through [xdg-activation](https://wayland.app/protocols/xdg-activation-v1).
 
