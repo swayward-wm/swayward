@@ -30,6 +30,7 @@
           seatd,
           libxkbcommon,
           libgbm,
+          mesa,
           pango,
           pipewire,
           pkg-config,
@@ -92,6 +93,7 @@
           ];
 
           nativeCheckInputs = [
+            mesa.llvmpipeHook
             perl
             python3
             which
@@ -150,17 +152,10 @@
             "--exact"
           ]
           ++ map (test: "--skip=${test}") (
-            # These tests need a valid EGL display, which the Nix sandbox lacks.
-            [
-              "layout::tiling_tree::tests::rendering::focused_leaf_renders_in_front_of_its_siblings"
-              "layout::tiling_tree::tests::rendering::uncovered_top_border_is_collected_before_titlebars"
-              "tests::screencopy::larger_shm_pool_is_accepted"
-              "tests::tiling_clip::oversized_tiled_surface_does_not_paint_over_its_neighbour"
-            ]
             # These tests assert that test sockets stay off $TMPDIR and default to
             # /var/tmp. In the sandbox the whole build tree is under $TMPDIR (/build)
             # and /var/tmp does not exist, so they cannot hold there.
-            ++ [
+            [
               "ipc::server::tests::test_socket_paths_are_unique_and_avoid_tmpfs"
               "tests::i3_conformance::manifest::i3_scratch_defaults_off_tmpfs_and_removes_its_whole_directory"
               "tests::ipc::two_ipc_fixtures_get_distinct_live_sockets"
