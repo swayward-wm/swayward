@@ -215,21 +215,28 @@ fn apply_fullscreen_pass<W: LayoutElement>(
 /// Under fullscreen sway shows only the fullscreen container, so a strip drawn by anything
 /// outside it is hidden even though its branch holds the visible leaf. The entries stay in the
 /// map because GET_TREE reports them.
+///
+/// Every entry of a strip shares its owner, so whether an owner is shown is decided once per
+/// pass; walking the owner's subtree per entry would make a strip of N tabs cost O(N^2).
 fn hide_invisible_strips<W: LayoutElement>(
     nodes: &HashMap<NodeId, Node<W>>,
     visible_leaves: &HashSet<NodeId>,
     fullscreen_root: Option<NodeId>,
     titlebars: &mut HashMap<NodeId, Titlebar<W::Id>>,
 ) {
+    let mut owner_shown = HashMap::new();
     for (id, titlebar) in titlebars {
         let owner = if is_strip_entry(nodes, *id) {
             nodes.get(id).and_then(|node| node.parent).unwrap_or(*id)
         } else {
             *id
         };
-        let outside_fullscreen = fullscreen_root
-            .is_some_and(|root| !ancestors_and_self(nodes, owner).any(|id| id == root));
-        if outside_fullscreen || !subtree_has_visible_leaf(nodes, owner, visible_leaves) {
+        let shown = *owner_shown.entry(owner).or_insert_with(|| {
+            let outside_fullscreen = fullscreen_root
+                .is_some_and(|root| !ancestors_and_self(nodes, owner).any(|id| id == root));
+            !outside_fullscreen && subtree_has_visible_leaf(nodes, owner, visible_leaves)
+        });
+        if !shown {
             titlebar.visible = false;
         }
     }
