@@ -83,9 +83,19 @@ impl State {
     }
 
     /// Container `id` as GET_TREE currently describes it, or `None` when no
-    /// IPC server is running.
+    /// IPC server is running or no one would receive the snapshot.
+    ///
+    /// A snapshot only ever travels in a `window` event, so without a
+    /// `window` subscriber the tree is not described. An open workspace-event
+    /// transaction still takes it: its ordering passes read the window events
+    /// a command queued alongside the workspace ones.
     pub(crate) fn ipc_container_snapshot(&self, id: i64) -> Option<serde_json::Value> {
-        self.swayward.ipc_server.as_ref()?;
+        let server = self.swayward.ipc_server.as_ref()?;
+        if !server.has_event_family(EventFamilies::WINDOW)
+            && server.workspace_events.borrow().is_none()
+        {
+            return None;
+        }
         let tree = crate::ipc::tree::describe_tree(
             &self.swayward.layout,
             &self.swayward.global_space,
