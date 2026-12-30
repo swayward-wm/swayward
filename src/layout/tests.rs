@@ -19,6 +19,7 @@ mod floating_scratchpad;
 mod fullscreen;
 mod gaps_borders;
 mod interactive_move;
+mod render_geometry;
 mod sticky;
 mod tree;
 mod workspace_lifecycle;

@@ -5933,6 +5933,10 @@ impl<W: LayoutElement> Layout<W> {
         self.monitors().find_map(|monitor| {
             let output_origin = monitor.output().current_location();
             monitor.workspaces.iter().find_map(|workspace| {
+                if !workspace.has_window(window) {
+                    return None;
+                }
+                // Membership alone does not guarantee a render position (e.g. a floating group).
                 workspace
                     .tiles_with_render_positions()
                     .find(|(tile, _, _)| tile.window().id() == window)
