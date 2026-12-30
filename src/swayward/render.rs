@@ -479,33 +479,7 @@ impl Swayward {
 
         self.idle_inhibiting_surfaces.retain(|s| s.is_alive());
 
-        let user_policies = self
-            .layout
-            .windows()
-            .map(|(_, mapped)| {
-                (
-                    mapped.window.clone(),
-                    mapped.inhibit_idle_mode(),
-                    mapped.is_focused(),
-                    mapped.pending_sizing_mode().is_fullscreen(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let user_inhibited =
-            user_policies
-                .into_iter()
-                .any(|(window, mode, focused, fullscreen)| {
-                    use swayward_ipc::command::InhibitIdleMode;
-                    match mode {
-                        InhibitIdleMode::None => false,
-                        InhibitIdleMode::Open => true,
-                        InhibitIdleMode::Focus => focused,
-                        InhibitIdleMode::Fullscreen => fullscreen,
-                        InhibitIdleMode::Visible => {
-                            self.layout.window_is_on_visible_workspace(&window)
-                        }
-                    }
-                });
+        let user_inhibited = self.user_policy_inhibits_idle();
         let is_inhibited = self.is_fdo_idle_inhibited.load(Ordering::SeqCst)
             || user_inhibited
             || self.idle_inhibiting_surfaces.iter().any(|surface| {
@@ -514,6 +488,41 @@ impl Swayward {
                 })
             });
         self.idle_notifier_state.set_is_inhibited(is_inhibited);
+    }
+
+    /// Whether any window's `inhibit_idle` policy holds right now.
+    ///
+    /// `visible` means the window sits on a monitor's active workspace, as
+    /// `Layout::window_is_on_visible_workspace` defines it. Testing each such
+    /// window by id rescans every workspace, so instead walk the active
+    /// workspaces once, and only when some window asks for `visible`.
+    fn user_policy_inhibits_idle(&self) -> bool {
+        use swayward_ipc::command::InhibitIdleMode;
+
+        let mut wants_visible = false;
+        for (_, mapped) in self.layout.windows() {
+            let inhibits = match mapped.inhibit_idle_mode() {
+                InhibitIdleMode::None => false,
+                InhibitIdleMode::Open => true,
+                InhibitIdleMode::Focus => mapped.is_focused(),
+                InhibitIdleMode::Fullscreen => mapped.pending_sizing_mode().is_fullscreen(),
+                InhibitIdleMode::Visible => {
+                    wants_visible = true;
+                    false
+                }
+            };
+            if inhibits {
+                return true;
+            }
+        }
+
+        wants_visible
+            && self.layout.monitors().any(|monitor| {
+                monitor
+                    .active_workspace_ref()
+                    .windows()
+                    .any(|mapped| mapped.inhibit_idle_mode() == InhibitIdleMode::Visible)
+            })
     }
 
     pub fn refresh_window_states(&mut self, backend: &Backend) {

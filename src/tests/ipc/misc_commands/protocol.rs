@@ -619,3 +619,245 @@ fn get_tree_inhibit_idle_follows_focus_and_visibility() {
         [("visible".to_owned(), false), ("none".to_owned(), false)]
     );
 }
+
+/// Refreshes the user-policy idle inhibitor and reads it back, checking it
+/// against the per-window definition: `visible` holds when the window's
+/// workspace is the active one on some output
+/// (`Layout::window_is_on_visible_workspace`).
+fn user_idle_inhibited(fixture: &mut Fixture) -> bool {
+    use swayward_ipc::command::InhibitIdleMode;
+
+    let swayward = fixture.swayward();
+    let layout = &swayward.layout;
+    let expected = layout
+        .windows()
+        .any(|(_, mapped)| match mapped.inhibit_idle_mode() {
+            InhibitIdleMode::None => false,
+            InhibitIdleMode::Open => true,
+            InhibitIdleMode::Focus => mapped.is_focused(),
+            InhibitIdleMode::Fullscreen => mapped.pending_sizing_mode().is_fullscreen(),
+            InhibitIdleMode::Visible => layout.window_is_on_visible_workspace(&mapped.window),
+        });
+    swayward.refresh_idle_inhibit();
+    let inhibited = swayward.idle_notifier_state.is_inhibited();
+    assert_eq!(inhibited, expected, "per-window reference disagrees");
+    inhibited
+}
+
+fn set_inhibit_idle(fixture: &mut Fixture, app_id: &str, mode: &str) {
+    let command = format!("[app_id=\"^{app_id}$\"] inhibit_idle {mode}");
+    assert!(
+        crate::command::execute(fixture.niri_state(), &command)[0].success,
+        "{command}"
+    );
+}
+
+fn window_with_app_id(fixture: &mut Fixture, app_id: &str) -> smithay::desktop::Window {
+    fixture
+        .swayward()
+        .layout
+        .windows()
+        .find(|(_, mapped)| {
+            crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                role.app_id.as_deref() == Some(app_id)
+            })
+        })
+        .unwrap()
+        .1
+        .window
+        .clone()
+}
+
+/// `inhibit_idle visible` holds while the view's workspace is shown on any
+/// output, primary or secondary, and drops when that workspace goes to the
+/// background (`sway/sway/desktop/idle_inhibit_v1.c:114-163`).
+#[test]
+fn user_idle_inhibit_visible_follows_active_workspaces_on_every_output() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1280, 720));
+    f.add_output(2, (1280, 720));
+    let client = f.add_client();
+
+    f.niri_focus_output(1);
+    run_ok(&mut f, "workspace one");
+    map_app(&mut f, client, "primary");
+    assert!(!user_idle_inhibited(&mut f));
+    set_inhibit_idle(&mut f, "primary", "visible");
+    assert!(user_idle_inhibited(&mut f));
+    run_ok(&mut f, "workspace one-hidden");
+    assert!(!user_idle_inhibited(&mut f));
+
+    f.niri_focus_output(2);
+    run_ok(&mut f, "workspace two");
+    map_app(&mut f, client, "secondary");
+    set_inhibit_idle(&mut f, "secondary", "visible");
+    assert!(user_idle_inhibited(&mut f));
+    run_ok(&mut f, "workspace two-hidden");
+    assert!(!user_idle_inhibited(&mut f));
+
+    // Showing either background workspace again restores the inhibitor,
+    // even when focus moves to the other output.
+    run_ok(&mut f, "workspace two");
+    assert!(user_idle_inhibited(&mut f));
+    f.niri_focus_output(1);
+    assert!(user_idle_inhibited(&mut f));
+    f.niri_focus_output(2);
+    run_ok(&mut f, "workspace two-hidden");
+    assert!(!user_idle_inhibited(&mut f));
+    f.niri_focus_output(1);
+    run_ok(&mut f, "workspace one");
+    assert!(user_idle_inhibited(&mut f));
+
+    // A `none` view on the shown workspace does not count.
+    set_inhibit_idle(&mut f, "primary", "none");
+    assert!(!user_idle_inhibited(&mut f));
+}
+
+/// A hidden scratchpad view or group sits on no workspace, so `visible`
+/// does not hold for it; `scratchpad show` brings it back.
+#[test]
+fn user_idle_inhibit_visible_ignores_hidden_scratchpad() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1280, 720));
+    let client = f.add_client();
+
+    map_app(&mut f, client, "scratch");
+    set_inhibit_idle(&mut f, "scratch", "visible");
+    assert!(user_idle_inhibited(&mut f));
+    run_ok(&mut f, "[app_id=\"^scratch$\"] move scratchpad");
+    assert!(!user_idle_inhibited(&mut f));
+    run_ok(&mut f, "scratchpad show");
+    assert!(user_idle_inhibited(&mut f));
+
+    // A hidden scratchpad group: every view below its root is hidden.
+    let mut f = Fixture::new();
+    f.add_output(1, (1280, 720));
+    let client = f.add_client();
+    for app_id in ["sg-a", "sg-b", "sg-c"] {
+        map_app(&mut f, client, app_id);
+    }
+    f.swayward().layout.nest_or_unnest_window_left(None);
+    for command in ["focus parent", "move scratchpad"] {
+        run_ok(&mut f, command);
+    }
+    let in_group: Vec<_> = ["sg-a", "sg-b", "sg-c"]
+        .into_iter()
+        .filter(|app_id| {
+            let window = window_with_app_id(&mut f, app_id);
+            f.swayward().layout.window_scratchpad_place(&window)
+                == crate::layout::ScratchpadPlace::InHiddenGroup
+        })
+        .collect();
+    assert!(!in_group.is_empty());
+    for app_id in &in_group {
+        set_inhibit_idle(&mut f, app_id, "visible");
+    }
+    assert!(!user_idle_inhibited(&mut f));
+    run_ok(&mut f, "scratchpad show");
+    assert!(user_idle_inhibited(&mut f));
+}
+
+/// `open`, `focus`, `fullscreen` and `none` read the view's own state,
+/// wherever the view is.
+#[test]
+fn user_idle_inhibit_open_focus_fullscreen_and_none() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1280, 720));
+    let client = f.add_client();
+    map_app(&mut f, client, "a");
+    map_app(&mut f, client, "b");
+
+    set_inhibit_idle(&mut f, "a", "none");
+    assert!(!user_idle_inhibited(&mut f));
+
+    set_inhibit_idle(&mut f, "a", "focus");
+    assert!(!user_idle_inhibited(&mut f));
+    run_ok(&mut f, "[app_id=\"^a$\"] focus");
+    assert!(user_idle_inhibited(&mut f));
+    run_ok(&mut f, "[app_id=\"^b$\"] focus");
+    assert!(!user_idle_inhibited(&mut f));
+
+    set_inhibit_idle(&mut f, "a", "fullscreen");
+    assert!(!user_idle_inhibited(&mut f));
+    run_ok(&mut f, "[app_id=\"^a$\"] fullscreen enable");
+    assert!(user_idle_inhibited(&mut f));
+    run_ok(&mut f, "[app_id=\"^a$\"] fullscreen disable");
+    assert!(!user_idle_inhibited(&mut f));
+
+    // `open` holds even on a background workspace.
+    set_inhibit_idle(&mut f, "a", "open");
+    run_ok(&mut f, "workspace elsewhere");
+    assert!(user_idle_inhibited(&mut f));
+    set_inhibit_idle(&mut f, "a", "none");
+    assert!(!user_idle_inhibited(&mut f));
+}
+
+/// With no outputs no workspace is shown, so `visible` drops while `open`
+/// still holds.
+#[test]
+fn user_idle_inhibit_without_outputs() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1280, 720));
+    let client = f.add_client();
+    map_app(&mut f, client, "a");
+    set_inhibit_idle(&mut f, "a", "visible");
+    assert!(user_idle_inhibited(&mut f));
+
+    let output = f.niri_output(1);
+    f.swayward().remove_output(&output);
+    assert_eq!(f.swayward().layout.monitors().count(), 0);
+    assert!(!user_idle_inhibited(&mut f));
+
+    let window = window_with_app_id(&mut f, "a");
+    f.swayward().layout.with_windows_mut(|mapped, _| {
+        if mapped.window == window {
+            mapped.set_inhibit_idle_mode(swayward_ipc::command::InhibitIdleMode::Open);
+        }
+    });
+    assert!(user_idle_inhibited(&mut f));
+}
+
+/// A tile held by an interactive move is on no workspace: `visible` drops for
+/// it, while `open` and `focus` still read the view.
+#[test]
+fn user_idle_inhibit_during_interactive_move() {
+    use swayward_ipc::command::InhibitIdleMode;
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1280, 720));
+    let client = f.add_client();
+    map_app(&mut f, client, "a");
+    run_ok(&mut f, "floating enable");
+    let window = window_with_app_id(&mut f, "a");
+    let output = f.niri_output(1);
+    let layout = &mut f.swayward().layout;
+    assert!(layout.interactive_move_begin(
+        window.clone(),
+        &output,
+        smithay::utils::Point::default()
+    ));
+    assert!(layout.interactive_move_update(
+        &window,
+        smithay::utils::Point::from((1000., 0.)),
+        output,
+        smithay::utils::Point::default(),
+    ));
+    assert!(layout
+        .workspaces()
+        .all(|(_, _, workspace)| !workspace.has_window(&window)));
+    assert!(layout.has_window(&window));
+
+    let set_mode = |f: &mut Fixture, mode| {
+        f.swayward().layout.with_windows_mut(|mapped, _| {
+            if mapped.window == window {
+                mapped.set_inhibit_idle_mode(mode);
+            }
+        });
+    };
+    set_mode(&mut f, InhibitIdleMode::Visible);
+    assert!(!user_idle_inhibited(&mut f));
+    set_mode(&mut f, InhibitIdleMode::Open);
+    assert!(user_idle_inhibited(&mut f));
+    set_mode(&mut f, InhibitIdleMode::None);
+    assert!(!user_idle_inhibited(&mut f));
+}
