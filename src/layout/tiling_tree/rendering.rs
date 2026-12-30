@@ -388,12 +388,13 @@ impl<W: LayoutElement> TilingTree<W> {
                 continue;
             };
             let block_out_from = tile.and_then(|tile| tile.window().rules().block_out_from);
-            let Some(mut titlebar) = titlebar.clone().present(target, block_out_from, || {
+            let mut titlebar = titlebar.clone();
+            titlebar.rect.loc = loc;
+            let Some(titlebar) = titlebar.present(target, block_out_from, || {
                 self.titlebar_state(*id, focus_ring)
             }) else {
                 continue;
             };
-            titlebar.rect.loc = loc;
             // Match the decorated box's top corners, so a tab bar does not
             // draw square shoulders above a rounded frame.
             let radius = tile

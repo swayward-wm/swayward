@@ -30,6 +30,11 @@ pub struct Titlebar<I> {
     pub visible: bool,
 }
 
+pub(super) struct PresentedTitlebar<I> {
+    titlebar: Titlebar<I>,
+    redacted: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitlebarState {
     Focused,
@@ -45,16 +50,20 @@ impl<I> Titlebar<I> {
         target: RenderTarget,
         block_out_from: Option<BlockOutFrom>,
         state: impl FnOnce() -> TitlebarState,
-    ) -> Option<Self> {
+    ) -> Option<PresentedTitlebar<I>> {
         if !self.visible || target.should_hide(block_out_from) {
             return None;
         }
-        if target.should_block_out(block_out_from) {
+        let redacted = target.should_block_out(block_out_from);
+        if redacted {
             self.title.clear();
             self.marks.clear();
         }
         self.state = state();
-        Some(self)
+        Some(PresentedTitlebar {
+            titlebar: self,
+            redacted,
+        })
     }
 }
 
@@ -93,10 +102,11 @@ struct CachedTitlebar {
     buffer: TextureBuffer<GlesTexture>,
 }
 
-/// One titlebar's cached buffer, re-rasterised only when what it shows changes.
+/// Cached buffers for one titlebar's normal and redacted presentations.
 #[derive(Debug, Default)]
 pub struct TitlebarSlot {
-    cached: RefCell<Option<CachedTitlebar>>,
+    normal: RefCell<Option<CachedTitlebar>>,
+    redacted: RefCell<Option<CachedTitlebar>>,
 }
 
 #[derive(Debug, Default)]
@@ -205,11 +215,11 @@ impl TitlebarRenderer {
         ))
     }
 
-    pub fn render<R: NiriRenderer>(
+    pub(super) fn render<R: NiriRenderer>(
         &self,
         renderer: &mut R,
         id: NodeId,
-        titlebar: &Titlebar<impl Clone>,
+        titlebar: &PresentedTitlebar<impl Clone>,
         scale: f64,
         config: &swayward_config::Titlebar,
         top_radius: (f64, f64),
@@ -223,14 +233,15 @@ impl TitlebarRenderer {
 }
 
 impl TitlebarSlot {
-    pub fn render<R: NiriRenderer>(
+    pub(super) fn render<R: NiriRenderer>(
         &self,
         renderer: &mut R,
-        titlebar: &Titlebar<impl Clone>,
+        presented: &PresentedTitlebar<impl Clone>,
         scale: f64,
         config: &swayward_config::Titlebar,
         top_radius: (f64, f64),
     ) -> Option<PrimaryGpuTextureRenderElement> {
+        let titlebar = &presented.titlebar;
         let width = physical_extent(scale, titlebar.rect.loc.x, titlebar.rect.size.w).max(1);
         let height = physical_extent(scale, titlebar.rect.loc.y, titlebar.rect.size.h).max(1);
         // The decorated-box model assigns each titlebar its outer top corners.
@@ -241,7 +252,11 @@ impl TitlebarSlot {
             (scale * top_radius.0).clamp(0., max_radius),
             (scale * top_radius.1).clamp(0., max_radius),
         );
-        let mut cached = self.cached.borrow_mut();
+        let mut cached = if presented.redacted {
+            self.redacted.borrow_mut()
+        } else {
+            self.normal.borrow_mut()
+        };
         let reusable = cached.as_ref().is_some_and(|cached| {
             cached.title == titlebar.title
                 && cached.marks == titlebar.marks
@@ -458,7 +473,141 @@ fn rounded_titlebar_path(
 
 #[cfg(test)]
 mod tests {
+    use smithay::backend::egl::native::EGLSurfacelessDisplay;
+    use smithay::backend::egl::{EGLContext, EGLDisplay};
+    use smithay::backend::renderer::element::{Element, Id};
+    use smithay::backend::renderer::gles::GlesRenderer;
+    use swayward_config::{BlockOutKind, BlockOutTarget};
+
     use super::*;
+
+    const CAPTURE_FILL: BlockOutFrom = BlockOutFrom {
+        target: BlockOutTarget::ScreenCapture,
+        kind: BlockOutKind::Fill,
+    };
+
+    fn renderer() -> GlesRenderer {
+        unsafe {
+            let display = EGLDisplay::new(EGLSurfacelessDisplay).unwrap();
+            let context = EGLContext::new(&display).unwrap();
+            GlesRenderer::new(context).unwrap()
+        }
+    }
+
+    fn private_titlebar() -> Titlebar<()> {
+        Titlebar {
+            target: (),
+            rect: Rectangle::from_size((320., 24.).into()),
+            ipc_rect: Rectangle::default(),
+            title: "private title".into(),
+            marks: vec!["private mark".into()],
+            state: TitlebarState::Focused,
+            visible: true,
+        }
+    }
+
+    #[test]
+    fn alternating_targets_reuse_their_warm_titlebars() {
+        let mut renderer = renderer();
+        let config = swayward_config::Titlebar::default();
+        let titled = private_titlebar();
+        let untitled = Titlebar {
+            title: String::new(),
+            marks: Vec::new(),
+            ..titled.clone()
+        };
+        for titlebar in [titled, untitled] {
+            let slot = TitlebarSlot::default();
+            let mut render = |target| -> Id {
+                let presented = titlebar
+                    .clone()
+                    .present(target, Some(CAPTURE_FILL), || titlebar.state)
+                    .unwrap();
+                slot.render(&mut renderer, &presented, 1., &config, (0., 0.))
+                    .unwrap()
+                    .id()
+                    .clone()
+            };
+
+            // A new rasterization has a new element ID. Even when the content is
+            // identical, a redacted miss must not use the normal buffer.
+            let normal = render(RenderTarget::Output);
+            let redacted = render(RenderTarget::Screencast);
+            assert_ne!(normal, redacted);
+            for target in [RenderTarget::Screencast, RenderTarget::ScreenCapture] {
+                assert_eq!(render(RenderTarget::Output), normal, "output re-rasterized");
+                assert_eq!(render(target), redacted, "{target:?} re-rasterized");
+            }
+        }
+    }
+
+    #[test]
+    fn titlebar_cache_refreshes_when_capture_rules_or_raster_inputs_change() {
+        let mut renderer = renderer();
+        let mut titlebar = private_titlebar();
+        let slot = TitlebarSlot::default();
+        let mut config = swayward_config::Titlebar::default();
+        let hide_content = Some(CAPTURE_FILL);
+        let show_content = Some(BlockOutFrom {
+            target: BlockOutTarget::Screencast,
+            ..CAPTURE_FILL
+        });
+        let mut render = |titlebar: &Titlebar<()>, rule, config: &_| {
+            let presented = titlebar
+                .clone()
+                .present(RenderTarget::ScreenCapture, rule, || titlebar.state)
+                .unwrap();
+            slot.render(&mut renderer, &presented, 1., config, (0., 0.))
+                .unwrap()
+                .id()
+                .clone()
+        };
+
+        // Changing the rule makes this capture normal instead of redacted.
+        let redacted = render(&titlebar, hide_content, &config);
+        let normal = render(&titlebar, show_content, &config);
+        assert_ne!(normal, redacted);
+        assert_eq!(render(&titlebar, show_content, &config), normal);
+
+        titlebar.title = "new private title".into();
+        let retitled = render(&titlebar, show_content, &config);
+        assert_ne!(retitled, normal);
+        assert_eq!(render(&titlebar, hide_content, &config), redacted);
+
+        titlebar.rect.size.w += 40.;
+        let resized = [show_content, hide_content].map(|rule| render(&titlebar, rule, &config));
+        assert_ne!(resized[0], retitled);
+        assert_ne!(resized[1], redacted);
+
+        config.horizontal_padding += 2.;
+        for (rule, old) in [show_content, hide_content].into_iter().zip(resized) {
+            let updated = render(&titlebar, rule, &config);
+            assert_ne!(updated, old);
+            assert_eq!(render(&titlebar, rule, &config), updated);
+        }
+    }
+
+    #[test]
+    fn redacted_titlebars_omit_title_and_marks() {
+        let titlebar = private_titlebar();
+        let config = swayward_config::Titlebar::default();
+        let present = |target, rule| titlebar.clone().present(target, rule, || titlebar.state);
+
+        let normal = present(RenderTarget::Output, Some(CAPTURE_FILL)).unwrap();
+        assert_eq!(
+            titlebar_text(&normal.titlebar, &config),
+            "private title[private mark]"
+        );
+        for target in [RenderTarget::Screencast, RenderTarget::ScreenCapture] {
+            let redacted = present(target, Some(CAPTURE_FILL)).unwrap();
+            assert_eq!(titlebar_text(&redacted.titlebar, &config), "");
+            let hide = BlockOutFrom {
+                kind: BlockOutKind::Hide,
+                ..CAPTURE_FILL
+            };
+            assert!(present(target, Some(hide)).is_none());
+        }
+    }
 
     fn pixel(surface: &mut ImageSurface, x: i32, y: i32) -> [u8; 4] {
         let stride = surface.stride();
