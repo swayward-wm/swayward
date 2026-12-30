@@ -147,9 +147,11 @@ pub(super) fn unmark_globally(state: &mut State, mark: Option<&str>) {
 }
 
 fn refresh_titlebar_marks(state: &mut State) {
-    let marks = state.swayward.marks_by_window.clone();
-    state.swayward.layout.with_windows_mut(|mapped, _| {
-        mapped.set_titlebar_marks(marks.get(&mapped.id()).cloned().unwrap_or_default());
+    let swayward = &mut state.swayward;
+    let marks = &swayward.marks_by_window;
+    swayward.layout.with_windows_mut(|mapped, _| {
+        let window_marks = marks.get(&mapped.id());
+        mapped.set_titlebar_marks(window_marks.map_or(&[], Vec::as_slice));
     });
 }
 

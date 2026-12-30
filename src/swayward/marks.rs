@@ -43,6 +43,12 @@ impl Swayward {
         }
     }
 
+    pub(crate) fn clear_window_command_state(&mut self, id: MappedId) {
+        self.executed_for_window
+            .retain(|(window, _, _)| *window != id);
+        self.unmark(Some(id), None);
+    }
+
     pub fn unmark(&mut self, window: Option<MappedId>, mark: Option<&str>) {
         match (window, mark) {
             (Some(window), Some(mark)) if self.marks.get(mark) == Some(&window) => {
