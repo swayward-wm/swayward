@@ -321,7 +321,7 @@ pub struct Swayward {
     /// Sway stores criterion pointers on the view and clears them on unmap
     /// (`sway/tree/view.c`, `view_execute_criteria` and `view_unmap`). Strings
     /// give the split swayward parser the same stable identity.
-    pub executed_for_window: HashSet<(MappedId, String, String)>,
+    pub executed_for_window: HashMap<MappedId, HashSet<(String, String)>>,
     pub binding_mode: String,
     /// Runtime-only sway switch bindings. KDL `switch-events` remains its
     /// narrower spawn-only model; this overlay carries arbitrary sway commands
@@ -334,7 +334,7 @@ pub struct Swayward {
     /// (`sway/sway/commands.c:283-285`), so a variable set over IPC affects
     /// every command sent afterwards. Sorted longest name first, as sway sorts
     /// on insert, so `$mod2` wins over `$mod` (`sway/sway/commands/set.c:13-15`).
-    pub sway_variables: Vec<(String, String)>,
+    pub sway_variables: Rc<Vec<(String, String)>>,
     pub seat_name: String,
 
     // This space does not actually contain any windows, but all outputs are mapped into it
@@ -1398,10 +1398,10 @@ impl Swayward {
             runtime_window_rules: Vec::new(),
             for_window: Vec::new(),
             runtime_for_window: HashSet::new(),
-            executed_for_window: HashSet::new(),
+            executed_for_window: HashMap::new(),
             binding_mode,
             runtime_switch_bindings: Vec::new(),
-            sway_variables: Vec::new(),
+            sway_variables: Rc::default(),
             seat_name,
             global_space: Space::default(),
             sorted_outputs: Vec::default(),

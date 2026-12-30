@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/swayward.rs"]
+what = "Share a copy-on-write sway variable snapshot with the command parser and index executed for_window rules by mapped window."
+why = "Read-only command lists need not copy the runtime variable table, and a window close need not scan the rule history of unrelated windows."

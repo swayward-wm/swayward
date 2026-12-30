@@ -394,6 +394,35 @@ fn runtime_set_affects_a_later_command_in_the_same_payload() {
     );
 }
 
+#[test]
+fn runtime_set_preserves_an_active_parser_snapshot() {
+    use std::rc::Rc;
+
+    use swayward_ipc::command::{parse_with_shared_variables_iter, Command, Direction};
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    assert!(crate::command::execute(f.niri_state(), "set $direction left")[0].success);
+
+    let mut parsed = parse_with_shared_variables_iter(
+        "focus $direction; focus $direction",
+        Rc::clone(&f.swayward().sway_variables),
+    );
+    let old = Command::FocusDirection(Direction::Left);
+    assert_eq!(parsed.next().unwrap().unwrap().command, old);
+
+    assert!(crate::command::execute(f.niri_state(), "set $direction right")[0].success);
+    assert_eq!(parsed.next().unwrap().unwrap().command, old);
+    let new = parse_with_shared_variables_iter(
+        "focus $direction",
+        Rc::clone(&f.swayward().sway_variables),
+    )
+    .next()
+    .unwrap()
+    .unwrap();
+    assert_eq!(new.command, Command::FocusDirection(Direction::Right));
+}
+
 /// Criteria-targeted `set` is still refused rather than pretending that the
 /// parser's global state matches sway's per-match sequential command loop.
 #[test]
@@ -411,14 +440,14 @@ fn runtime_set_with_criteria_fails_without_changing_state() {
     window.ack_last_and_commit();
     f.double_roundtrip(client);
 
-    let before = f.swayward().sway_variables.clone();
+    let before = f.swayward().sway_variables.as_ref().clone();
     let outcome = crate::command::execute(f.niri_state(), "[app_id=matched] set $ws wrong");
     assert!(!outcome[0].success);
     assert_eq!(
         outcome[0].error.as_deref(),
         Some("criteria targets are not implemented for this command yet")
     );
-    assert_eq!(f.swayward().sway_variables, before);
+    assert_eq!(f.swayward().sway_variables.as_slice(), before);
 }
 
 /// Sway substitutes a bindsym line while loading the config and stores the

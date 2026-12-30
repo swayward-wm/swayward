@@ -138,11 +138,13 @@ fn reload_updates_runtime_for_window_execution_state() {
     fixture.double_roundtrip(client);
     let mapped = fixture.swayward().layout.focus().unwrap().id();
 
-    fixture.swayward().executed_for_window.insert((
-        mapped,
-        "[con_mark=trigger]".into(),
-        "mark --add fired".into(),
-    ));
+    let rule = ("[con_mark=trigger]".into(), "mark --add fired".into());
+    fixture
+        .swayward()
+        .executed_for_window
+        .entry(mapped)
+        .or_default()
+        .insert(rule.clone());
     fixture.niri_state().reload_config(Err(()));
     assert!(
         !fixture.swayward().executed_for_window.is_empty(),
@@ -154,8 +156,8 @@ fn reload_updates_runtime_for_window_execution_state() {
     assert!(fixture
         .swayward()
         .executed_for_window
-        .iter()
-        .any(|(window, criteria, _)| *window == mapped && criteria == "[con_mark=trigger]"));
+        .get(&mapped)
+        .is_some_and(|rules| rules.contains(&rule)));
     assert!(!fixture.swayward().runtime_for_window.is_empty());
 
     fixture

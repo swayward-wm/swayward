@@ -1038,6 +1038,20 @@ fn parse_with_variables_iter_does_not_borrow_the_variables() {
     assert!(parsed.next().is_none());
 }
 
+#[test]
+fn shared_variable_iterator_carries_set_without_changing_the_source() {
+    let variables = Rc::new(vec![("$x".to_owned(), "left".to_owned())]);
+    let mut parsed =
+        parse_with_shared_variables_iter("set $x right; focus $x", Rc::clone(&variables));
+
+    assert!(parsed.next().unwrap().is_ok());
+    assert_eq!(
+        parsed.next().unwrap().unwrap().command,
+        Command::FocusDirection(Direction::Right)
+    );
+    assert_eq!(variables.as_slice(), [("$x".to_owned(), "left".to_owned())]);
+}
+
 /// A list cut short by CMD_INVALID leaves its tail unsplit and unparsed, so a
 /// huge payload behind an unknown command costs nothing.
 #[test]

@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use super::ast::*;
 use super::lexer::*;
 use super::values::*;
@@ -87,8 +89,17 @@ pub fn parse_with_variables_iter<'a>(
     input: &'a str,
     variables: &[(String, String)],
 ) -> impl Iterator<Item = Result<ParsedCommand, ParseFailure>> + use<'a> {
+    parse_with_shared_variables_iter(input, Rc::new(variables.to_vec()))
+}
+
+/// [`parse_with_variables_iter`] with a shared snapshot of the variable table.
+/// Read-only parsing reuses the snapshot; an unscoped `set` updates only the
+/// iterator's private copy for later commands in the same list.
+pub fn parse_with_shared_variables_iter<'a>(
+    input: &'a str,
+    mut variables: Rc<Vec<(String, String)>>,
+) -> impl Iterator<Item = Result<ParsedCommand, ParseFailure>> + use<'a> {
     let mut commands = split_commands_iter(input);
-    let mut variables = variables.to_vec();
     let mut criteria = None;
     let mut criteria_allowed = true;
     // Set by a criteria block until a command carries it, so a rejected
@@ -224,7 +235,7 @@ fn unclosed_criteria_error(text: &str) -> ParseError {
 
 /// Record an unscoped `set`, bare or inside `mode`, for later commands in the
 /// same list.
-fn carry_set(command: &Command, variables: &mut Vec<(String, String)>) {
+fn carry_set(command: &Command, variables: &mut Rc<Vec<(String, String)>>) {
     let set = match command {
         Command::Set { name, value } => Some((name, value)),
         Command::Mode {
@@ -237,7 +248,7 @@ fn carry_set(command: &Command, variables: &mut Vec<(String, String)>) {
         _ => None,
     };
     if let Some((name, value)) = set {
-        set_variable(variables, name.clone(), value.clone());
+        set_variable(Rc::make_mut(variables), name.clone(), value.clone());
     }
 }
 
