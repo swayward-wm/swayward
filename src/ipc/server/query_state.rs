@@ -1,4 +1,5 @@
 use super::*;
+use crate::ipc::tree::describe_active_workspace_for_focus;
 
 #[derive(Default)]
 pub(super) struct QueryState {
@@ -56,6 +57,9 @@ pub(super) fn query_reply(state: &State, msg_type: MessageType) -> Option<Vec<u8
         )),
         MessageType::GetOutputs => to_reply(&describe_all_outputs(state)),
         MessageType::GetMarks => {
+            if swayward.marks_by_window.is_empty() && swayward.marks_by_container.is_empty() {
+                return Some(b"[]".to_vec());
+            }
             // Sway walks the container tree and appends each container's
             // marks in the order it meets them (`sway/sway/tree/root.c:243-262`,
             // `sway/sway/ipc-server.c:604-610,825-834`). Collecting from the tree
@@ -72,10 +76,16 @@ pub(super) fn query_reply(state: &State, msg_type: MessageType) -> Option<Vec<u8
         }
         MessageType::GetSeats => {
             let devices = describe_inputs(swayward);
+            let workspace =
+                describe_active_workspace_for_focus(&swayward.layout, &swayward.global_space);
+            let focus = match workspace {
+                Some(workspace) => tree_focus(&workspace),
+                None => tree_focus(&describe_live_tree(state)),
+            };
             serde_json::to_vec(&[IpcSeat {
                 name: "seat0",
                 capabilities: seat_capabilities(&devices),
-                focus: tree_focus(&describe_live_tree(state)).unwrap_or(0),
+                focus: focus.unwrap_or(0),
                 devices: &devices,
             }])
             .unwrap_or_else(|_| b"[]".to_vec())
@@ -324,7 +334,160 @@ fn describe_all_outputs(state: &State) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::seat_capabilities;
+    use swayward_ipc::{Node, NodeProperties, NodeType};
+
+    use super::*;
+    use crate::ipc::tree::{describe_tree_calls, window_id, workspace_id};
+    use crate::tests::fixture::Fixture;
+
+    fn map_view(f: &mut Fixture) -> i64 {
+        let client = f.state.clients[0].id;
+        let window = f.client(client).create_window();
+        let surface = window.surface.clone();
+        window.commit();
+        f.roundtrip(client);
+        let window = f.client(client).window(&surface);
+        window.attach_new_buffer();
+        window.ack_last_and_commit();
+        f.double_roundtrip(client);
+        window_id(f.swayward().layout.focus().unwrap().id())
+    }
+
+    fn run(f: &mut Fixture, commands: &str) {
+        let outcomes = crate::command::execute(f.niri_state(), commands);
+        assert!(
+            !outcomes.is_empty() && outcomes.iter().all(|outcome| outcome.success),
+            "{commands}: {outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn get_marks_skips_the_tree_only_without_window_or_container_marks() {
+        let mut f = Fixture::new();
+        f.add_output(1, (1280, 720));
+        f.add_client();
+        let view = map_view(&mut f);
+        let check = |f: &mut Fixture, expected: &[&str], tree_builds| {
+            let before = describe_tree_calls();
+            let reply = query_reply(f.niri_state(), MessageType::GetMarks).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Vec<String>>(&reply).unwrap(),
+                expected
+            );
+            assert_eq!(describe_tree_calls() - before, tree_builds, "{expected:?}");
+        };
+
+        check(&mut f, &[], 0);
+        run(&mut f, "mark view");
+        assert!(f.swayward().marks_by_container.is_empty());
+        check(&mut f, &["view"], 1);
+
+        map_view(&mut f);
+        run(&mut f, "focus parent; splitv; mark split");
+        check(&mut f, &["split", "view"], 1);
+
+        run(&mut f, &format!("[con_id={view}] unmark"));
+        assert!(f.swayward().marks_by_window.is_empty());
+        check(&mut f, &["split"], 1);
+    }
+
+    fn check_seat_focus(f: &mut Fixture, case: &str, tree_builds: usize) -> (Node, i64) {
+        let state = f.niri_state();
+        let full_tree = describe_live_tree(state);
+        let expected = tree_focus(&full_tree).unwrap_or(0);
+        let before = describe_tree_calls();
+        let reply = query_reply(state, MessageType::GetSeats).unwrap();
+        let seats: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(seats[0]["focus"], expected, "{case}");
+        assert_eq!(describe_tree_calls() - before, tree_builds, "{case}");
+        (full_tree, expected)
+    }
+
+    #[test]
+    fn get_seats_matches_the_full_tree_for_each_active_workspace_focus_kind() {
+        let mut f = Fixture::new();
+        f.add_output(1, (1280, 720));
+        f.add_client();
+        let workspace = workspace_id(f.swayward().layout.active_workspace().unwrap().id().get());
+        assert_eq!(check_seat_focus(&mut f, "empty workspace", 0).1, workspace);
+
+        let singleton = map_view(&mut f);
+        assert_eq!(check_seat_focus(&mut f, "tiled view", 0).1, singleton);
+
+        run(&mut f, "floating enable");
+        let (tree, focus) = check_seat_focus(&mut f, "floating singleton", 0);
+        assert_eq!(focus, singleton);
+        let node = find_node(&tree, focus).unwrap();
+        assert_eq!(node.node_type, NodeType::FloatingCon);
+        assert!(matches!(node.properties, NodeProperties::View(_)));
+
+        run(&mut f, "floating disable");
+        map_view(&mut f);
+        // Split the workspace to wrap both views, then focus their parent.
+        run(&mut f, "focus parent; splitv; focus child; focus parent");
+        let (tree, split) = check_seat_focus(&mut f, "parent split", 0);
+        let node = find_node(&tree, split).unwrap();
+        assert_eq!(node.node_type, NodeType::Con);
+        assert_eq!(node.nodes.len(), 2);
+
+        run(&mut f, "floating enable");
+        let (tree, focus) = check_seat_focus(&mut f, "floating group", 0);
+        let node = find_node(&tree, focus).unwrap();
+        assert_eq!(node.node_type, NodeType::FloatingCon);
+        assert_eq!(node.nodes.len(), 2);
+    }
+
+    #[test]
+    fn get_seats_uses_the_active_output_not_the_first_output() {
+        let mut f = Fixture::new();
+        f.add_output(1, (1280, 720));
+        f.add_output(2, (1280, 720));
+        f.add_client();
+        run(&mut f, "focus output headless-1");
+        map_view(&mut f);
+        run(&mut f, "focus output headless-2");
+        map_view(&mut f);
+        run(&mut f, "workspace number 3");
+        let second = map_view(&mut f);
+        assert_eq!(
+            f.swayward()
+                .layout
+                .active_monitor_ref()
+                .unwrap()
+                .output_name(),
+            "headless-2"
+        );
+        assert_eq!(check_seat_focus(&mut f, "second output", 0).1, second);
+    }
+
+    #[test]
+    fn get_seats_preserves_hidden_scratchpad_focus_precedence() {
+        let mut f = Fixture::new();
+        f.add_output(1, (1280, 720));
+        f.add_client();
+        let visible = map_view(&mut f);
+        let hidden = map_view(&mut f);
+        run(&mut f, "move scratchpad");
+        assert_eq!(f.swayward().layout.scratchpad_windows().count(), 1);
+
+        // The scratch output precedes the active workspace in the full tree.
+        // Model a hidden singleton whose stored focus flag was not cleared.
+        f.swayward().layout.with_windows_mut(|window, output| {
+            if window_id(window.id()) == hidden {
+                assert!(output.is_none());
+                window.set_is_focused(true);
+            }
+        });
+        let (tree, focus) = check_seat_focus(&mut f, "hidden scratchpad", 1);
+        assert_eq!(focus, hidden);
+        assert_eq!(tree_focus(&tree.nodes[1]), Some(visible));
+    }
+
+    #[test]
+    fn get_seats_without_outputs_uses_the_full_tree() {
+        let mut f = Fixture::new();
+        assert_eq!(check_seat_focus(&mut f, "no outputs", 1).1, 0);
+    }
 
     #[test]
     fn tablet_tools_give_the_seat_pointer_capability_like_sway() {
