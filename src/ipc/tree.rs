@@ -32,8 +32,8 @@ pub use outputs::{describe_outputs, describe_outputs_with_state, OutputState};
 #[cfg(test)]
 pub(crate) use outputs::{sway_subpixel_hinting, sway_transform};
 use visibility::*;
-use workspaces::describe_workspace_node;
 pub use workspaces::describe_workspaces;
+use workspaces::{describe_workspace_node, WorkspaceNodeContext};
 pub(crate) use workspaces::{describe_workspaces_with_marks, stacked_roots};
 
 #[cfg(test)]
@@ -154,6 +154,32 @@ pub fn describe_tree_with_state(
     });
     refresh_inhibit_idle(&mut root, false);
     root
+}
+
+/// Describe just the workspace that can hold seat focus, if that is enough
+/// to match GET_TREE's focus walk.
+pub(crate) fn describe_active_workspace_for_focus(
+    layout: &Layout<Mapped>,
+    global_space: &Space<Window>,
+) -> Option<Node> {
+    // The scratch output comes first in GET_TREE. A hidden singleton can
+    // still have its stored focus flag set, so keep the full walk in that case.
+    if layout.scratchpad_windows().next().is_some() {
+        return None;
+    }
+    let monitor = layout.active_monitor_ref()?;
+    let workspace = monitor.active_workspace_ref();
+    let output = monitor.output();
+    Some(describe_workspace_node(WorkspaceNodeContext {
+        compositor_layout: layout,
+        workspace,
+        output: monitor.output_name(),
+        index: monitor.active_workspace_idx(),
+        rect: workspace_rect(global_space, output, workspace),
+        output_origin: output_rect(global_space, output),
+        // Marks do not influence which node is focused.
+        metadata: &TreeMetadata::new(layout, &WindowMarks::default(), &ContainerMarks::default()),
+    }))
 }
 
 fn scratch_output(layout: &Layout<Mapped>, rect: Rect, metadata: &TreeMetadata<'_>) -> Node {
