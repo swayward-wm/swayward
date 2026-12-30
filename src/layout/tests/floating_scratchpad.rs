@@ -396,6 +396,106 @@ fn float_active_workspace(layout: &mut Layout<TestWindow>) -> tiling_tree::NodeI
     workspace.set_container_floating(root, true).unwrap()
 }
 
+#[test]
+fn hidden_scratchpad_places_distinguish_group_roots_and_descendants() {
+    use crate::layout::scratchpad::ScratchpadPlace::{Hidden, InHiddenGroup, NotHidden};
+
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::SplitFocused(tiling_tree::Layout::SplitV),
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+    ]);
+    let root = float_active_workspace(&mut layout);
+    let workspace = layout.active_workspace().unwrap();
+    let tree = workspace.floating().tree(root).unwrap();
+    let synthetic = tree.parent_of_node(root).unwrap();
+    let leaf = tree.node_for_window(&3).unwrap();
+    let split = tree.parent_of_node(leaf).unwrap();
+    assert_ne!(split, root);
+    layout.move_to_scratchpad(Some(&1));
+
+    for id in [4, 5, 6] {
+        Op::AddWindow {
+            params: TestWindowParams::new(id),
+        }
+        .apply(&mut layout);
+    }
+    layout.move_to_scratchpad(Some(&4));
+    let workspace = layout.active_workspace_mut().unwrap();
+    let visible = workspace.tiling().node_for_window(&5).unwrap();
+    // Use a detached leaf as the group's root, not a split wrapping one view.
+    let singleton = workspace.tiling().node_for_window(&6).unwrap();
+    let (subtree, old_parent) = workspace.detach_tiling_subtree(singleton).unwrap();
+    workspace.tiling_mut().finish_subtree_detach(old_parent);
+    let (singleton, _) = workspace.floating_mut().add_tree(
+        subtree,
+        Rectangle::new((100., 120.).into(), (600., 450.).into()),
+    );
+    layout.move_to_scratchpad(Some(&6));
+
+    for (node, place) in [
+        (root, Hidden),
+        (split, InHiddenGroup),
+        (leaf, InHiddenGroup),
+        (synthetic, NotHidden),
+        (visible, NotHidden),
+        (singleton, Hidden),
+    ] {
+        assert_eq!(layout.container_scratchpad_place(node), place, "{node:?}");
+    }
+    for (id, place) in [(3, InHiddenGroup), (4, Hidden), (5, NotHidden), (6, Hidden)] {
+        assert_eq!(layout.window_scratchpad_place(&id), place, "view {id}");
+    }
+    layout.verify_invariants();
+}
+
+#[test]
+fn scratchpad_show_respects_explicit_targets_and_prefers_shown_entries_implicitly() {
+    for mixed in [false, true] {
+        for explicit in [false, true] {
+            let mut layout = check_ops([Op::AddOutput(1)]);
+            for id in 1..=3 {
+                Op::AddWindow {
+                    params: TestWindowParams::new(id),
+                }
+                .apply(&mut layout);
+                layout.move_to_scratchpad(Some(&id));
+            }
+            if mixed {
+                assert_eq!(layout.show_scratchpad(Some(&2)), Some(2));
+                activate_named(&mut layout, "target");
+            }
+            let active = layout.active_workspace().unwrap().id();
+            layout.verify_invariants();
+
+            let expected = match (mixed, explicit) {
+                (_, true) => 3,
+                (true, false) => 2,
+                (false, false) => 1,
+            };
+            assert_eq!(
+                layout.show_scratchpad(explicit.then_some(&3)),
+                Some(expected)
+            );
+            assert_eq!(layout.window_workspace_id(&expected), Some(active));
+            assert_eq!(layout.scratchpad_order(), &[1, 2, 3]);
+            for id in 1..=3 {
+                let still_hidden = id != expected && !(mixed && id == 2);
+                assert_eq!(layout.is_scratchpad_hidden(&id), still_hidden, "view {id}");
+            }
+            layout.verify_invariants();
+        }
+    }
+}
+
 /// `[criteria] scratchpad show` moves the matched container here from another workspace, a
 /// group whole.
 #[test]
