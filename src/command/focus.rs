@@ -254,7 +254,7 @@ pub(super) fn targeted(state: &mut State, target: CommandTarget) -> Result<(), C
                 return Err(failure("No matching node."));
             };
             if state.swayward.layout.is_scratchpad_hidden(&window) {
-                state.swayward.layout.show_scratchpad(Some(&window));
+                super::scratchpad::show_and_focus(state, Some(&window));
             } else {
                 let in_floating_group =
                     state.swayward.layout.workspaces().any(|(_, _, workspace)| {

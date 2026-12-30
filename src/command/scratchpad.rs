@@ -3,9 +3,26 @@ use swayward_ipc::CommandOutcome;
 use super::{failure, CommandTarget};
 use crate::swayward::State;
 
+/// Runs the layout's show and moves keyboard focus to the window it shows.
+///
+/// Sway focuses the container inside `root_scratchpad_show`
+/// (sway/tree/root.c:198), so the command's own IPC refresh must already find
+/// the window focused. Left to the next main-loop refresh, the focus reads as
+/// a second transition and emits another `focus` event.
+pub(super) fn show_and_focus(
+    state: &mut State,
+    window: Option<&smithay::desktop::Window>,
+) -> Option<smithay::desktop::Window> {
+    let shown = state.swayward.layout.show_scratchpad(window);
+    if shown.is_some() {
+        state.update_keyboard_focus();
+    }
+    shown
+}
+
 pub(super) fn show(state: &mut State) {
     state.ipc_order_scratchpad_events(crate::ipc::server::ScratchpadEventOrder::Show);
-    let shown = state.swayward.layout.show_scratchpad(None);
+    let shown = show_and_focus(state, None);
     let group = shown.as_ref().and_then(|window| {
         let workspace = state.swayward.layout.active_workspace()?;
         Some((
@@ -88,7 +105,7 @@ pub(super) fn show_targeted(
         crate::ipc::server::ScratchpadEventOrder::Hide
     };
     state.ipc_order_scratchpad_events(order);
-    state.swayward.layout.show_scratchpad(Some(&window));
+    show_and_focus(state, Some(&window));
     state.swayward.queue_redraw_all();
     Ok(())
 }

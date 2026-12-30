@@ -913,3 +913,78 @@ fn showing_a_focused_scratchpad_window_emits_one_focus_event() {
         .collect::<Vec<_>>();
     assert_eq!(focused, [("focus", "scratch")], "{events:#?}");
 }
+
+/// Oracle: events/scratchpad_shown. Sway focuses the container inside
+/// `root_scratchpad_show` (sway/tree/root.c:198), so a show emits one `focus`,
+/// then `move`. The main-loop refresh after the command must not report the
+/// same focus again.
+#[test]
+fn scratchpad_show_emits_one_focus_then_move() {
+    for (others, show) in [
+        (&[][..], "scratchpad show"),
+        (&["other"][..], "scratchpad show"),
+        (&["other"][..], "[app_id=\"^scratch$\"] scratchpad show"),
+    ] {
+        let (mut fixture, socket) = ipc_fixture();
+        fixture.add_output(1, (1920, 1080));
+        let client = fixture.add_client();
+        for app_id in others.iter().chain(&["scratch"]) {
+            map_test_window(&mut fixture, client, app_id);
+        }
+        fixture.niri_state().refresh_and_flush_clients();
+        let mut subscriber = subscribe_for_drain(&mut fixture, &socket, r#"["window","tick"]"#);
+
+        let mut run = |command: &str| {
+            assert!(crate::command::execute(fixture.niri_state(), command)[0].success);
+            fixture.niri_state().refresh_and_flush_clients();
+            fixture.double_roundtrip(client);
+            fixture.niri_state().refresh_and_flush_clients();
+            drain_events(&mut fixture, &mut subscriber)
+        };
+
+        let hidden = run("move scratchpad");
+        assert_eq!(
+            changes(&hidden)[..2],
+            [("floating", "scratch"), ("move", "scratch")],
+            "{others:?}: {hidden:#?}"
+        );
+
+        let shown = run(show);
+        assert_eq!(
+            changes(&shown),
+            [("focus", "scratch"), ("move", "scratch")],
+            "{others:?}, {show}: {shown:#?}"
+        );
+        for event in &shown {
+            assert_eq!(event["container"]["focused"], true);
+            assert_eq!(event["container"]["visible"], true);
+            assert_eq!(event["container"]["scratchpad_state"], "fresh");
+        }
+    }
+}
+
+/// `focus` on a hidden scratchpad window shows it through the same
+/// `root_scratchpad_show`, so it reports one `focus` too.
+#[test]
+fn focusing_a_hidden_scratchpad_window_emits_one_focus_event() {
+    let (mut fixture, socket) = ipc_fixture();
+    fixture.add_output(1, (1920, 1080));
+    let client = fixture.add_client();
+    for app_id in ["other", "scratch"] {
+        map_test_window(&mut fixture, client, app_id);
+    }
+    assert!(crate::command::execute(fixture.niri_state(), "move scratchpad")[0].success);
+    fixture.niri_state().refresh_and_flush_clients();
+    let mut subscriber = subscribe_for_drain(&mut fixture, &socket, r#"["window","tick"]"#);
+
+    let outcome = crate::command::execute(fixture.niri_state(), "[app_id=\"^scratch$\"] focus");
+    assert!(outcome[0].success, "{outcome:?}");
+    fixture.niri_state().refresh_and_flush_clients();
+
+    let events = drain_events(&mut fixture, &mut subscriber);
+    let focused = changes(&events)
+        .into_iter()
+        .filter(|(change, _)| *change == "focus")
+        .collect::<Vec<_>>();
+    assert_eq!(focused, [("focus", "scratch")], "{events:#?}");
+}
