@@ -37,16 +37,24 @@ use workspace::*;
 /// Parse failures are resolved as if a view were focused, and the list ends
 /// after the first CMD_INVALID, as sway's does.
 pub fn parse(input: &str) -> Vec<Result<ParsedCommand, CommandOutcome>> {
-    let mut results = Vec::new();
-    for result in parse_with_variables(input, &[]) {
-        let result = result.map_err(|failure| failure.resolve(FocusedNode::View));
-        let invalid = matches!(&result, Err(outcome) if outcome.parse_error == Some(true));
-        results.push(result);
-        if invalid {
-            break;
+    parse_iter(input).collect()
+}
+
+/// [`parse`], lazily: commands after the first CMD_INVALID are neither split
+/// nor parsed.
+pub fn parse_iter(input: &str) -> impl Iterator<Item = Result<ParsedCommand, CommandOutcome>> + '_ {
+    let mut parsed = parse_with_variables_iter(input, &[]);
+    let mut stopped = false;
+    std::iter::from_fn(move || {
+        if stopped {
+            return None;
         }
-    }
-    results
+        let result = parsed
+            .next()?
+            .map_err(|failure| failure.resolve(FocusedNode::View));
+        stopped = matches!(&result, Err(outcome) if outcome.parse_error == Some(true));
+        Some(result)
+    })
 }
 
 /// Parse commands after applying sway's runtime variable substitution.
@@ -67,98 +75,118 @@ pub fn parse_with_variables(
     input: &str,
     variables: &[(String, String)],
 ) -> Vec<Result<ParsedCommand, ParseFailure>> {
-    let mut results = Vec::new();
+    parse_with_variables_iter(input, variables).collect()
+}
+
+/// [`parse_with_variables`], lazily: each command is split and parsed only
+/// when the iterator reaches it, so a caller that stops at the first
+/// CMD_INVALID leaves the rest of the list untouched. The iterator owns its
+/// copy of `variables`, so it borrows only `input` and the caller may change
+/// the variable table between commands.
+pub fn parse_with_variables_iter<'a>(
+    input: &'a str,
+    variables: &[(String, String)],
+) -> impl Iterator<Item = Result<ParsedCommand, ParseFailure>> + use<'a> {
+    let mut commands = split_commands_iter(input);
     let mut variables = variables.to_vec();
     let mut criteria = None;
     let mut criteria_allowed = true;
     // Set by a criteria block until a command carries it, so a rejected
     // command cannot hide from dispatch that the block changed.
     let mut criteria_start = false;
-    for (text, delimiter) in split_commands(input) {
-        let mut text = text.trim();
-        if text.is_empty() {
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        for (text, delimiter) in commands.by_ref() {
+            let mut text = text.trim();
+            if text.is_empty() {
+                if matches!(delimiter, Some(';') | Some('\0')) {
+                    criteria = None;
+                    criteria_start = false;
+                }
+                criteria_allowed = delimiter != Some(',');
+                continue;
+            }
+
+            if criteria_allowed {
+                match take_criteria(text) {
+                    Ok(Some((parsed, tail))) => {
+                        criteria = Some(parsed);
+                        criteria_start = true;
+                        text = tail;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        done = true;
+                        return Some(Err(error.into_failure_reply()));
+                    }
+                }
+            }
+
+            let parsed = if text
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("nop"))
+            {
+                // Sway's nop handler ignores its raw tail, including malformed
+                // quoting, instead of asking the generic argument parser to
+                // tokenize it (`sway/sway/commands/nop.c`).
+                Ok(Command::Nop)
+            } else if let Some(name) = quoted_command_name(text) {
+                // Sway strips quotes from argv[1..] only and looks argv[0] up
+                // verbatim, so a quoted name matches no handler
+                // (`sway/sway/commands.c:264-277`).
+                Err(ParseError::unknown_command(format!(
+                    "Unknown/invalid command '{name}'"
+                )))
+            } else if variables.is_empty() {
+                // With no variables, parse the raw text: `exec`, `for_window` and
+                // similar parsers consume their unexpanded tail, which a
+                // reconstructed argv would requote.
+                parse_args(&argv(text), text)
+            } else {
+                parse_one_with_variables(text, &variables)
+            };
+            let result = match parsed {
+                Ok(command) => {
+                    // Sway executes the list sequentially, so an unscoped set at
+                    // the front of one IPC payload affects commands later in that
+                    // same payload. Carry it through the parse for those later
+                    // segments; execution writes the compositor-global table.
+                    if criteria.is_none() {
+                        carry_set(&command, &mut variables);
+                    }
+                    Ok(ParsedCommand {
+                        command,
+                        criteria: criteria.clone(),
+                        criteria_start: std::mem::take(&mut criteria_start),
+                    })
+                }
+                // Whether the list continues depends on the reply, which may
+                // depend on the focus earlier commands leave behind, so the
+                // caller decides once it has resolved it. Sway stops only on
+                // CMD_INVALID (`sway/sway/commands.c:295-299`).
+                Err(error) => {
+                    // Sway never substitutes the command name, so an unknown one
+                    // is refused whatever variables are set.
+                    let failure = error.into_failure_reply();
+                    let references_variable =
+                        !failure.is_unknown_command() && references_variable(text);
+                    Err(failure.with_variable_reference(references_variable))
+                }
+            };
             if matches!(delimiter, Some(';') | Some('\0')) {
                 criteria = None;
                 criteria_start = false;
             }
             criteria_allowed = delimiter != Some(',');
-            continue;
+            return Some(result);
         }
-
-        if criteria_allowed {
-            match take_criteria(text) {
-                Ok(Some((parsed, tail))) => {
-                    criteria = Some(parsed);
-                    criteria_start = true;
-                    text = tail;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    results.push(Err(error.into_failure_reply()));
-                    break;
-                }
-            }
-        }
-
-        let parsed = if text
-            .split_ascii_whitespace()
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("nop"))
-        {
-            // Sway's nop handler ignores its raw tail, including malformed
-            // quoting, instead of asking the generic argument parser to
-            // tokenize it (`sway/sway/commands/nop.c`).
-            Ok(Command::Nop)
-        } else if let Some(name) = quoted_command_name(text) {
-            // Sway strips quotes from argv[1..] only and looks argv[0] up
-            // verbatim, so a quoted name matches no handler
-            // (`sway/sway/commands.c:264-277`).
-            Err(ParseError::unknown_command(format!(
-                "Unknown/invalid command '{name}'"
-            )))
-        } else if variables.is_empty() {
-            // With no variables, parse the raw text: `exec`, `for_window` and
-            // similar parsers consume their unexpanded tail, which a
-            // reconstructed argv would requote.
-            parse_args(&argv(text), text)
-        } else {
-            parse_one_with_variables(text, &variables)
-        };
-        match parsed {
-            Ok(command) => {
-                // Sway executes the list sequentially, so an unscoped set at
-                // the front of one IPC payload affects commands later in that
-                // same payload. Carry it through the parse for those later
-                // segments; execution writes the compositor-global table.
-                if criteria.is_none() {
-                    carry_set(&command, &mut variables);
-                }
-                results.push(Ok(ParsedCommand {
-                    command,
-                    criteria: criteria.clone(),
-                    criteria_start: std::mem::take(&mut criteria_start),
-                }));
-            }
-            // Whether the list continues depends on the reply, which may
-            // depend on the focus earlier commands leave behind, so the
-            // caller decides once it has resolved it. Sway stops only on
-            // CMD_INVALID (`sway/sway/commands.c:295-299`).
-            Err(error) => {
-                // Sway never substitutes the command name, so an unknown one
-                // is refused whatever variables are set.
-                let failure = error.into_failure_reply();
-                let references_variable =
-                    !failure.is_unknown_command() && references_variable(text);
-                results.push(Err(failure.with_variable_reference(references_variable)));
-            }
-        }
-        if matches!(delimiter, Some(';') | Some('\0')) {
-            criteria = None;
-            criteria_start = false;
-        }
-        criteria_allowed = delimiter != Some(',');
-    }
-    results
+        done = true;
+        None
+    })
 }
 
 /// Split a leading `[criteria]` off a command, parsing it. Returns `None`

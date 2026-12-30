@@ -6,7 +6,7 @@
 //! unimplemented command would otherwise stay unnoticed until then.
 use std::fmt;
 
-use swayward_ipc::command::{parse_with_variables, FocusedNode};
+use swayward_ipc::command::{parse_with_variables_iter, FocusedNode};
 
 use crate::{Action, Binds, Config};
 
@@ -59,8 +59,7 @@ impl fmt::Display for SwayCommandProblem {
 /// reported. A command whose arguments use a variable is skipped: the value is
 /// set at run time and may be what makes the arguments valid.
 fn refusal(command: &str) -> Option<(SwayCommandProblemKind, String)> {
-    parse_with_variables(command, &[])
-        .into_iter()
+    parse_with_variables_iter(command, &[])
         .filter_map(Result::err)
         .find(|failure| !failure.references_variable())
         .map(|failure| {

@@ -79,7 +79,7 @@ pub(super) fn sway_identity_from_name(name: String) -> SwayIdentity {
 fn initial_workspace_name_from_action(action: &swayward_config::Action) -> Option<String> {
     let target = match action {
         swayward_config::Action::SwayCommand(command) => {
-            let parsed = crate::command::parse(command).into_iter().next()?.ok()?;
+            let parsed = crate::command::parse_iter(command).next()?.ok()?;
             let crate::command::Command::Workspace { target, .. } = parsed.command else {
                 return None;
             };
