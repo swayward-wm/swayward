@@ -135,6 +135,9 @@ pub struct FloatingLayout<W: LayoutElement> {
     /// Scale of the output the space is on (and rounds its sizes to).
     scale: f64,
 
+    /// Logical titlebar height for the current output scale and layout options.
+    titlebar_height: f64,
+
     /// The workspace tiling tree's arrange epoch last seen; see
     /// [`Self::sync_workspace_arrange`].
     seen_arrange_epoch: u64,
@@ -644,6 +647,7 @@ impl<W: LayoutElement> FloatingLayout<W> {
             output_area,
             output_loc,
             scale,
+            titlebar_height: titlebar::height(scale, &options.layout.titlebar),
             seen_arrange_epoch: 0,
             clock,
             options,
@@ -709,6 +713,9 @@ impl<W: LayoutElement> FloatingLayout<W> {
         self.output_area = output_area;
         if output_loc.is_some() {
             self.output_loc = output_loc;
+        }
+        if self.scale != scale || self.options.layout.titlebar != options.layout.titlebar {
+            self.titlebar_height = titlebar::height(scale, &options.layout.titlebar);
         }
         self.scale = scale;
         self.options = options;
@@ -874,10 +881,9 @@ impl<W: LayoutElement> FloatingLayout<W> {
         if !tile.has_sway_titlebar() {
             return None;
         }
-        let height = titlebar::height(self.scale, &self.options.layout.titlebar);
         Some(Rectangle::new(
-            Point::from((tile_pos.x, tile_pos.y)),
-            Size::from((width, height)),
+            tile_pos,
+            (width, self.titlebar_height).into(),
         ))
     }
 

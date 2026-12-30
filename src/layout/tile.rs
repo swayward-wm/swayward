@@ -14,8 +14,8 @@ use super::focus_ring::{FocusRing, FocusRingRenderElement};
 use super::opening_window::{OpenAnimation, OpeningWindowRenderElement};
 use super::shadow::Shadow;
 use super::{
-    HitType, LayoutElement, LayoutElementRenderElement, LayoutElementRenderSnapshot, Options,
-    SizeFrac, RESIZE_ANIMATION_THRESHOLD,
+    titlebar, HitType, LayoutElement, LayoutElementRenderElement, LayoutElementRenderSnapshot,
+    Options, SizeFrac, RESIZE_ANIMATION_THRESHOLD,
 };
 use crate::animation::{Animation, Clock};
 use crate::layout::SizingMode;
@@ -167,6 +167,9 @@ pub struct Tile<W: LayoutElement> {
 
     /// Scale of the output the tile is on (and rounds its sizes to).
     scale: f64,
+
+    /// Logical titlebar height for the current output scale and layout options.
+    titlebar_height: f64,
 
     /// Clock for driving animations.
     pub(super) clock: Clock,
@@ -358,6 +361,7 @@ impl<W: LayoutElement> Tile<W> {
             floating_content: None,
             view_size,
             scale,
+            titlebar_height: titlebar::height(scale, &options.layout.titlebar),
             clock,
             options,
         };
@@ -394,6 +398,9 @@ impl<W: LayoutElement> Tile<W> {
         }
 
         self.view_size = view_size;
+        if self.scale != scale || self.options.layout.titlebar != options.layout.titlebar {
+            self.titlebar_height = titlebar::height(scale, &options.layout.titlebar);
+        }
         self.scale = scale;
         self.options = options;
 
@@ -1061,7 +1068,7 @@ impl<W: LayoutElement> Tile<W> {
         let top = if self.titlebar_owned_by_parent {
             0.
         } else if self.has_sway_titlebar() {
-            super::titlebar::height(self.scale, &self.options.layout.titlebar)
+            self.titlebar_height
         } else {
             width * f64::from(self.border_edges.contains(ResizeEdge::TOP))
         };
@@ -1414,7 +1421,7 @@ impl<W: LayoutElement> Tile<W> {
     ) -> Size<f64, Logical> {
         let width = self.configured_border_width();
         let top = if self.has_configured_sway_titlebar() && !self.border.is_off() {
-            super::titlebar::height(self.scale, &self.options.layout.titlebar)
+            self.titlebar_height
         } else {
             width
         };
