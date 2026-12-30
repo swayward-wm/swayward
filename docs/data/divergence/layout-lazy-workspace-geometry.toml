@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/layout/mod.rs", "src/layout/workspace.rs", "src/layout/tests.rs"]
+what = "Defer tiled render positions until the floating iterator is exhausted and check workspace membership before looking up a window center."
+why = "A standalone floating hit or a window on another workspace does not need tiled geometry. The order, positions, visibility and search fallbacks are unchanged."

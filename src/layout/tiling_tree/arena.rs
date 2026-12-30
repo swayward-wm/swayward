@@ -175,6 +175,13 @@ impl<W: LayoutElement> TilingTree<W> {
         }
     }
 
+    /// Tests membership without allocating a tree traversal stack.
+    pub(in crate::layout) fn has_window(&self, window: &W::Id) -> bool {
+        self.nodes.values().any(
+            |node| matches!(&node.value, TreeNode::Leaf { tile } if tile.window().id() == window),
+        )
+    }
+
     pub(crate) fn node_for_window(&self, window: &W::Id) -> Option<NodeId> {
         self.leaf_for_window(window).map(|(id, _)| id)
     }

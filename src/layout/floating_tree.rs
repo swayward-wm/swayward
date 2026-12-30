@@ -1135,7 +1135,10 @@ impl<W: LayoutElement> FloatingLayout<W> {
     }
 
     pub fn has_window(&self, id: &W::Id) -> bool {
-        self.target_for_window(id).is_some()
+        self.roots.iter().any(|root| match root {
+            FloatingRoot::Window(entry) => entry.tile.window().id() == id,
+            FloatingRoot::Group(entry) => entry.tree.has_window(id),
+        })
     }
 
     pub fn window_is_floating_root(&self, id: &W::Id) -> bool {

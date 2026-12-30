@@ -1947,7 +1947,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn has_window(&self, window: &W::Id) -> bool {
-        self.windows().any(|win| win.id() == window)
+        self.tiling.has_window(window) || self.floating.has_window(window)
     }
 
     pub fn find_wl_surface(&self, wl_surface: &WlSurface) -> Option<&W> {
@@ -1961,13 +1961,14 @@ impl<W: LayoutElement> Workspace<W> {
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {
-        let scrolling = self.tiling.tiles_with_render_positions();
+        // A hit on a floater need not compute any tiled geometry.
+        let tiling = std::iter::once(&self.tiling).flat_map(|t| t.tiles_with_render_positions());
 
         let floating = self.floating.tiles_with_render_positions();
         let visible = self.is_floating_visible();
         let floating = floating.map(move |(tile, pos)| (tile, pos, visible));
 
-        floating.chain(scrolling)
+        floating.chain(tiling)
     }
 
     pub fn tiles_with_render_positions_mut(
