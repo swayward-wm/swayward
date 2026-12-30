@@ -1,4 +1,68 @@
+use std::cell::OnceCell;
+
 use super::*;
+
+pub(super) struct BroadcastEvent {
+    event: Event,
+    frame: OnceCell<anyhow::Result<Option<Rc<Vec<u8>>>>>,
+}
+
+impl BroadcastEvent {
+    pub(super) fn new(event: Event) -> Self {
+        Self {
+            event,
+            frame: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn frame(
+        &self,
+        query_state: &RefCell<QueryState>,
+    ) -> anyhow::Result<Option<Rc<Vec<u8>>>> {
+        let encode = || encode_event(&self.event, query_state).map(|frame| frame.map(Rc::new));
+        // The other payloads come entirely from the event. A WindowMoved
+        // looks up the live baseline when each client dequeues it.
+        if matches!(self.event, Event::WindowMoved { .. }) {
+            return encode();
+        }
+        self.frame
+            .get_or_init(encode)
+            .as_ref()
+            .cloned()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EVENT_FRAME_ENCODES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn encode_event(
+    event: &Event,
+    query_state: &RefCell<QueryState>,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(test)]
+    EVENT_FRAME_ENCODES.set(EVENT_FRAME_ENCODES.get() + 1);
+
+    // Sway's json-c tick escapes the payload but leaves non-UTF-8 bytes
+    // unchanged. Its NUL-terminated string also truncates at an embedded NUL
+    // (`sway/sway/ipc-server.c:480-492,671-676`).
+    if let Event::Tick { payload, first } = event {
+        let c_payload = payload.split(|&b| b == 0).next().unwrap_or(&[]);
+        let mut json = format!(r#"{{ "first": {first}, "payload": ""#).into_bytes();
+        json_escape_into(c_payload, &mut json);
+        json.extend_from_slice(br#"" }"#);
+        let frame = swayward_ipc::wire::encode_raw_bytes(SwayEventType::Tick as u32, &json)?;
+        return Ok(Some(frame));
+    }
+
+    let Some((msg_type, payload)) = sway_event(event, query_state) else {
+        return Ok(None);
+    };
+    let payload = serde_json::to_string(&payload).context("error formatting event")?;
+    Ok(Some(encode_raw(msg_type as u32, &payload)?))
+}
 
 #[repr(u32)]
 pub(super) enum SwayEventType {
@@ -117,15 +181,15 @@ pub(super) fn event_type(event: &Event) -> Option<SwayEventType> {
 }
 
 /// The subscription bit a client needs to be sent `event`.
-pub(in crate::ipc::server) fn event_interest(event: &Event) -> EventFamilies {
+pub(super) fn event_interest(event: &Event) -> EventFamilies {
     event_type(event).map_or(EventFamilies::NONE, |event_type| event_type.interest())
 }
 
-pub(super) fn sway_event(
-    event: Event,
-    query_state: &QueryState,
+fn sway_event(
+    event: &Event,
+    query_state: &RefCell<QueryState>,
 ) -> Option<(SwayEventType, serde_json::Value)> {
-    let event_type = event_type(&event)?;
+    let event_type = event_type(event)?;
     let payload = match event {
         Event::OutputChanged => serde_json::json!({"change":"unspecified"}),
         Event::SwayInputChanged { change, input } => {
@@ -153,7 +217,6 @@ pub(super) fn sway_event(
             serde_json::json!({"change":"focus","old":old,"current":current})
         }
         Event::Shutdown { reason } => serde_json::json!({"change":reason}),
-        Event::Tick { payload, first } => serde_json::json!({"first":first,"payload":payload}),
         Event::BindingModeChanged { mode, pango_markup } => {
             serde_json::json!({"change":mode,"pango_markup":pango_markup})
         }
@@ -182,9 +245,10 @@ pub(super) fn sway_event(
         }
         Event::WindowMoved { id } => {
             let container = query_state
+                .borrow()
                 .event_baseline_tree
                 .as_ref()
-                .and_then(|tree| find_node(tree, id))
+                .and_then(|tree| find_node(tree, *id))
                 .map(|node| serde_json::to_value(node).unwrap_or_default());
             serde_json::json!({"change":"move","container":container})
         }

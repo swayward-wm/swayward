@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/ipc/server.rs"]
+what = "Route compositor events through the same lazy frame fanout as SEND_TICK."
+why = "Matching local subscribers can share one encoded frame while each client still accounts for the bytes it has not written. Window moves resolved from the live tree keep their per-client lookup."
