@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/protocols/foreign_toplevel.rs", "src/screencasting/mod.rs", "src/layout/mod.rs", "src/layout/tests.rs"]
+what = "foreign_toplevel::refresh finds closed toplevels with one set of live surfaces instead of a layout lookup per toplevel. It and refresh_mapped_cast_outputs walk windows with Layout::for_each_window_with_output, which visits the same windows in the same order with the same outputs as Layout::with_windows but builds no tiled IPC geometry (covered by a traversal parity test in src/layout/tests.rs)."
+why = "Both run on every event-loop refresh. The per-toplevel lookup is quadratic in the window count, and with_windows runs compute_geometry for every workspace tree to fill layouts these callers discard. Together they dominated the refresh pass at hundreds of windows."

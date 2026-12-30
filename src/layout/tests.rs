@@ -2452,3 +2452,129 @@ fn floating_a_floating_fullscreen_view_beside_a_new_tiled_view_keeps_floating_ac
 
     check_ops(ops);
 }
+
+/// Every window `for_each_window_with_output` visits, in order, with its output name.
+fn windows_with_output_names(layout: &Layout<TestWindow>) -> Vec<(usize, Option<String>)> {
+    let mut windows = Vec::new();
+    layout.for_each_window_with_output(|window, output| {
+        windows.push((*window.id(), output.map(Output::name)));
+    });
+    windows
+}
+
+/// The same list from `with_windows`, which the per-frame callers used before.
+fn with_windows_output_names(layout: &Layout<TestWindow>) -> Vec<(usize, Option<String>)> {
+    let mut windows = Vec::new();
+    layout.with_windows(|window, output, _, _| {
+        windows.push((*window.id(), output.map(Output::name)));
+    });
+    windows
+}
+
+/// `for_each_window_with_output` skips the tiled IPC geometry but must still visit exactly
+/// what `with_windows` visits, in the same order, with the same outputs: foreign-toplevel
+/// activation order and the screencast output cache depend on both.
+#[test]
+fn for_each_window_with_output_matches_with_windows() {
+    let add = |id| Op::AddWindow {
+        params: TestWindowParams::new(id),
+    };
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddOutput(2),
+        Op::FocusOutput(1),
+        // A shown floating group [1, 2].
+        add(1),
+        add(2),
+        Op::FocusWindow(1),
+        Op::FocusParent,
+        Op::ToggleFocusedContainerFloating,
+        // Nested tiled splits.
+        add(3),
+        add(4),
+        Op::SplitFocused(tiling_tree::Layout::SplitV),
+        add(5),
+        Op::SplitFocused(tiling_tree::Layout::Tabbed),
+        add(6),
+        // Standalone floaters.
+        add(7),
+        Op::ToggleWindowFloating { id: Some(7) },
+        add(8),
+        Op::ToggleWindowFloating { id: Some(8) },
+        // Hidden scratchpad singletons.
+        add(9),
+        Op::MoveFocusedToScratchpad,
+        add(10),
+        Op::MoveFocusedToScratchpad,
+        // A hidden scratchpad split group [11, 12] from a second workspace.
+        Op::FocusWorkspaceDown,
+        add(11),
+        add(12),
+        Op::FocusWindow(11),
+        Op::FocusParent,
+        Op::ToggleFocusedContainerFloating,
+        Op::MoveFocusedToScratchpad,
+        add(13),
+        // The second output.
+        Op::FocusOutput(2),
+        add(14),
+        add(15),
+        Op::SplitFocused(tiling_tree::Layout::SplitV),
+        add(16),
+        Op::SplitFocused(tiling_tree::Layout::Tabbed),
+        add(18),
+        add(17),
+        Op::ToggleWindowFloating { id: Some(17) },
+    ]);
+    assert_eq!(layout.scratchpad.hidden_tiles().count(), 2);
+    let hidden_split: Vec<usize> = layout
+        .scratchpad
+        .hidden_trees()
+        .flat_map(|removed| removed.windows().map(|window| *window.id()))
+        .collect();
+    assert!(hidden_split.contains(&11) && hidden_split.contains(&12));
+
+    let parity = |layout: &Layout<TestWindow>| {
+        let fast = windows_with_output_names(layout);
+        assert_eq!(fast, with_windows_output_names(layout));
+        fast
+    };
+    let windows = parity(&layout);
+    let ids: Vec<_> = windows.iter().map(|(id, _)| *id).collect();
+    // Hidden scratchpad singletons only, standalone floaters before tiled leaves; floating
+    // groups and hidden scratchpad splits are not visited.
+    let grouped: Vec<usize> = [1, 2].into_iter().chain(hidden_split).collect();
+    for (_, window) in layout.windows() {
+        let id = *window.id();
+        assert_eq!(ids.contains(&id), !grouped.contains(&id), "{id}: {ids:?}");
+    }
+    assert_eq!(&ids[..2], &[9, 10]);
+    assert!(ids.contains(&7) && ids.contains(&8) && ids.contains(&17));
+    assert!(windows.iter().any(|(_, output)| output.is_none()));
+    let names: HashSet<_> = windows
+        .iter()
+        .filter_map(|(_, output)| output.clone())
+        .collect();
+    assert_eq!(names.len(), 2);
+
+    // A moving tile comes first, with its stored output.
+    let output = layout.outputs().next().unwrap().clone();
+    assert!(layout.interactive_move_begin(4, &output, Point::default()));
+    assert!(layout.interactive_move_update(&4, Point::from((1000., 0.)), output, Point::default()));
+    assert!(matches!(
+        layout.interactive_move,
+        Some(InteractiveMoveState::Moving(_))
+    ));
+    let windows = parity(&layout);
+    assert_eq!(windows[0].0, 4);
+    layout.interactive_move_end(&4);
+    layout.verify_invariants();
+    parity(&layout);
+
+    // Without outputs every workspace reports no output.
+    check_ops_on_layout(&mut layout, [Op::RemoveOutput(1), Op::RemoveOutput(2)]);
+    assert!(matches!(layout.monitor_set, MonitorSet::NoOutputs { .. }));
+    let windows = parity(&layout);
+    assert!(!windows.is_empty());
+    assert!(windows.iter().all(|(_, output)| output.is_none()));
+}

@@ -213,6 +213,8 @@ pub struct Popup {
 pub struct ForeignToplevel {
     pub handle: ZwlrForeignToplevelHandleV1,
     pub title: Option<String>,
+    pub title_events: usize,
+    pub closed: bool,
 }
 
 pub struct WorkspaceGroup {

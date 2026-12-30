@@ -12,6 +12,8 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for State {
                 state.foreign_toplevels.push(ForeignToplevel {
                     handle: toplevel,
                     title: None,
+                    title_events: 0,
+                    closed: false,
                 });
             }
             zwlr_foreign_toplevel_manager_v1::Event::Finished => (),
@@ -43,9 +45,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
         match event {
             zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
                 toplevel.title = Some(title);
+                toplevel.title_events += 1;
             }
-            zwlr_foreign_toplevel_handle_v1::Event::AppId { .. }
-            | zwlr_foreign_toplevel_handle_v1::Event::Closed => (),
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => toplevel.closed = true,
+            zwlr_foreign_toplevel_handle_v1::Event::AppId { .. } => (),
             zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { .. }
             | zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { .. }
             | zwlr_foreign_toplevel_handle_v1::Event::State { .. }
