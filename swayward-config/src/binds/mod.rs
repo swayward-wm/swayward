@@ -113,9 +113,31 @@ impl Bind {
         }
     }
 
-    pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
-        self.identity() == other.identity()
+    /// [`Self::identity`] borrowing the input device instead of cloning it,
+    /// for merging without allocating.
+    pub(crate) fn identity_ref(&self) -> BindIdentityRef<'_> {
+        BindIdentityRef {
+            key: self.key,
+            mouse_regions: self.mouse_regions,
+            input_device: &self.input_device,
+            group: self.group,
+            release: self.release,
+            allow_when_locked: self.allow_when_locked,
+            allow_inhibiting: self.allow_inhibiting,
+        }
     }
+}
+
+/// A borrowed [`BindIdentity`]: equal exactly when the owned identities are.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BindIdentityRef<'a> {
+    key: Key,
+    mouse_regions: MouseRegions,
+    input_device: &'a str,
+    group: Option<u8>,
+    release: bool,
+    allow_when_locked: bool,
+    allow_inhibiting: bool,
 }
 
 #[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
