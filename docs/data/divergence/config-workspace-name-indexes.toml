@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["swayward-config/src/workspace.rs", "src/swayward/config_reload.rs", "src/layout/mod.rs"]
+what = "index workspace names during KDL decoding and config reload, keeping duplicate detection scoped to each file and preserving the exact-name and ASCII-insensitive lookups at their respective call sites."
+why = "Repeated scans (and copies during KDL decoding) made large workspace lists quadratic. Reload applies layout overrides from the first exact declaration but uses Sway's ASCII-insensitive identity lookup to avoid creating a new workspace."

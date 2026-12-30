@@ -91,6 +91,41 @@ fn visual_scales_reject_zero() {
 }
 
 #[test]
+fn workspace_rejects_ascii_case_duplicates_in_one_file() {
+    let error = Config::parse_mem("workspace \"Web\"\nworkspace \"web\"").unwrap_err();
+    assert!(format!("{error:?}").contains("duplicate named workspace: web"));
+}
+
+#[test]
+fn workspace_keeps_non_ascii_case_distinct() {
+    let config = Config::parse_mem("workspace \"Ä\"\nworkspace \"ä\"").unwrap();
+    let names: Vec<_> = config
+        .workspaces
+        .iter()
+        .map(|ws| ws.name.0.as_str())
+        .collect();
+    assert_eq!(names, ["Ä", "ä"]);
+}
+
+#[test]
+fn workspace_allows_the_same_name_in_root_and_include() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("included.kdl"), "workspace \"Web\"").unwrap();
+    let config = Config::parse(
+        &dir.path().join("config.kdl"),
+        "workspace \"Web\"\ninclude \"included.kdl\"",
+    )
+    .config
+    .unwrap();
+    let names: Vec<_> = config
+        .workspaces
+        .iter()
+        .map(|ws| ws.name.0.as_str())
+        .collect();
+    assert_eq!(names, ["Web", "Web"]);
+}
+
+#[test]
 fn workspace_parses_ordered_output_fallbacks() {
     let config =
         Config::parse_mem("workspace \"web\" { sway-output-assignment \"missing\" \"HDMI-A-1\"; }")
