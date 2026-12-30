@@ -603,6 +603,33 @@ impl<W: LayoutElement> Layout<W> {
             .map(|removed| (removed.ipc_tree(), removed.is_sticky()))
     }
 
+    /// The splits of the first hidden scratchpad group whose tree, as
+    /// [`Self::scratchpad_trees`] reports it, holds view `window`, in that
+    /// tree's pre-order. Each group is walked once and none is serialized.
+    pub fn hidden_scratchpad_group_splits(&self, window: &W::Id) -> Option<Vec<NodeId>> {
+        self.scratchpad.hidden_trees().find_map(|removed| {
+            let nodes = removed.tree.ipc_nodes();
+            nodes
+                .iter()
+                .any(|(_, leaf)| *leaf == Some(window))
+                .then(|| {
+                    nodes
+                        .iter()
+                        .filter(|(_, leaf)| leaf.is_none())
+                        .map(|(node, _)| *node)
+                        .collect()
+                })
+        })
+    }
+
+    /// Whether view `window` is a hidden scratchpad group's representative
+    /// in [`Self::scratchpad_tree_nodes`].
+    pub fn represents_hidden_scratchpad_group(&self, window: &W::Id) -> bool {
+        self.scratchpad
+            .hidden_trees()
+            .any(|removed| removed.window_ids().first() == Some(window))
+    }
+
     /// Every window below a node in a hidden scratchpad group.
     pub fn hidden_scratchpad_node_windows(&self, node: NodeId) -> Option<Vec<W::Id>> {
         let tree = &self
