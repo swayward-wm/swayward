@@ -221,6 +221,41 @@ fn partial_event_stream_header_survives_an_interleaved_event() {
 }
 
 #[test]
+fn partial_event_stream_body_survives_an_interleaved_event() {
+    let (mut fixture, socket) = ipc_fixture();
+    let mut subscriber = UnixStream::connect(&socket).unwrap();
+    subscriber
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["workspace"]"#).unwrap())
+        .unwrap();
+    let _ = read_ipc_reply(&mut fixture, &mut subscriber);
+
+    let request = swayward_ipc::wire::encode(MessageType::RunCommand, "nop").unwrap();
+    let split = swayward_ipc::wire::HEADER_SIZE + 1;
+    subscriber.write_all(&request[..split]).unwrap();
+    fixture.dispatch();
+    fixture
+        .swayward()
+        .ipc_server
+        .as_ref()
+        .unwrap()
+        .send_event(swayward_ipc::legacy::Event::WorkspaceReloaded);
+    let (event_type, payload) = read_ipc_reply(&mut fixture, &mut subscriber);
+    assert_eq!(event_type, EVENT_WORKSPACE);
+    assert_eq!(
+        serde_json::from_str::<Value>(&payload).unwrap()["change"],
+        "reload"
+    );
+
+    subscriber.write_all(&request[split..]).unwrap();
+    let (reply_type, payload) = read_ipc_reply(&mut fixture, &mut subscriber);
+    assert_eq!(reply_type, MessageType::RunCommand as u32);
+    assert_eq!(
+        serde_json::from_str::<Value>(&payload).unwrap(),
+        serde_json::json!([{"success": true}])
+    );
+}
+
+#[test]
 fn disconnected_event_subscribers_are_removed_without_an_event() {
     let (mut fixture, socket) = ipc_fixture();
 
@@ -338,6 +373,56 @@ fn non_reading_event_subscriber_is_disconnected_without_blocking_ipc() {
     let mut liveness = UnixStream::connect(&socket).unwrap();
     let reply = query_ipc(&mut fixture, &mut liveness, MessageType::GetVersion);
     assert_eq!(reply["variant"], "swayward");
+}
+
+#[test]
+fn stalled_event_stream_body_still_enforces_the_write_buffer_limit() {
+    let (mut fixture, socket) = ipc_fixture();
+    let mut subscriber = UnixStream::connect(&socket).unwrap();
+    subscriber
+        .write_all(&swayward_ipc::wire::encode(MessageType::Subscribe, r#"["tick"]"#).unwrap())
+        .unwrap();
+    let ((_, _), remainder) =
+        read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, Vec::new());
+    let ((event_type, _), _) =
+        read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, remainder);
+    assert_eq!(event_type, EVENT_TICK);
+    assert_eq!(event_stream_count(&mut fixture), 1);
+
+    let request = swayward_ipc::wire::encode(MessageType::RunCommand, "nop").unwrap();
+    subscriber
+        .write_all(&request[..swayward_ipc::wire::HEADER_SIZE])
+        .unwrap();
+    fixture.dispatch();
+
+    // With no socket reads, exceed the 2 MiB write buffer well before the
+    // 4,096-event channel could fill. Dispatch after each event so the client
+    // has a chance to move it from the channel to the write buffer.
+    for _ in 0..128 {
+        fixture.swayward().ipc_server.as_ref().unwrap().send_event(
+            swayward_ipc::legacy::Event::Tick {
+                payload: vec![b'x'; 32 * 1024],
+                first: false,
+            },
+        );
+        fixture.dispatch();
+        if event_stream_count(&mut fixture) == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        event_stream_count(&mut fixture),
+        0,
+        "subscriber was not disconnected"
+    );
+
+    // Only start reading after the server has closed. Drain bytes already
+    // written to the kernel until EOF, with a timeout in case the fd leaked.
+    subscriber.set_nonblocking(false).unwrap();
+    subscriber
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    std::io::copy(&mut subscriber, &mut std::io::sink()).unwrap();
 }
 
 /// Connect a client whose socket is already full of unread tick events, so
