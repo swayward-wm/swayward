@@ -1180,6 +1180,10 @@ impl<W: LayoutElement> TilingTree<W> {
         children: &[NodeId],
         skip: impl Fn(NodeId) -> bool,
     ) -> Vec<NodeId> {
+        if children.len() > 8 {
+            return self.indexed_children_in_focus_order(children, skip);
+        }
+
         let entries = self
             .focus_history
             .iter()
@@ -1204,6 +1208,64 @@ impl<W: LayoutElement> TilingTree<W> {
             .copied()
             .enumerate()
             .map(|(index, child)| (rank(child).unwrap_or(usize::MAX), index, child))
+            .collect::<Vec<_>>();
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, _, child)| child).collect()
+    }
+
+    fn indexed_children_in_focus_order(
+        &self,
+        children: &[NodeId],
+        skip: impl Fn(NodeId) -> bool,
+    ) -> Vec<NodeId> {
+        let parent = children
+            .first()
+            .and_then(|&child| self.parent_of_node(child));
+        let child_indexes: HashMap<_, _> = children
+            .iter()
+            .enumerate()
+            .map(|(index, &child)| (child, index))
+            .collect();
+        let mut ranks = vec![(usize::MAX, usize::MAX); children.len()];
+        // Raw history indexes keep the same relative order as filtered indexes.
+        for (rank, &entry) in self.focus_history.iter().enumerate() {
+            if skip(entry) || Some(entry) == parent {
+                continue;
+            }
+            if let Some(&index) = child_indexes.get(&entry) {
+                if let Some((direct, _)) = ranks.get_mut(index) {
+                    *direct = (*direct).min(rank);
+                }
+                continue;
+            }
+            let mut ancestor = self.parent_of_node(entry);
+            while let Some(id) = ancestor.filter(|&id| Some(id) != parent) {
+                if let Some(&index) = child_indexes.get(&id) {
+                    if let Some((direct, descendant)) = ranks.get_mut(index) {
+                        if *direct == usize::MAX && *descendant == usize::MAX && !skip(id) {
+                            *descendant = rank;
+                        }
+                    }
+                    break;
+                }
+                // A stale intermediate split's own entry is skipped, but a
+                // live descendant still counts for its non-stale ancestor child.
+                ancestor = self.parent_of_node(id);
+            }
+        }
+        let mut ranked = ranks
+            .into_iter()
+            .zip(children.iter().copied())
+            .enumerate()
+            .map(|(index, ((direct, descendant), child))| {
+                // A child's own entry takes precedence even if it is older.
+                let rank = if direct == usize::MAX {
+                    descendant
+                } else {
+                    direct
+                };
+                (rank, index, child)
+            })
             .collect::<Vec<_>>();
         ranked.sort_unstable();
         ranked.into_iter().map(|(_, _, child)| child).collect()
