@@ -384,7 +384,7 @@ fn runtime_mode_definition_with_set_creates_a_switchable_pango_mode() {
     assert!(outcome[0].success, "{outcome:?}");
     assert_eq!(fixture.swayward().binding_mode, "default");
     assert_eq!(
-        fixture.swayward().sway_variables,
+        fixture.swayward().sway_variables.as_slice(),
         [("$destination".into(), "workspace-7".into())]
     );
     let config = fixture.swayward().config.borrow();

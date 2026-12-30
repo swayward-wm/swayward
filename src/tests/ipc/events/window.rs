@@ -713,10 +713,7 @@ fn direct_toplevel_destroy_clears_window_bookkeeping_and_keeps_close_event_marks
     let swayward = fixture.swayward();
     assert_eq!(swayward.marks.get("closing"), Some(&id));
     assert!(swayward.marks_by_window.contains_key(&id));
-    assert!(swayward
-        .executed_for_window
-        .iter()
-        .any(|entry| entry.0 == id));
+    assert!(swayward.executed_for_window.contains_key(&id));
     let mut subscriber = subscribe_to_window_events(&mut fixture, &socket);
 
     // Destroy the xdg role without first committing a null buffer.
@@ -738,14 +735,60 @@ fn direct_toplevel_destroy_clears_window_bookkeeping_and_keeps_close_event_marks
         (
             swayward.marks.get("closing"),
             swayward.marks_by_window.get(&id),
-            swayward
-                .executed_for_window
-                .iter()
-                .find(|entry| entry.0 == id),
+            swayward.executed_for_window.get(&id),
         ),
         (None, None, None),
         "the destroyed window must not retain marks or executed criteria",
     );
+}
+
+#[test]
+fn closing_a_window_preserves_other_windows_for_window_history() {
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (1920, 1080));
+    for command in [
+        "for_window [app_id=history] nop first",
+        "for_window [app_id=history] nop second",
+    ] {
+        assert!(crate::command::execute(fixture.niri_state(), command)[0].success);
+    }
+
+    let client = fixture.add_client();
+    let closed = windows::map_window(
+        &mut fixture,
+        client,
+        windows::WindowSpec {
+            app_id: Some("history"),
+            ..Default::default()
+        },
+    );
+    let closed_id = fixture.swayward().layout.focus().unwrap().id();
+    windows::map_window(
+        &mut fixture,
+        client,
+        windows::WindowSpec {
+            app_id: Some("history"),
+            ..Default::default()
+        },
+    );
+    let remaining_id = fixture.swayward().layout.focus().unwrap().id();
+    assert_ne!(remaining_id, closed_id);
+
+    let history = |fixture: &mut Fixture, id| {
+        fixture
+            .swayward()
+            .executed_for_window
+            .get(&id)
+            .map_or(0, |rules| rules.len())
+    };
+    assert_eq!(history(&mut fixture, closed_id), 2);
+    assert_eq!(history(&mut fixture, remaining_id), 2);
+
+    fixture.client(client).window(&closed).destroy_role();
+    fixture.double_roundtrip(client);
+
+    assert_eq!(history(&mut fixture, closed_id), 0);
+    assert_eq!(history(&mut fixture, remaining_id), 2);
 }
 
 /// Oracle: events/for_window_during_scratchpad. A `mark` whose runtime

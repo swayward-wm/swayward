@@ -865,7 +865,9 @@ pub fn run_for_window(state: &mut State, id: crate::window::mapped::MappedId) {
         if !state
             .swayward
             .executed_for_window
-            .insert((id, raw, command.clone()))
+            .entry(id)
+            .or_default()
+            .insert((raw, command.clone()))
         {
             continue;
         }

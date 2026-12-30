@@ -56,8 +56,7 @@ impl Swayward {
 
     /// Call after removing the window from the layout, which can reap its split.
     pub(crate) fn clear_window_command_state(&mut self, id: MappedId) {
-        self.executed_for_window
-            .retain(|(window, _, _)| *window != id);
+        self.executed_for_window.remove(&id);
         self.unmark(Some(id), None);
         self.prune_container_marks();
     }

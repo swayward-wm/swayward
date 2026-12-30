@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use swayward_config::Action;
 
 use crate::swayward::State;
@@ -357,7 +359,11 @@ pub(super) fn set_variable(state: &mut State, name: String, value: String) {
     // Sway replaces an existing value in place and keeps the list sorted
     // longest name first, so a longer name is never shadowed by a shorter
     // prefix of itself (`sway/sway/commands/set.c:36-55`).
-    swayward_ipc::command::set_variable(&mut state.swayward.sway_variables, name, value);
+    swayward_ipc::command::set_variable(
+        Rc::make_mut(&mut state.swayward.sway_variables),
+        name,
+        value,
+    );
 }
 
 pub(super) fn bind(state: &mut State, binding: BindingCommand) -> super::HandlerResult {

@@ -392,7 +392,7 @@ impl State {
             self.swayward.queue_redraw(&output);
         }
         // Runtime `set` values and switch binds do not outlive reload.
-        self.swayward.sway_variables.clear();
+        self.swayward.sway_variables = Rc::default();
         self.swayward.runtime_switch_bindings.clear();
         // A fresh sway config starts in default mode, without a mode event.
         self.set_binding_mode("default".into());
