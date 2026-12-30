@@ -1139,10 +1139,24 @@ impl<W: LayoutElement> TilingTree<W> {
             .or_else(|| self.focused_child_in(parent))
     }
 
+    /// The head of [`Self::children_in_focus_order`] for `parent`'s children.
+    /// The newest counted entry under `parent` (other than `parent` itself,
+    /// which `focus parent` puts at the head) decides it when it is a direct
+    /// child: that child ranks there and no sibling can rank earlier. A deeper
+    /// entry falls back to the full ranking, where its ancestor child may rank
+    /// by its own, older entry or not at all when stale.
     pub(super) fn focused_child_in(&self, parent: NodeId) -> Option<NodeId> {
         let TreeNode::Split { children, .. } = &self.nodes.get(&parent)?.value else {
             return None;
         };
+        let newest = self.focus_history.iter().copied().find(|entry| {
+            *entry != parent
+                && !self.ipc_stale_nodes.contains(entry)
+                && self.contains_node(parent, *entry)
+        });
+        if let Some(entry) = newest.filter(|entry| self.parent_of_node(*entry) == Some(parent)) {
+            return Some(entry);
+        }
         self.children_in_focus_order(children, |entry| self.ipc_stale_nodes.contains(&entry))
             .first()
             .copied()

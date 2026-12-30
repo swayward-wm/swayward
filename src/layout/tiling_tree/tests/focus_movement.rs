@@ -753,3 +753,133 @@ fn ipc_nodes_mirror_the_serialized_tree() {
     group.add_tile(tile(8, workspace.view_size()), InsertTarget::Focused);
     assert_mirrors(&group);
 }
+
+/// `[a, nested [b, c]]` under the workspace, focus history cleared.
+fn tree_with_nested_sibling() -> (TilingTree<TestWindow>, [NodeId; 4]) {
+    let mut t = tree((1200., 800.), 0.);
+    let a = t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);
+    let b = t.add_tile(tile(2, t.view_size()), InsertTarget::Focused);
+    t.split(b, Layout::SplitV);
+    let c = t.add_tile(tile(3, t.view_size()), InsertTarget::Focused);
+    let nested = t.nodes[&c].parent.unwrap();
+    assert_eq!(t.nodes[&nested].parent, Some(t.root));
+    assert_eq!(t.nodes[&b].parent, Some(nested));
+    t.focus_history.clear();
+    (t, [a, nested, b, c])
+}
+
+#[test]
+fn focused_child_in_takes_the_newest_direct_child() {
+    let mut t = tree((1200., 800.), 0.);
+    let ids: Vec<_> = (1..=4)
+        .map(|id| t.add_tile(tile(id, t.view_size()), InsertTarget::Focused))
+        .collect();
+    t.set_focus(ids[1]);
+
+    assert!(t.focus_parent());
+    assert_eq!(t.focus(), Some(t.root));
+    assert_eq!(t.focus_history.first(), Some(&t.root));
+    assert_eq!(t.focused_child_in(t.root), Some(ids[1]));
+    check_focused_child_parity(&t);
+    assert!(t.focus_child());
+    assert_eq!(t.focus(), Some(ids[1]));
+    check_focused_child_parity(&t);
+    t.check_invariants();
+}
+
+#[test]
+fn focused_child_in_ranks_a_split_by_its_own_entry_before_its_descendants() {
+    // A directional move raises nothing, so `c` can be newer than `nested`'s own entry.
+    let (mut t, [a, nested, b, c]) = tree_with_nested_sibling();
+    t.focus_history = vec![c, a, nested, b];
+    assert_eq!(t.focused_child_in(t.root), Some(a));
+    check_focused_child_parity(&t);
+
+    // Without its own entry, `nested` ranks by its newest descendant.
+    t.focus_history = vec![c, a, b];
+    assert_eq!(t.focused_child_in(t.root), Some(nested));
+    check_focused_child_parity(&t);
+
+    // The workspace's own entry at the head does not count for its children.
+    t.focus_history = vec![t.root, nested, c, a];
+    assert_eq!(t.focused_child_in(t.root), Some(nested));
+    assert_eq!(t.focused_child_in(nested), Some(c));
+    check_focused_child_parity(&t);
+}
+
+#[test]
+fn focused_child_in_skips_stale_wrappers() {
+    let (mut t, [a, nested, b, c]) = tree_with_nested_sibling();
+
+    // A stale direct child's own entry does not count.
+    t.ipc_stale_nodes.insert(nested);
+    t.focus_history = vec![nested, a, b];
+    assert_eq!(t.focused_child_in(t.root), Some(a));
+    check_focused_child_parity(&t);
+
+    // Nor do its descendants' entries.
+    t.focus_history = vec![c, a];
+    assert_eq!(t.focused_child_in(t.root), Some(a));
+    check_focused_child_parity(&t);
+
+    // With nothing counted, tree order decides.
+    t.focus_history = vec![c, b];
+    assert_eq!(t.focused_child_in(t.root), Some(a));
+    assert_eq!(t.focused_child_in(nested), Some(c));
+    check_focused_child_parity(&t);
+}
+
+#[test]
+fn focused_child_in_matches_the_full_ranking_on_random_trees() {
+    let layouts = [
+        Layout::SplitH,
+        Layout::SplitV,
+        Layout::Tabbed,
+        Layout::Stacked,
+    ];
+    for seed in 0..300 {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let mut t = tree((1200., 800.), 0.);
+        for id in 0..rng.usize(2..24) {
+            t.add_tile(tile(id + 1, t.view_size()), InsertTarget::Focused);
+            let leaves: Vec<_> = t.windows().map(|(id, _)| id).collect();
+            match rng.u8(0..6) {
+                0 => t.split(leaves[rng.usize(..leaves.len())], layouts[rng.usize(..4)]),
+                1 => t.set_focus(leaves[rng.usize(..leaves.len())]),
+                2 => {
+                    t.focus_parent();
+                }
+                3 => {
+                    t.focus_child();
+                }
+                _ => {}
+            }
+            check_focused_child_parity(&t);
+        }
+        let mut nodes: Vec<_> = t.nodes.keys().copied().collect();
+        nodes.sort_unstable();
+        for _ in 0..20 {
+            match rng.u8(0..4) {
+                0 => rng.shuffle(&mut t.focus_history),
+                1 => {
+                    let split = nodes[rng.usize(..nodes.len())];
+                    if t.is_split(split) {
+                        t.focus_history.retain(|entry| *entry != split);
+                        t.focus_history.insert(0, split);
+                    }
+                }
+                2 => {
+                    let split = nodes[rng.usize(..nodes.len())];
+                    if t.is_split(split) && !t.ipc_stale_nodes.remove(&split) {
+                        t.ipc_stale_nodes.insert(split);
+                    }
+                }
+                _ => {
+                    let entry = nodes[rng.usize(..nodes.len())];
+                    t.focus_history.retain(|candidate| *candidate != entry);
+                }
+            }
+            check_focused_child_parity(&t);
+        }
+    }
+}
