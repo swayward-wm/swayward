@@ -345,3 +345,128 @@ fn a_dropped_subscriber_takes_its_families_with_it() {
     fixture.niri_state().ipc_refresh_layout();
     assert_eq!(crate::ipc::tree::describe_tree_calls(), before);
 }
+
+/// Map one window and return its sway container id.
+fn snapshot_target(fixture: &mut Fixture) -> i64 {
+    fixture.add_output(1, (1920, 1080));
+    let client = fixture.add_client();
+    map_test_window(fixture, client, "target");
+    crate::ipc::tree::window_id(fixture.swayward().layout.focus().unwrap().id())
+}
+
+#[test]
+fn container_snapshots_describe_the_tree_only_for_window_subscribers() {
+    // A snapshot only travels in a `window` event.
+    for families in [
+        None,
+        Some(r#"["mode"]"#),
+        Some(r#"["binding"]"#),
+        Some(r#"["workspace", "output"]"#),
+        Some(r#"["window"]"#),
+        Some(r#"["mode", "window"]"#),
+    ] {
+        let (mut fixture, socket) = ipc_fixture();
+        let id = snapshot_target(&mut fixture);
+        let _subscriber =
+            families.map(|families| subscribed_stream(&mut fixture, &socket, families));
+        let window = families.is_some_and(|families| families.contains("window"));
+
+        let before = crate::ipc::tree::describe_tree_calls();
+        let snapshot = fixture.niri_state().ipc_container_snapshot(id);
+        assert_eq!(
+            crate::ipc::tree::describe_tree_calls() - before,
+            usize::from(window),
+            "{families:?}"
+        );
+        match snapshot {
+            Some(container) => {
+                assert!(window, "{families:?}");
+                assert_eq!(container["id"], id);
+                assert_eq!(container["app_id"], "target");
+            }
+            None => assert!(!window, "{families:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_open_workspace_transaction_still_takes_container_snapshots() {
+    // The transaction's ordering passes read the window events it queued
+    // next to the workspace ones, whoever is subscribed.
+    for families in [r#"["mode"]"#, r#"["workspace"]"#] {
+        let (mut fixture, socket) = ipc_fixture();
+        let id = snapshot_target(&mut fixture);
+        let _subscriber = subscribed_stream(&mut fixture, &socket, families);
+
+        let state = fixture.niri_state();
+        assert!(state.ipc_container_snapshot(id).is_none(), "{families}");
+        state.ipc_begin_workspace_transaction();
+        let container = state.ipc_container_snapshot(id).expect(families);
+        assert_eq!(container["id"], id, "{families}");
+        state.ipc_commit_workspace_transaction();
+        assert!(state.ipc_container_snapshot(id).is_none(), "{families}");
+    }
+}
+
+#[test]
+fn replace_mode_mark_without_window_subscribers_describes_no_tree() {
+    let (mut fixture, _socket) = ipc_fixture();
+    let id = snapshot_target(&mut fixture);
+    let window = fixture.swayward().layout.focus().unwrap().id();
+    assert_eq!(crate::ipc::tree::window_id(window), id);
+
+    let before = crate::ipc::tree::describe_tree_calls();
+    for command in ["mark first", "mark second"] {
+        assert!(crate::command::execute(fixture.niri_state(), command)[0].success);
+        fixture.niri_state().ipc_refresh_layout();
+    }
+    assert_eq!(crate::ipc::tree::describe_tree_calls(), before);
+    let swayward = fixture.swayward();
+    assert_eq!(
+        swayward.marks_by_window.get(&window),
+        Some(&vec!["second".to_owned()])
+    );
+    assert_eq!(swayward.marks.get("first"), None);
+    assert_eq!(swayward.marks.get("second"), Some(&window));
+}
+
+#[test]
+fn replace_mode_mark_reports_the_cleared_marks_to_window_subscribers() {
+    let (mut fixture, socket) = ipc_fixture();
+    let id = snapshot_target(&mut fixture);
+    let mut subscriber = subscribe_to_window_events(&mut fixture, &socket);
+
+    let mut events = Vec::new();
+    let mut remainder = Vec::new();
+    for command in ["mark first", "mark second"] {
+        assert!(crate::command::execute(fixture.niri_state(), command)[0].success);
+        fixture.niri_state().ipc_refresh_layout();
+        while let Some(((event_type, payload), rest)) =
+            try_read_ipc_reply_with_remainder(&mut fixture, &mut subscriber, remainder.clone())
+        {
+            remainder = rest;
+            assert_eq!(event_type, EVENT_WINDOW);
+            let event = serde_json::from_str::<Value>(&payload).unwrap();
+            assert_eq!(event["container"]["id"], id);
+            events.push((
+                event["change"].as_str().unwrap().to_owned(),
+                event["container"]["marks"].clone(),
+            ));
+        }
+    }
+    let mark = |marks: Value| ("mark".to_owned(), marks);
+    assert_eq!(
+        events,
+        [
+            mark(serde_json::json!([])),
+            mark(serde_json::json!(["first"])),
+            mark(serde_json::json!([])),
+            mark(serde_json::json!(["second"])),
+        ]
+    );
+    let window = fixture.swayward().layout.focus().unwrap().id();
+    assert_eq!(
+        fixture.swayward().marks_by_window.get(&window),
+        Some(&vec!["second".to_owned()])
+    );
+}

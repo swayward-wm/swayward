@@ -236,10 +236,16 @@ impl IpcServer {
     /// Whether a subscriber receives an event the tree diff produces. Only
     /// then does a refresh describe the tree.
     fn has_tree_interest(&self) -> bool {
+        self.has_event_family(EventFamilies::TREE)
+    }
+
+    /// Whether a subscriber is sent an event of a family in `families`, by
+    /// the same test [`Self::send_event_now`] delivers with.
+    fn has_event_family(&self, families: EventFamilies) -> bool {
         self.event_streams
             .borrow()
             .iter()
-            .any(|stream| stream.interest.get().intersects(EventFamilies::TREE))
+            .any(|stream| stream.interest.get().intersects(families))
     }
 
     /// Add `interest` to event stream `id`, if it is still connected.
