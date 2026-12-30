@@ -830,6 +830,90 @@ fn focused_child_in_skips_stale_wrappers() {
 }
 
 #[test]
+fn children_in_focus_order_matches_naive_ranking_on_random_trees() {
+    fn naive(t: &TilingTree<TestWindow>, children: &[NodeId], skip_stale: bool) -> Vec<NodeId> {
+        let rank = |child| {
+            if skip_stale && t.ipc_stale_nodes.contains(&child) {
+                return usize::MAX;
+            }
+            let mut entries = t
+                .focus_history
+                .iter()
+                .copied()
+                .filter(|entry| !skip_stale || !t.ipc_stale_nodes.contains(entry));
+            entries
+                .clone()
+                .position(|entry| entry == child)
+                .or_else(|| entries.position(|entry| t.contains_node(child, entry)))
+                .unwrap_or(usize::MAX)
+        };
+        let mut ranked = children.to_vec();
+        ranked.sort_by_cached_key(|&child| rank(child));
+        ranked
+    }
+
+    let layouts = [
+        Layout::SplitH,
+        Layout::SplitV,
+        Layout::Tabbed,
+        Layout::Stacked,
+    ];
+    for seed in 0..96 {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let mut t = tree((1200., 800.), 0.);
+        let mut siblings = Vec::new();
+        // Transfers restore only the views' history. Make both narrow and wide
+        // sibling lists, then move one subtree beneath another.
+        for i in 0..rng.usize(4..=24) {
+            let mut source = tree((1200., 800.), 0.);
+            source.add_tile(tile(i * 2 + 1, source.view_size()), InsertTarget::Focused);
+            source.add_tile(tile(i * 2 + 2, source.view_size()), InsertTarget::Focused);
+            source.set_layout(source.root, layouts[rng.usize(..layouts.len())]);
+            let (subtree, _) = source.detach_subtree(source.root).unwrap();
+            siblings.push(t.attach_subtree_at_workspace_end(subtree).0);
+        }
+        rng.shuffle(&mut siblings);
+        let (moved, destination) = (siblings[0], siblings[1]);
+        assert!(t.move_subtree_to_node(moved, destination));
+        assert_eq!(t.parent_of_node(moved), Some(destination));
+        t.check_invariants();
+
+        let nodes: Vec<_> = t.iter_depth_first().map(|(id, _)| id).collect();
+        t.focus_history.clear();
+        t.ipc_stale_nodes.clear();
+        for &id in &nodes {
+            if rng.u8(0..4) == 0 {
+                t.ipc_stale_nodes.insert(id);
+            }
+            if rng.bool() {
+                t.focus_history.push(id);
+                if rng.bool() {
+                    t.focus_history.push(id);
+                }
+            }
+        }
+        // A dead history entry cannot rank any child.
+        t.focus_history.push(NodeId(u64::MAX));
+        rng.shuffle(&mut t.focus_history);
+
+        for parent in nodes {
+            let Some(children) = t.split_children(parent) else {
+                continue;
+            };
+            for skip_stale in [false, true] {
+                assert_eq!(
+                    t.children_in_focus_order(children, |entry| {
+                        skip_stale && t.ipc_stale_nodes.contains(&entry)
+                    }),
+                    naive(&t, children, skip_stale),
+                    "seed {seed}, parent {parent:?}, skip_stale {skip_stale}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn focused_child_in_matches_the_full_ranking_on_random_trees() {
     let layouts = [
         Layout::SplitH,
