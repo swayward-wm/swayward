@@ -27,6 +27,17 @@ mod sticky;
 
 pub(super) use sticky::StickyMove;
 
+#[cfg(test)]
+thread_local! {
+    /// How many outer commits on this thread described the settled tree.
+    static SETTLED_TREE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn settled_tree_builds() -> usize {
+    SETTLED_TREE_BUILDS.with(std::cell::Cell::get)
+}
+
 impl State {
     pub(crate) fn ipc_begin_workspace_transaction(&mut self) {
         let Some(server) = &self.swayward.ipc_server else {
@@ -70,19 +81,30 @@ impl State {
         let Some(transaction) = server.workspace_events.borrow_mut().take() else {
             return;
         };
-        let settled_tree = crate::ipc::tree::describe_tree(
-            &self.swayward.layout,
-            &self.swayward.global_space,
-            &self.swayward.marks_by_window,
-            &self.swayward.marks_by_container,
-        );
-        let settled = TreeIndex::new(&settled_tree);
-
         let mut events = transaction.events;
         if let Some(order) = transaction.scratchpad {
             scratchpad::restore_order(&mut events, order);
         }
         ordering::restore_mutation_order(&mut events);
+
+        // Only a workspace focus change reads the settled tree, so a command
+        // that stays on its workspace does not describe it. The layout has
+        // not changed since the command settled: the passes above only
+        // reorder events.
+        let settled_tree = events
+            .iter()
+            .any(|event| matches!(event, Event::WorkspaceFocusChanged { .. }))
+            .then(|| {
+                #[cfg(test)]
+                SETTLED_TREE_BUILDS.with(|builds| builds.set(builds.get() + 1));
+                crate::ipc::tree::describe_tree(
+                    &self.swayward.layout,
+                    &self.swayward.global_space,
+                    &self.swayward.marks_by_window,
+                    &self.swayward.marks_by_container,
+                )
+            });
+        let settled = settled_tree.as_ref().map(TreeIndex::new);
 
         let settle = settle::Settle {
             has_workspace_move: events
@@ -90,7 +112,7 @@ impl State {
                 .any(|event| matches!(event, Event::WorkspaceMoved { .. })),
             sticky_moves: &transaction.sticky_moves,
             suppress_workspace_moves: transaction.suppress_workspace_moves,
-            settled: &settled,
+            settled: settled.as_ref(),
         };
         if settle.suppress_workspace_moves {
             ordering::defer_output_change(&mut events);

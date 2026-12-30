@@ -6,6 +6,9 @@ mod transaction;
 mod windows;
 mod workspaces;
 
+#[cfg(test)]
+pub(crate) use transaction::settled_tree_builds;
+
 /// A described node as a sway event carries it.
 ///
 /// [`Event::SwayWindowChanged`] holds the serialised container, so a bridge
