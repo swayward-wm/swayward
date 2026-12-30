@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +15,8 @@ use futures_util::io::{AsyncRead, AsyncReadExt};
 use futures_util::{select_biased, AsyncWrite, FutureExt as _};
 use smithay::reexports::calloop::channel::{self, Event as ChannelEvent};
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use smithay::reexports::rustix::fs::unlink;
 use smithay::reexports::rustix::io::Errno;
 use swayward_ipc::legacy::{Event, Workspace};
@@ -71,9 +72,7 @@ pub(crate) fn test_socket_path(label: &str) -> PathBuf {
         ))
 }
 
-/// Rate limit for `accept` failures. The listener is level-triggered, so while
-/// the process is out of file descriptors a waiting client fails again on
-/// every turn of the event loop.
+/// Rate limit for `accept` warnings when failures persist across retries.
 #[derive(Default)]
 struct AcceptWarnings {
     last: Option<Instant>,
@@ -97,24 +96,53 @@ impl AcceptWarnings {
 fn accept_clients(
     event_loop: &LoopHandle<'static, State>,
     listener: UnixListener,
+    mut accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, SocketAddr)> + 'static,
 ) -> anyhow::Result<()> {
     let source = Generic::new(listener, Interest::READ, Mode::Level);
+    let listener_token = Rc::new(Cell::new(None::<RegistrationToken>));
+    let callback_token = listener_token.clone();
+    let weak_handle = event_loop.downgrade();
     let mut warnings = AcceptWarnings::default();
-    event_loop.insert_source(source, move |_, socket, state| {
-        match socket.accept() {
+    let token = event_loop.insert_source(source, move |_, socket, state| {
+        match accept(socket) {
             Ok((stream, _)) => on_new_ipc_client(state, stream),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-            // An error returned here ends the event loop, and the session
-            // with it. Like sway (`ipc_handle_connection`,
-            // `sway/sway/ipc-server.c`), log it and keep listening.
             Err(e) => {
+                // Returning the error would end the event loop and the session.
                 if warnings.should_log(Instant::now()) {
                     warn!("error accepting IPC client: {e}");
+                }
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                ) {
+                    return Ok(PostAction::Continue);
+                }
+
+                let (Some(token), Some(handle)) = (callback_token.get(), weak_handle.upgrade())
+                else {
+                    return Ok(PostAction::Continue);
+                };
+                // A pending connection keeps this level-triggered source readable.
+                // Back off with a timer that needs no new FD even under EMFILE.
+                let timer = Timer::from_duration(Duration::from_millis(100));
+                let retry_handle = weak_handle.clone();
+                if handle
+                    .insert_source(timer, move |_, _, _| {
+                        if let Some(handle) = retry_handle.upgrade() {
+                            let _ = handle.enable(&token);
+                        }
+                        TimeoutAction::Drop
+                    })
+                    .is_ok()
+                {
+                    return Ok(PostAction::Disable);
                 }
             }
         }
         Ok(PostAction::Continue)
     })?;
+    listener_token.set(Some(token));
     Ok(())
 }
 
@@ -177,7 +205,11 @@ impl IpcServer {
             .map_err(|error| anyhow::anyhow!(error.error))?;
 
         let socket_path = if let Some(socket_path) = socket_path {
-            accept_clients(event_loop, bind_listener(&socket_path)?)?;
+            accept_clients(
+                event_loop,
+                bind_listener(&socket_path)?,
+                UnixListener::accept,
+            )?;
             Some(socket_path)
         } else {
             None
