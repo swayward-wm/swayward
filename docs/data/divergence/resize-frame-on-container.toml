@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/layout/tile.rs", "src/utils/transaction.rs"]
+what = "draw a tiled window's border, focus ring and shadow around its container's content box rather than around the committed window size, and let the layout complete a resize transaction ahead of its deadline, learning whether any commit was waiting for it."
+why = "Sway draws the borders around the container's own box (arrange_container, sway/desktop/transaction.c), so neighbours stay flush when a client is slow or rounds its size to cells. A resize that times out must apply the commits that did arrive before it shows the geometry they were made for (issue #79)."

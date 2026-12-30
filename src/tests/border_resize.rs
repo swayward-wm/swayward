@@ -773,3 +773,169 @@ fn a_hidden_tab_does_not_hold_the_border() {
         "the hidden tab was not asked to resize"
     );
 }
+
+/// Runs one compositor cycle, frame included, `ms` after `start`.
+fn frame_at(f: &mut Fixture, start: std::time::Duration, ms: u64) {
+    let state = f.niri_state();
+    state
+        .swayward
+        .clock
+        .set_unadjusted(start + std::time::Duration::from_millis(ms));
+    state.refresh_and_flush_clients();
+}
+
+/// The width each of A, B and C has committed, with the borders around it.
+fn committed_widths(f: &mut Fixture) -> [f64; 3] {
+    use crate::layout::LayoutElement as _;
+    let ws = f.swayward().layout.active_workspace().unwrap();
+    ["A", "B", "C"].map(|title| {
+        ws.tiles_with_render_positions()
+            .find(|(tile, _, _)| tile.window().title() == title)
+            .map(|(tile, _, _)| f64::from(tile.window().size().w) + 8.)
+            .unwrap()
+    })
+}
+
+#[test]
+fn a_timed_out_resize_shows_the_commits_that_did_arrive() {
+    // Issue #79: the hold ran out before the transaction it waits for, so the new geometry was
+    // drawn around the old buffer of a client whose new one was ready but still blocked.
+    let (mut f, id, pointer, surfaces) = animated_columns();
+    press_border(&mut f, id, &pointer, 201);
+    drag_step(&mut f, id, &pointer, -90.);
+    // B answers in time, A never does.
+    commit_configured(&mut f, id, &surfaces[1]);
+    assert_eq!(committed_widths(&mut f), [200., 200., 200.]);
+    assert_lockstep(&mut f, "while A is awaited");
+
+    let start = f.swayward().clock.now_unadjusted();
+    for frame in 0..4 {
+        frame_at(&mut f, start, 400 + frame * 16);
+        let [a, b, _] = rendered_edges(&mut f);
+        let committed = committed_widths(&mut f)[1];
+        assert_eq!(b.1 - b.0, committed, "frame {frame}: B's frame and buffer");
+        assert_eq!(a.1, b.0, "frame {frame}");
+    }
+    assert_eq!(
+        rendered_edges(&mut f),
+        [(0., 110.), (110., 400.), (400., 600.)]
+    );
+}
+
+#[test]
+fn a_window_that_lags_behind_its_slot_keeps_its_border_on_the_slot() {
+    // Issue #79: past the time limit a growing tile was still drawn at the size of its old
+    // buffer, with a hole as wide as the resize next to it. Sway puts the borders around the
+    // container's own box (`arrange_container`, sway/desktop/transaction.c).
+    for (x, dx, expected) in [
+        (201, -90., [(0., 110.), (110., 400.), (400., 600.)]),
+        (398, 90., [(0., 200.), (200., 490.), (490., 600.)]),
+    ] {
+        let (mut f, id, pointer, _surfaces) = animated_columns();
+        press_border(&mut f, id, &pointer, x);
+        drag_step(&mut f, id, &pointer, dx);
+        let start = f.swayward().clock.now_unadjusted();
+        for frame in 0..3 {
+            frame_at(&mut f, start, 400 + frame * 16);
+            assert_lockstep(&mut f, &format!("x {x} dx {dx} frame {frame}"));
+        }
+        assert_eq!(rendered_edges(&mut f), expected, "x {x} dx {dx}");
+        assert_eq!(committed_widths(&mut f), [200., 200., 200.]);
+    }
+}
+
+/// Commits the configured size rounded down to a whole number of cells, as a terminal does.
+fn commit_cells(f: &mut Fixture, id: ClientId, surface: &WlSurface) {
+    let window = f.client(id).window(surface);
+    let (serial, configure) = window.configures_received.last().unwrap();
+    if window.last_acked_configure == Some(*serial) {
+        return;
+    }
+    let (w, h) = configure.size;
+    window.set_size((w - w % 17) as u16, h as u16);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+}
+
+#[test]
+fn windows_that_round_their_size_down_keep_their_borders_together() {
+    // A terminal commits a whole number of cells, which leaves a strip of its slot empty.
+    let (mut f, id, pointer, surfaces) = animated_columns();
+    press_border(&mut f, id, &pointer, 201);
+    for step in 0..3 {
+        drag_step(&mut f, id, &pointer, -25.);
+        assert_lockstep(&mut f, &format!("step {step} before any commit"));
+        for surface in &surfaces {
+            commit_cells(&mut f, id, surface);
+            assert_lockstep(&mut f, &format!("step {step} between commits"));
+        }
+    }
+    assert_eq!(
+        rendered_edges(&mut f),
+        [(0., 125.), (125., 400.), (400., 600.)]
+    );
+}
+
+#[test]
+fn a_layout_change_during_a_resize_does_not_leave_commits_blocked() {
+    let (mut f, id, pointer, surfaces) = animated_columns();
+    press_border(&mut f, id, &pointer, 201);
+    drag_step(&mut f, id, &pointer, -90.);
+    commit_configured(&mut f, id, &surfaces[1]);
+    assert_eq!(committed_widths(&mut f)[1], 200.);
+
+    // The new geometry is on screen at once, so B's answer must not wait for A's.
+    assert!(crate::command::execute(f.niri_state(), "splitv")[0].success);
+    assert!(crate::command::execute(f.niri_state(), "gaps inner all set 2")[0].success);
+    f.double_roundtrip(id);
+    assert_eq!(committed_widths(&mut f)[1], 290.);
+}
+
+#[test]
+fn a_border_waits_for_the_commit_before_it_animates() {
+    // Closing a window resizes the others with an animation that starts at their commits. The
+    // border must not run ahead to the new slot and then start over from the old one.
+    let (mut f, id, pointer, surfaces) = animated_columns();
+    press_border(&mut f, id, &pointer, 201);
+    drag_step(&mut f, id, &pointer, 25.);
+    for surface in &surfaces {
+        commit_cells(&mut f, id, surface);
+    }
+    pointer.button(4, BTN_LEFT, ButtonState::Released);
+    pointer.frame();
+    f.double_roundtrip(id);
+    for surface in &surfaces {
+        commit_cells(&mut f, id, surface);
+    }
+    let width = |f: &mut Fixture| {
+        use crate::layout::LayoutElement as _;
+        let ws = f.swayward().layout.active_workspace().unwrap();
+        ws.tiles_with_render_positions()
+            .find(|(tile, _, _)| tile.window().title() == "A")
+            .map(|(tile, _, _)| tile.animated_tile_size().w)
+            .unwrap()
+    };
+    assert_eq!(width(&mut f), 225.);
+
+    let window = f.client(id).window(&surfaces[2]);
+    window.attach_null();
+    window.commit();
+    f.double_roundtrip(id);
+    assert_eq!(width(&mut f), 225., "before the commit");
+    for surface in &surfaces[..2] {
+        commit_cells(&mut f, id, surface);
+    }
+    f.swayward().clock.set_complete_instantly(true);
+    f.swayward().layout.advance_animations();
+    let slot = width(&mut f);
+    assert!(slot > 300., "after the commit: {slot}");
+    let [a, b] = ["A", "B"].map(|title| {
+        use crate::layout::LayoutElement as _;
+        let ws = f.swayward().layout.active_workspace().unwrap();
+        ws.tiles_with_render_positions()
+            .find(|(tile, _, _)| tile.window().title() == title)
+            .map(|(tile, pos, _)| (pos.x, pos.x + tile.animated_tile_size().w))
+            .unwrap()
+    });
+    assert_eq!((a.0, a.1, b.1), (0., b.0, 600.));
+}

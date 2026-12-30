@@ -311,7 +311,7 @@ impl<W: LayoutElement> TilingTree<W> {
     }
 
     pub fn advance_animations(&mut self) {
-        self.settle_resize();
+        self.expire_held_resize();
         for tile in self.tiles_mut() {
             tile.advance_animations();
         }

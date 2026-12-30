@@ -343,17 +343,33 @@ impl<W: LayoutElement> TilingTree<W> {
         self.settle_resize();
     }
 
-    /// Shows the requested geometry of a resize once every client has committed for it, or has
-    /// had its time, then requests whatever the resize has moved on to since.
+    /// Shows the requested geometry of a resize once every client has committed for it, then
+    /// requests whatever the resize has moved on to since.
     pub(super) fn settle_resize(&mut self) {
+        if let Some(held) = self
+            .held_resize
+            .take_if(|held| matches!(held.blocker.state(), BlockerState::Released))
+        {
+            self.show_requested(held);
+        }
+    }
+
+    /// Stops a resize from waiting for clients that have had their time.
+    ///
+    /// Must not run between the handling of cleared blockers and [`Self::settle_resize`]: the
+    /// clients that did answer have their commits blocked on the transaction, and these have to
+    /// be applied before the geometry they were made for is shown.
+    pub(super) fn expire_held_resize(&mut self) {
         // Real time: the animation speed has no say in how long a client may take.
         let now = self.clock.now_unadjusted();
-        let Some(held) = self.held_resize.take_if(|held| {
-            matches!(held.blocker.state(), BlockerState::Released)
-                || now.saturating_sub(held.since) >= HELD_RESIZE_LIMIT
-        }) else {
-            return;
-        };
+        if let Some(held) = self.held_resize.take_if(|held| {
+            now.saturating_sub(held.since) >= HELD_RESIZE_LIMIT && !held.blocker.complete()
+        }) {
+            self.show_requested(held);
+        }
+    }
+
+    fn show_requested(&mut self, held: HeldResize) {
         if held.requested == self.shares() {
             self.clip_tiles_to_shown();
         } else {
@@ -381,8 +397,10 @@ impl<W: LayoutElement> TilingTree<W> {
         transaction: Option<Transaction>,
         animate: bool,
     ) {
-        // Anything but a resize shows its new geometry at once.
-        self.held_resize = None;
+        // Anything but a resize shows its new geometry at once, so nothing is left to wait for.
+        if let Some(held) = self.held_resize.take() {
+            held.blocker.complete();
+        }
         // Under a workspace fullscreen container `arrange_workspace` arranges
         // only that container (sway/tree/arrange.c:310-316), so a wrapper a
         // failed move left unarranged keeps its empty box.

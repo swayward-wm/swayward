@@ -408,10 +408,12 @@ fn focused_leaf_renders_in_front_of_its_siblings() {
     // later in the list, the preceding sibling's shadow darkened the focused
     // border where the two met: three stray pixels in the decoration matrix,
     // visible only as exact-colour endpoints.
-    let mut t = tree((1200., 800.), 0.);
+    let mut t = tree((1200., 800.), 16.);
     let a = t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);
     let b = t.add_tile(tile(2, t.view_size()), InsertTarget::Focused);
     let c = t.add_tile(tile(3, t.view_size()), InsertTarget::Focused);
+    // Elements are matched to windows by place, so nothing may still slide in.
+    t.tiles_mut().for_each(Tile::stop_move_animations);
     for (focused, window) in [(a, 1), (b, 2), (c, 3)] {
         t.set_focus(focused);
         t.update_render_elements(true, crate::layout::RenderLayer::Normal);
@@ -518,10 +520,20 @@ fn strips_inside_hidden_tabs_are_not_drawn() {
         );
     }
     let hidden = geometry.titlebars[&d].rect;
-    assert_eq!(
-        t.window_under(hidden.loc + hidden.size.downscale(2.).to_point())
-            .map(|(window, _)| *window.id()),
-        None
+    // The hidden strip's place belongs to A, down to the part its window has yet to fill.
+    let hit = t.window_under(hidden.loc + hidden.size.downscale(2.).to_point());
+    assert!(
+        matches!(
+            hit,
+            Some((
+                window,
+                HitType::Activate {
+                    is_tab_indicator: false
+                }
+            )) if *window.id() == 1
+        ),
+        "{:?}",
+        hit.map(|(window, hit)| (*window.id(), hit))
     );
     let _ = inner;
 }
@@ -707,16 +719,19 @@ fn rendered_elements(
     crate::render_helpers::shaders::init(&mut renderer);
 
     let geometries = t.compute_geometry();
-    // The test window's border and focus ring hug its surface at the leaf's top-left corner,
-    // overhanging it by at most the 4 px border; nudge an element's corner inward past that and
-    // take the leaf whose box holds it.
+    // The focus ring overhangs the leaf it belongs to: take the one nearest to an element's
+    // centre. That needs settled tiles with gaps between them.
     let owner = |rect: Rectangle<f64, Logical>| {
-        let corner = rect.loc + Point::from((8., 8.));
+        let centre = rect.loc + rect.size.downscale(2.).to_point();
+        let distance = |leaf: &Rectangle<f64, Logical>| {
+            let offset = centre - centre.constrain(*leaf);
+            offset.x.hypot(offset.y)
+        };
         geometries
             .leaf_boxes
             .iter()
             .filter(|(id, _)| t.visible_leaves().contains(id))
-            .find(|(_, leaf)| leaf.contains(corner))
+            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
             .map(|(id, _)| *t.tile(*id).unwrap().window().id())
     };
     let mut order = Vec::new();

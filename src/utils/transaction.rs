@@ -154,6 +154,14 @@ impl TransactionBlocker {
     pub fn completed() -> Self {
         Self(Weak::new())
     }
+
+    /// Completes the transaction ahead of its deadline.
+    ///
+    /// Returns whether any commit was waiting for it. Such a commit applies once its client's
+    /// blockers are next processed, not right away.
+    pub fn complete(&self) -> bool {
+        self.0.upgrade().is_some_and(|inner| inner.complete())
+    }
 }
 
 impl Blocker for TransactionBlocker {
@@ -178,16 +186,19 @@ impl Inner {
         self.completed.load(Ordering::Relaxed)
     }
 
-    fn complete(&self) {
+    /// Returns whether anyone was notified.
+    fn complete(&self) -> bool {
         self.completed.store(true, Ordering::Relaxed);
 
         let mut guard = self.notifications.lock().unwrap();
-        if let Some((sender, clients)) = guard.take() {
-            for client in clients {
-                if let Err(err) = sender.send(client) {
-                    warn!("error sending blocker notification: {err:?}");
-                };
-            }
+        let Some((sender, clients)) = guard.take() else {
+            return false;
+        };
+        for client in clients {
+            if let Err(err) = sender.send(client) {
+                warn!("error sending blocker notification: {err:?}");
+            };
         }
+        true
     }
 }

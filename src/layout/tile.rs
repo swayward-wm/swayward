@@ -140,6 +140,15 @@ pub struct Tile<W: LayoutElement> {
     /// tree and while maximized or fullscreen.
     tiled_content_size: Option<Size<f64, Logical>>,
 
+    /// Content size of the container the decorations are drawn around.
+    ///
+    /// Sway draws the borders around the container's own box, not around what the client
+    /// committed (`arrange_container`, sway/desktop/transaction.c), so the borders of
+    /// neighbours meet even when a client lags behind or rounds its size to whole cells. This
+    /// is `tiled_content_size`, except that it stays behind while a resize that will animate
+    /// waits for the client's commit.
+    tiled_frame_size: Option<Size<f64, Logical>>,
+
     /// The content box sway gave this view when it floated, with the committed
     /// geometry it had then.
     ///
@@ -345,6 +354,7 @@ impl<W: LayoutElement> Tile<W> {
             unmap_snapshot: None,
             rounded_corner_damage: Default::default(),
             tiled_content_size: None,
+            tiled_frame_size: None,
             floating_content: None,
             view_size,
             scale,
@@ -427,7 +437,20 @@ impl<W: LayoutElement> Tile<W> {
             self.floating_content = None;
         }
 
-        if let Some(animate_from) = self.window.take_animation_snapshot() {
+        let prev_frame_size = self.tiled_frame_size;
+        let animate_from = self.window.take_animation_snapshot();
+        if animate_from.is_some() || self.is_window_caught_up() {
+            self.tiled_frame_size = self.tiled_content_size;
+        }
+
+        if let Some(animate_from) = animate_from {
+            // The content size the decorations were last drawn around.
+            let mut prev_content_size = animate_from.size;
+            if let Some(frame) = prev_frame_size.filter(|_| prev_sizing_mode.is_normal()) {
+                prev_content_size.w = f64::max(prev_content_size.w, frame.w);
+                prev_content_size.h = f64::max(prev_content_size.h, frame.h);
+            }
+
             let params = if let Some(resize) = self.resize_animation.take() {
                 // Compute like in animated_window_size(), but using the snapshot geometry (since
                 // the current one is already overwritten).
@@ -440,7 +463,7 @@ impl<W: LayoutElement> Tile<W> {
                 size.w = size_from.w + (size.w - size_from.w) * val;
                 size.h = size_from.h + (size.h - size_from.h) * val;
 
-                let mut tile_size = animate_from.size;
+                let mut tile_size = prev_content_size;
                 if prev_sizing_mode.is_fullscreen() {
                     tile_size.w = f64::max(tile_size.w, self.view_size.w);
                     tile_size.h = f64::max(tile_size.h, self.view_size.h);
@@ -479,7 +502,7 @@ impl<W: LayoutElement> Tile<W> {
                 let size = animate_from.size;
 
                 // Compute like in tile_size().
-                let mut tile_size = size;
+                let mut tile_size = prev_content_size;
                 if prev_sizing_mode.is_fullscreen() {
                     tile_size.w = f64::max(tile_size.w, self.view_size.w);
                     tile_size.h = f64::max(tile_size.h, self.view_size.h);
@@ -647,7 +670,7 @@ impl<W: LayoutElement> Tile<W> {
         // currently much smaller than the tile size.
         let mut border_window_size = animated_tile_size;
         if self.sizing_mode.is_normal() && self.resize_animation.is_none() {
-            border_window_size = self.window_size();
+            border_window_size = self.framed_content_size();
         } else {
             border_window_size.w -= border_width * 2.;
             border_window_size.h -= border_width * 2.;
@@ -674,7 +697,11 @@ impl<W: LayoutElement> Tile<W> {
         self.border.update_render_elements(
             border_window_size,
             is_active,
-            !draw_border_with_background || self.border_edges != ResizeEdge::all(),
+            // A background would show as a thicker border where the window leaves a part of its
+            // container empty.
+            !draw_border_with_background
+                || self.border_edges != ResizeEdge::all()
+                || self.framed_content_size() != self.window_size(),
             self.window.is_urgent(),
             Rectangle::new(
                 view_rect.loc - Point::from((border_width, border_width)),
@@ -1072,12 +1099,17 @@ impl<W: LayoutElement> Tile<W> {
         let window_size = self.animated_window_size();
         let target_size = self.animated_tile_size();
 
-        if self.sizing_mode.is_normal() && self.resize_animation.is_none() {
+        let is_expanding = self
+            .resize_animation
+            .as_ref()
+            .is_some_and(|resize| resize.expanded_progress.is_some());
+        if self.sizing_mode.is_normal() && !is_expanding {
             let (left, _, top, _) = self.decoration_insets();
             loc.x += left;
             loc.y += top;
         } else {
-            // Keep expanded windows and resize animations centered in their tiles.
+            // Keep windows centered in their tiles while they are expanded, or on the way there or
+            // back.
             loc.x += (target_size.w - window_size.w) / 2.;
             loc.y += (target_size.h - window_size.h) / 2.;
         }
@@ -1091,7 +1123,7 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn tile_size(&self) -> Size<f64, Logical> {
-        let mut size = self.window_size();
+        let mut size = self.framed_content_size();
 
         if self.sizing_mode.is_fullscreen() {
             // Normally we'd just return the fullscreen size here, but this makes things a bit
@@ -1149,6 +1181,29 @@ impl<W: LayoutElement> Tile<W> {
             .to_physical_precise_round(self.scale)
             .to_logical(self.scale);
         size
+    }
+
+    /// The size of the box inside the decorations, which a tiled window may not fill.
+    fn framed_content_size(&self) -> Size<f64, Logical> {
+        let mut size = self.window_size();
+        if let Some(frame) = self
+            .tiled_frame_size
+            .filter(|_| self.sizing_mode.is_normal())
+        {
+            let frame = frame
+                .to_physical_precise_round(self.scale)
+                .to_logical(self.scale);
+            size.w = f64::max(size.w, frame.w);
+            size.h = f64::max(size.h, frame.h);
+        }
+        size
+    }
+
+    /// Whether the window has committed for the last size it was asked for.
+    fn is_window_caught_up(&self) -> bool {
+        self.window
+            .expected_size()
+            .is_none_or(|size| size == self.window.size())
     }
 
     pub fn window_expected_or_current_size(&self) -> Size<f64, Logical> {
@@ -1271,6 +1326,7 @@ impl<W: LayoutElement> Tile<W> {
     /// Forgets the tiling container, for a tile leaving the tiling tree.
     pub(super) fn clear_tiled_content_size(&mut self) {
         self.tiled_content_size = None;
+        self.tiled_frame_size = None;
     }
 
     /// The floating content box, until [`Self::update_window`] sees the client commit a
@@ -1308,6 +1364,7 @@ impl<W: LayoutElement> Tile<W> {
     pub(super) fn update_tiled_slot(&mut self, tile_size: Size<f64, Logical>) {
         if self.tiled_content_size.is_some() {
             self.tiled_content_size = Some(self.content_size_for_tile_size(tile_size));
+            self.tiled_frame_size = self.tiled_content_size;
         }
     }
 
@@ -1330,6 +1387,9 @@ impl<W: LayoutElement> Tile<W> {
             animate,
             transaction,
         );
+        if !animate || self.is_window_caught_up() {
+            self.tiled_frame_size = self.tiled_content_size;
+        }
     }
 
     pub fn tile_width_for_window_width(&self, size: f64) -> f64 {
