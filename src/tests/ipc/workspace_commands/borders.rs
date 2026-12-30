@@ -133,6 +133,41 @@ fn multi_target_mark_moves_to_last_match_and_unmark_clears_every_match() {
 }
 
 #[test]
+fn mark_and_unmark_refresh_live_titlebar_marks() {
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (1920, 1080));
+    let client = fixture.add_client();
+    map_test_window(&mut fixture, client, "first");
+    let first = fixture.swayward().layout.focus().unwrap().id();
+    map_test_window(&mut fixture, client, "second");
+    let second = fixture.swayward().layout.focus().unwrap().id();
+
+    let marks = |fixture: &mut Fixture, id| {
+        fixture
+            .swayward()
+            .layout
+            .windows()
+            .find(|(_, window)| window.id() == id)
+            .unwrap()
+            .1
+            .marks()
+    };
+    for command in [
+        "[app_id=first] mark carried",
+        "[app_id=first] mark --add stays",
+        "[app_id=second] mark carried",
+    ] {
+        assert!(crate::command::execute(fixture.niri_state(), command)[0].success);
+    }
+    assert_eq!(marks(&mut fixture, first), ["stays"]);
+    assert_eq!(marks(&mut fixture, second), ["carried"]);
+
+    assert!(crate::command::execute(fixture.niri_state(), "[app_id=second] unmark")[0].success);
+    assert_eq!(marks(&mut fixture, first), ["stays"]);
+    assert!(marks(&mut fixture, second).is_empty());
+}
+
+#[test]
 fn semicolon_starts_a_new_criteria_scope() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));

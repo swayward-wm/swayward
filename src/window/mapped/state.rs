@@ -231,8 +231,10 @@ impl Mapped {
         self.command_opacity = opacity;
     }
 
-    pub fn set_titlebar_marks(&mut self, marks: Vec<String>) {
-        self.titlebar_marks = marks;
+    pub fn set_titlebar_marks(&mut self, marks: &[String]) {
+        if self.titlebar_marks.as_slice() != marks {
+            self.titlebar_marks = marks.to_vec();
+        }
     }
 
     pub fn set_is_focused(&mut self, is_focused: bool) {

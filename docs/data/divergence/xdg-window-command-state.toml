@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/handlers/compositor.rs", "src/handlers/xdg_shell/requests.rs", "src/swayward/marks.rs", "src/command/targeted.rs", "src/window/mapped/state.rs"]
+what = "Direct xdg toplevel destruction and null-buffer unmap share mark and executed-criteria cleanup; titlebar mark refresh borrows the mark index and copies only changed marks."
+why = "niri has no sway marks or runtime command criteria. Without cleanup at both removal paths, destroyed views keep dead mark targets and executed-criteria entries. The IPC close event still reads marks from the previous tree."

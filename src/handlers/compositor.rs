@@ -258,10 +258,7 @@ impl State {
 
             self.swayward.window_mru_ui.remove_window(id);
             self.swayward.cancel_urgency_timer(id);
-            self.swayward
-                .executed_for_window
-                .retain(|(window, _, _)| *window != id);
-            self.swayward.unmark(Some(id), None);
+            self.swayward.clear_window_command_state(id);
             self.swayward
                 .layout
                 .remove_window(&window, transaction.clone());

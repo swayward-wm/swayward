@@ -700,6 +700,54 @@ fn close_event_reports_the_user_idle_inhibitor_as_destroyed() {
     assert_eq!(close["container"]["inhibit_idle"], false);
 }
 
+#[test]
+fn direct_toplevel_destroy_clears_window_bookkeeping_and_keeps_close_event_marks() {
+    let (mut fixture, socket) = ipc_fixture();
+    fixture.add_output(1, (1920, 1080));
+    let client = fixture.add_client();
+    let surface = windows::map_window(&mut fixture, client, windows::WindowSpec::default());
+    let id = fixture.swayward().layout.focus().unwrap().id();
+    for command in ["for_window [con_mark=closing] nop", "mark closing"] {
+        assert!(crate::command::execute(fixture.niri_state(), command)[0].success);
+    }
+    let swayward = fixture.swayward();
+    assert_eq!(swayward.marks.get("closing"), Some(&id));
+    assert!(swayward.marks_by_window.contains_key(&id));
+    assert!(swayward
+        .executed_for_window
+        .iter()
+        .any(|entry| entry.0 == id));
+    let mut subscriber = subscribe_to_window_events(&mut fixture, &socket);
+
+    // Destroy the xdg role without first committing a null buffer.
+    fixture.client(client).window(&surface).destroy_role();
+    fixture.double_roundtrip(client);
+    fixture.niri_state().ipc_refresh_layout();
+
+    let (event_type, payload) = read_ipc_reply(&mut fixture, &mut subscriber);
+    assert_eq!(event_type, EVENT_WINDOW);
+    let close: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(close["change"], "close");
+    assert_eq!(close["container"]["id"], crate::ipc::tree::window_id(id));
+    assert_eq!(close["container"]["marks"], serde_json::json!(["closing"]));
+
+    let swayward = fixture.swayward();
+    assert!(swayward.layout.windows().next().is_none());
+    assert!(swayward.unmapped_windows.is_empty());
+    assert_eq!(
+        (
+            swayward.marks.get("closing"),
+            swayward.marks_by_window.get(&id),
+            swayward
+                .executed_for_window
+                .iter()
+                .find(|entry| entry.0 == id),
+        ),
+        (None, None, None),
+        "the destroyed window must not retain marks or executed criteria",
+    );
+}
+
 /// Oracle: events/for_window_during_scratchpad. A `mark` whose runtime
 /// `for_window` rule matches re-enters the command executor in the middle of
 /// the list. The outer transaction must still order `move scratchpad` as sway
