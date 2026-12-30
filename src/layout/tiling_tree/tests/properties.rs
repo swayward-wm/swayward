@@ -466,6 +466,7 @@ impl PropState {
         self.peer.check_invariants();
         for tree in [&self.tree, &self.peer] {
             check_ipc(&tree.ipc_tree(), &mut HashSet::new());
+            check_focused_child_parity(tree);
             if tree.fullscreen_node().is_none() {
                 check_geometry(tree);
             } else {

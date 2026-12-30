@@ -219,3 +219,22 @@ pub(super) fn ipc_deco_rect(
     }
     find(&t.ipc_tree(), window).unwrap_or_else(|| panic!("window {window} not in the IPC tree"))
 }
+
+/// Asserts that `focused_child_in` picks the head of the full focus ranking
+/// for every split in `t`, the parity its MRU probe must keep.
+pub(super) fn check_focused_child_parity(t: &TilingTree<TestWindow>) {
+    for (&id, node) in &t.nodes {
+        let TreeNode::Split { children, .. } = &node.value else {
+            continue;
+        };
+        let ranked =
+            t.children_in_focus_order(children, |entry| t.ipc_stale_nodes.contains(&entry));
+        assert_eq!(
+            t.focused_child_in(id),
+            ranked.first().copied(),
+            "split {id:?}, history {:?}, stale {:?}",
+            t.focus_history,
+            t.ipc_stale_nodes,
+        );
+    }
+}
