@@ -618,20 +618,28 @@ impl<W: LayoutElement> Layout<W> {
         )
     }
 
-    /// Every node of each hidden scratchpad group, with one of its windows.
+    /// Each hidden scratchpad group with its representative window.
+    /// Commands such as `scratchpad show` act on the whole group through it.
+    pub(crate) fn scratchpad_tree_groups(
+        &self,
+    ) -> impl Iterator<Item = (&W::Id, &floating_tree::RemovedFloatingTree<W>)> + '_ {
+        self.scratchpad
+            .hidden_trees()
+            .filter_map(|group| Some((group.window_ids().first()?, group)))
+    }
+
+    /// Every node of each hidden scratchpad group, with its representative window.
     ///
     /// Sway's criteria and GET_MARKS walk hidden scratchpad containers too
     /// (`sway/sway/tree/root.c:250-257`), so a mark on a hidden group still
-    /// finds it. The window is the group's representative for commands such
-    /// as `scratchpad show`, which act on the whole group.
+    /// finds it.
     pub fn scratchpad_tree_nodes(&self) -> impl Iterator<Item = (NodeId, &W::Id)> + '_ {
-        self.scratchpad.hidden_trees().flat_map(|removed| {
-            let window = removed.window_ids().first();
-            removed
+        self.scratchpad_tree_groups().flat_map(|(window, group)| {
+            group
                 .ipc_tree()
                 .nodes()
                 .into_iter()
-                .filter_map(move |(node, _)| Some((node, window?)))
+                .map(move |(node, _)| (node, window))
         })
     }
 

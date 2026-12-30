@@ -417,7 +417,7 @@ fn collect_candidates(state: &State) -> Vec<Candidate> {
     use std::collections::{HashMap, HashSet};
 
     use crate::layout::floating_tree::StackSlot;
-    use crate::layout::tiling_tree::{IpcNode, IpcNodeKind};
+    use crate::layout::tiling_tree::IpcNode;
 
     let layout = &state.swayward.layout;
     let workspace_names = layout
@@ -447,18 +447,13 @@ fn collect_candidates(state: &State) -> Vec<Candidate> {
                          floating: bool,
                          candidates: &mut Vec<Candidate>,
                          snapshots: &mut HashMap<_, WindowSnapshot>| {
-            let nodes = tree.nodes();
-            let root = nodes.first().map(|(node, _)| *node);
-            for (node, kind) in nodes {
-                if !matches!(kind, IpcNodeKind::Leaf) {
+            for (index, (node, window)) in tree.nodes_with_windows().enumerate() {
+                let Some(window) = window else {
                     let target = CommandTarget::Container(workspace.id(), node);
                     candidates.push(Candidate::Container(target, node));
                     continue;
-                }
-                let Some(mapped) = tree
-                    .window_for_node(node)
-                    .and_then(|window| mapped_by_window.get(window))
-                else {
+                };
+                let Some(mapped) = mapped_by_window.get(window) else {
                     warn!("criteria: leaf {node:?} has no mapped window");
                     continue;
                 };
@@ -466,7 +461,7 @@ fn collect_candidates(state: &State) -> Vec<Candidate> {
                 // inside a floating split has a parent, so it is tiling
                 // (`sway/sway/criteria.c:422-432`,
                 // `sway/sway/tree/container.c:1041-1050`).
-                let floating = floating && root == Some(node);
+                let floating = floating && index == 0;
                 // Floating-group leaves are not in `with_windows`.
                 let mut snapshot = snapshots.remove(&mapped.id()).unwrap_or_else(|| {
                     WindowSnapshot::new(mapped, workspace.sway_name(), floating)
@@ -517,25 +512,21 @@ fn collect_candidates(state: &State) -> Vec<Candidate> {
     // like any other, matched by view criteria and acted on directly
     // (`sway/sway/tree/root.c:250-257`). They have a parent, so they are
     // tiling (`sway/sway/tree/container.c:1041-1050`).
-    for (node, window) in layout.scratchpad_tree_nodes() {
-        let Some(mapped) = mapped_by_window.get(window) else {
+    for (representative, group) in layout.scratchpad_tree_groups() {
+        let Some(mapped) = mapped_by_window.get(representative) else {
             continue;
         };
-        let leaf = layout
-            .scratchpad_trees()
-            .find_map(|(tree, _)| tree.window_for_node(node).cloned())
-            .and_then(|leaf| mapped_by_window.get(&leaf).copied());
-        match leaf {
-            Some(leaf) => {
-                let snapshot = snapshots
-                    .remove(&leaf.id())
-                    .unwrap_or_else(|| WindowSnapshot::new(leaf, None, false));
-                candidates.push(Candidate::Window(snapshot));
+        let target = CommandTarget::Window(mapped.id());
+        for (node, window) in group.ipc_tree().nodes_with_windows() {
+            match window.and_then(|window| mapped_by_window.get(window)) {
+                Some(leaf) => {
+                    let snapshot = snapshots
+                        .remove(&leaf.id())
+                        .unwrap_or_else(|| WindowSnapshot::new(leaf, None, false));
+                    candidates.push(Candidate::Window(snapshot));
+                }
+                None => candidates.push(Candidate::Container(target, node)),
             }
-            None => candidates.push(Candidate::Container(
-                CommandTarget::Window(mapped.id()),
-                node,
-            )),
         }
     }
     // Hidden scratchpad windows, then anything the walk did not reach (a
@@ -734,3 +725,7 @@ pub(super) fn unmark_focused(state: &mut State, identifier: Option<&str>) -> sup
     unmark_globally(state, identifier);
     Ok(None)
 }
+
+#[cfg(test)]
+#[path = "../tests/ipc/tree_commands/criteria_candidates.rs"]
+mod criteria_candidates;
