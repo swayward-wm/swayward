@@ -37,27 +37,67 @@ impl QuoteState {
     }
 }
 
+#[cfg(test)]
 pub(super) fn split_commands(input: &str) -> Vec<(&str, Option<char>)> {
-    let mut commands = Vec::new();
-    let mut start = 0;
-    let mut quotes = QuoteState::default();
-    let mut brackets = 0;
-    for (index, ch) in input.char_indices() {
-        if quotes.step(ch) != QuoteStep::Bare {
-            continue;
-        }
-        match ch {
-            '[' => brackets += 1,
-            ']' => brackets = (brackets - 1).max(0),
-            ';' | ',' | '\0' if brackets == 0 => {
-                commands.push((input.get(start..index).unwrap_or_default(), Some(ch)));
-                start = index + ch.len_utf8();
-            }
-            _ => {}
-        }
+    split_commands_iter(input).collect()
+}
+
+pub(super) struct CommandSplits<'a> {
+    input: &'a str,
+    chars: std::str::CharIndices<'a>,
+    start: usize,
+    quotes: QuoteState,
+    brackets: i32,
+    done: bool,
+}
+
+impl<'a> CommandSplits<'a> {
+    #[cfg(test)]
+    pub(super) fn remaining(&self) -> &'a str {
+        self.chars.as_str()
     }
-    commands.push((input.get(start..).unwrap_or_default(), None));
-    commands
+}
+
+impl<'a> Iterator for CommandSplits<'a> {
+    type Item = (&'a str, Option<char>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        for (index, ch) in self.chars.by_ref() {
+            if self.quotes.step(ch) != QuoteStep::Bare {
+                continue;
+            }
+            match ch {
+                '[' => self.brackets += 1,
+                ']' => self.brackets = (self.brackets - 1).max(0),
+                ';' | ',' | '\0' if self.brackets == 0 => {
+                    let command = self.input.get(self.start..index).unwrap_or_default();
+                    self.start = index + ch.len_utf8();
+                    return Some((command, Some(ch)));
+                }
+                _ => {}
+            }
+        }
+        self.done = true;
+        Some((self.input.get(self.start..).unwrap_or_default(), None))
+    }
+}
+
+/// Split a command list at each `;`, `,` or NUL outside quotes and criteria
+/// brackets, yielding each command with the delimiter that ends it. The last
+/// command has none. Lazy, so a caller that stops early leaves the rest of
+/// the list unscanned.
+pub(super) fn split_commands_iter(input: &str) -> CommandSplits<'_> {
+    CommandSplits {
+        input,
+        chars: input.char_indices(),
+        start: 0,
+        quotes: QuoteState::default(),
+        brackets: 0,
+        done: false,
+    }
 }
 
 pub(super) fn criteria_end(input: &str) -> Option<usize> {

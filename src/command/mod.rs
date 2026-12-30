@@ -1,6 +1,6 @@
 pub use swayward_ipc::command::{
-    parse, parse_boolean, AssignmentTarget, BorderStyle, ClientColorClass, Command, Direction,
-    Layout, LayoutToggle, LayoutToggleEntry, MovePosition, OutputTarget, ParsedCommand,
+    parse, parse_boolean, parse_iter, AssignmentTarget, BorderStyle, ClientColorClass, Command,
+    Direction, Layout, LayoutToggle, LayoutToggleEntry, MovePosition, OutputTarget, ParsedCommand,
     ResizeAmount, ResizeAxis, ResizeUnit, SwapTarget, Toggle, WorkspaceTarget, XkbLayoutTarget,
 };
 use swayward_ipc::CommandOutcome;

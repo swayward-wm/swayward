@@ -5,6 +5,9 @@ mod values;
 mod variables;
 
 pub use ast::*;
-pub use parse::{parse, parse_boolean, parse_error, parse_with_variables, strtol, ParseFailure};
+pub use parse::{
+    parse, parse_boolean, parse_error, parse_iter, parse_with_variables, parse_with_variables_iter,
+    strtol, ParseFailure,
+};
 pub use values::*;
 pub use variables::{expand_variables, set_variable};

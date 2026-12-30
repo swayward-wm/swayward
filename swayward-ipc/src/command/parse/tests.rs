@@ -913,3 +913,153 @@ fn a_rejected_command_does_not_hide_the_start_of_its_criteria_block() {
     // The block ends with its list.
     assert_eq!(starts("[app_id=a] split bogus; kill"), [None, Some(false)]);
 }
+
+#[test]
+fn split_commands_iter_yields_each_command_with_its_delimiter() {
+    for (input, expected) in [
+        ("", &[("", None)][..]),
+        ("a", &[("a", None)]),
+        (
+            "a;b,c\0d",
+            &[
+                ("a", Some(';')),
+                ("b", Some(',')),
+                ("c", Some('\0')),
+                ("d", None),
+            ],
+        ),
+        ("a;", &[("a", Some(';')), ("", None)]),
+        (
+            r#"exec "x;y"; b"#,
+            &[(r#"exec "x;y""#, Some(';')), (" b", None)],
+        ),
+        (r"exec x\;y; b", &[(r"exec x\;y", Some(';')), (" b", None)]),
+        (
+            "[title=\"a;b\" app_id=c,d] kill, e",
+            &[("[title=\"a;b\" app_id=c,d] kill", Some(',')), (" e", None)],
+        ),
+        ("a ] ; b", &[("a ] ", Some(';')), (" b", None)]),
+        ("é;ü", &[("é", Some(';')), ("ü", None)]),
+    ] {
+        assert_eq!(
+            split_commands_iter(input).collect::<Vec<_>>(),
+            expected,
+            "{input:?}"
+        );
+        assert_eq!(split_commands(input), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn lazy_parsers_match_explicit_expectations_and_collected_wrappers() {
+    let variables = [("$x".to_owned(), "left".to_owned())];
+    for input in [
+        "",
+        "focus $x; set $y right; focus $y",
+        "[app_id=a] kill, focus left; focus right",
+        "[app_id=a kill; focus left",
+        "opacity bogus; focus child",
+        "bogus_cmd; nop; focus left",
+        "nop;;,focus left\0nop",
+    ] {
+        assert_eq!(
+            parse_with_variables_iter(input, &variables).collect::<Vec<_>>(),
+            parse_with_variables(input, &variables),
+            "{input:?}"
+        );
+        assert_eq!(
+            parse_with_variables_iter(input, &[]).collect::<Vec<_>>(),
+            parse_with_variables(input, &[]),
+            "{input:?}"
+        );
+        assert_eq!(
+            parse_iter(input).collect::<Vec<_>>(),
+            parse(input),
+            "{input:?}"
+        );
+    }
+
+    // Explicit checks for variable carry-forward, criteria boundaries, and
+    // raw vs resolved failure handling (independent of the collecting wrappers).
+    let set_list: Vec<_> =
+        parse_with_variables_iter("focus $x; set $y right; focus $y", &variables)
+            .map(|r| r.unwrap().command)
+            .collect();
+    assert_eq!(
+        set_list,
+        vec![
+            parse_one("focus left").unwrap(),
+            parse_one("set $y right").unwrap(),
+            parse_one("focus right").unwrap(),
+        ]
+    );
+
+    let criteria_list: Vec<_> = parse_iter("[app_id=a] kill, focus left; focus right")
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(criteria_list.len(), 3);
+    assert!(criteria_list[0].criteria.is_some());
+    assert_eq!(criteria_list[0].criteria, criteria_list[1].criteria);
+    assert!(criteria_list[2].criteria.is_none());
+
+    // Raw iterator continues past a command failure, whereas `parse_iter`
+    // stops at the first resolved CMD_INVALID.
+    let raw_after_err: Vec<_> =
+        parse_with_variables_iter("bogus_cmd; nop; focus left", &[]).collect();
+    assert_eq!(raw_after_err.len(), 3);
+    assert!(raw_after_err[0].is_err());
+    assert_eq!(
+        raw_after_err[1].as_ref().unwrap().command,
+        parse_one("nop").unwrap()
+    );
+    assert_eq!(
+        raw_after_err[2].as_ref().unwrap().command,
+        parse_one("focus left").unwrap()
+    );
+    assert_eq!(parse_iter("bogus_cmd; nop; focus left").count(), 1);
+
+    // Malformed criteria terminates the raw iterator immediately.
+    let bad_criteria: Vec<_> =
+        parse_with_variables_iter("[app_id=a kill; focus left", &[]).collect();
+    assert_eq!(bad_criteria.len(), 1);
+    assert!(bad_criteria[0].is_err());
+}
+
+/// The iterator owns its copy of the variables, so the caller may change the
+/// table while it runs, as dispatch does when a `set` executes.
+#[test]
+fn parse_with_variables_iter_does_not_borrow_the_variables() {
+    let mut variables = vec![("$x".to_owned(), "left".to_owned())];
+    let mut parsed = parse_with_variables_iter("focus $x; focus $x", &variables);
+    variables.clear();
+    let first = parsed.next().unwrap().unwrap().command;
+    assert_eq!(first, parse_one("focus left").unwrap());
+    assert_eq!(parsed.next().unwrap().unwrap().command, first);
+    assert!(parsed.next().is_none());
+}
+
+/// A list cut short by CMD_INVALID leaves its tail unsplit and unparsed, so a
+/// huge payload behind an unknown command costs nothing.
+#[test]
+fn lazy_parsing_stops_before_the_tail_after_cmd_invalid() {
+    let tail = "nop;".repeat(500_000);
+    let input = format!("bogus_cmd;{tail}");
+
+    // Deterministic proof that the lexer does not scan past the first `;`.
+    let mut splits = split_commands_iter(&input);
+    assert_eq!(splits.next(), Some(("bogus_cmd", Some(';'))));
+    assert_eq!(splits.remaining().len(), tail.len());
+
+    let parsed = parse_iter(&input).collect::<Vec<_>>();
+    let mut raw = parse_with_variables_iter(&input, &[]);
+    let first = raw.next().unwrap().unwrap_err().resolve(FocusedNode::View);
+    let [Err(error)] = parsed.as_slice() else {
+        panic!("expected one rejection: {}", parsed.len());
+    };
+    assert_eq!(error.parse_error, Some(true));
+    assert_eq!(
+        error.error.as_deref(),
+        Some("Unknown/invalid command 'bogus_cmd'")
+    );
+    assert_eq!(&first, error);
+}

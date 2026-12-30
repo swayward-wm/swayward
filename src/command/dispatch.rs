@@ -2,7 +2,7 @@
 //! for a command with a criteria block and one for a command without
 //! (`sway/sway/commands.c:276-330`).
 
-use swayward_ipc::command::parse_with_variables;
+use swayward_ipc::command::parse_with_variables_iter;
 use swayward_ipc::CommandOutcome;
 
 use super::settings::execute_global_setting;
@@ -43,7 +43,10 @@ fn execute_in(state: &mut State, input: &str, con: Option<MappedId>) -> Vec<Comm
     // single choke point for both IPC commands and key bindings, matching
     // sway, where a binding re-enters execute_command at press time
     // (`sway/sway/commands/bind.c:635`).
-    let parsed = parse_with_variables(input, &state.swayward.sway_variables);
+    // The iterator owns its copy of the variables, so it holds no borrow of
+    // `state`, and it parses each command only when the loop reaches it, so a
+    // list cut short by CMD_INVALID leaves its tail unparsed.
+    let parsed = parse_with_variables_iter(input, &state.swayward.sway_variables);
     // Sway stops the list after the first CMD_INVALID result, whether the
     // parser or a handler produced it, and continues past CMD_FAILURE
     // (`sway/sway/commands.c:296-299`, `316-321`).
