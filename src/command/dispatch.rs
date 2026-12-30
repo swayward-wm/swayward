@@ -117,6 +117,7 @@ fn execute_in(state: &mut State, input: &str, con: Option<MappedId>) -> Vec<Comm
     state.ipc_commit_workspace_transaction();
     if outermost {
         state.swayward.command_node_remaps = None;
+        state.swayward.prune_container_marks();
     }
     outcomes
 }
