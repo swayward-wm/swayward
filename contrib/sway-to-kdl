@@ -782,35 +782,32 @@ def decodable(node: Line | Block, doc: Translator) -> Line | Block | None:
 class Frontend:
     def __init__(self) -> None:
         self.variables: dict[str, str] = {}
+        self.variable_pattern: re.Pattern[str] | None = None
         self.visited: set[Path] = set()
 
     def expand(self, text: str) -> str:
-        variables = sorted(self.variables, key=len, reverse=True)
-        output: list[str] = []
-        index = 0
-        while index < len(text):
-            if text[index : index + 2] == "$$":
-                output.append(r"\$")
-                index += 2
-                continue
-            if text[index : index + 2] == r"\$":
-                output.append(r"\$")
-                index += 2
-                continue
-            name = next(
-                (name for name in variables if text.startswith(name, index)), None
+        if "$" not in text:
+            return text
+        if self.variable_pattern is None:
+            # At each position, escapes win first, then the longest name.
+            alternatives = [r"\$\$", r"\\\$"]
+            alternatives.extend(
+                re.escape(name) for name in sorted(self.variables, key=len, reverse=True)
             )
-            if name is not None:
-                output.append(self.variables[name])
-                index += len(name)
-                continue
-            output.append(text[index])
-            index += 1
-        return "".join(output)
+            self.variable_pattern = re.compile("|".join(alternatives))
+
+        def replace(match: re.Match[str]) -> str:
+            token = match[0]
+            return r"\$" if token in ("$$", r"\$") else self.variables[token]
+
+        return self.variable_pattern.sub(replace, text)
 
     def define(self, name: str, value: str) -> None:
         """`set name value`: the value is expanded once, when it is set."""
+        new_name = name not in self.variables
         self.variables[name] = self.expand(value.strip()).replace(r"\$", "$")
+        if new_name:
+            self.variable_pattern = None
 
     def run(
         self, path: Path, doc: Translator, include: Directive | None = None
@@ -1458,7 +1455,6 @@ def sway_mouse_button(name: str) -> str | None:
 class Binding:
     """A translated binding under sway's identity (Translator.translate_bind)."""
 
-    kdl: tuple  # the identity swayward's KDL gives the node
     node: Node
     pos: Pos
     command: str
@@ -1562,6 +1558,7 @@ class Translator:
     def __init__(self) -> None:
         self.frontend = Frontend()
         self.doc = Document()
+        self.kdl_index: dict[tuple, Binding] = {}  # for self.doc.binds only
         # Each mode's surviving bindings across its reopened blocks.
         self.mode_binds: dict[str, dict[tuple, Binding]] = {}
         # Why the config itself could not be read; main then writes no KDL.
@@ -1749,7 +1746,7 @@ class Translator:
     def h_bind(self, d: Directive) -> bool:
         if not d.args:
             return False
-        self.translate_bind(d)
+        self.translate_bind(d, self.doc.binds, self.kdl_index)
         return True
 
     def h_exec(self, d: Directive) -> bool:
@@ -2326,6 +2323,7 @@ class Translator:
         self, name: str, body: list[Line], pango_markup: bool
     ) -> None:
         mode_binds: dict[tuple, Binding] = {}
+        kdl_index: dict[tuple, Binding] = {}
         for item in body:
             source, line, text = item.pos.path, item.pos.line, item.text
             if match := SET_DIRECTIVE.fullmatch(text):
@@ -2337,7 +2335,7 @@ class Translator:
             directive = Directive.from_line(text, item.pos).lowered()
             text = directive.text
             if directive.name in {"bindsym", "bindcode"} and directive.args:
-                self.translate_bind(directive, mode_binds)
+                self.translate_bind(directive, mode_binds, kdl_index)
             elif re.match(r"(?:un)?bind(?:gesture|switch)(?:\s|$)", text):
                 self.refuse_unsupported_binding(source, line, text)
             else:
@@ -2354,9 +2352,9 @@ class Translator:
         )
 
     def translate_bind(
-        self, d: Directive, binds: dict[tuple, Binding] | None = None
+        self, d: Directive, binds: dict[tuple, Binding], kdl_index: dict[tuple, Binding]
     ) -> None:
-        """Add one binding to binds, the default mode's unless given.
+        """Add one binding to binds and its index of KDL identities.
 
         Follows cmd_bindsym_or_bindcode (sway/commands/bind.c:323-491) in
         four stages: the options come before the key (bind_options), the key
@@ -2367,8 +2365,6 @@ class Translator:
         with their quotes kept (sway/commands.c:409-423), so the command
         reaches swayward's command parser as sway's reaches execute_command.
         """
-        if binds is None:
-            binds = self.doc.binds
         args = d.args
         options = self.bind_options(d, args)
         if options is None:
@@ -2385,7 +2381,7 @@ class Translator:
         regions = self.bind_regions(d, rest, options, key)
         if regions is None:
             return
-        self.bind_upsert(d, rest, binds, options, key, regions, command)
+        self.bind_upsert(d, rest, binds, kdl_index, options, key, regions, command)
 
     def bind_options(self, d: Directive, args: list[str]) -> BindOptions | None:
         """The binding's leading `--` options (sway/commands/bind.c:330-376),
@@ -2515,6 +2511,7 @@ class Translator:
         d: Directive,
         rest: str,
         binds: dict[tuple, Binding],
+        kdl_index: dict[tuple, Binding],
         options: BindOptions,
         key: BindKey,
         regions: tuple[set[str], set[str]],
@@ -2555,31 +2552,25 @@ class Translator:
             inline=True,
         )
         previous = binds.get(sway_identity)
-        if previous is None:
-            clash = next(
-                (entry for entry in binds.values() if entry.kdl == kdl_identity),
-                None,
+        if previous is None and (clash := kdl_index.get(kdl_identity)) is not None:
+            self.report(
+                d,
+                f"sway keeps this apart from the binding at {clash.pos.path}:"
+                f"{clash.pos.line} (`{clash.command}`), but both translate "
+                f"to {key.key}"
+                f"{f' mouse-regions={spelling}' if spelling else ''}, "
+                "which swayward's KDL binds only once "
+                "(sway/commands/bind.c:64-104, "
+                "swayward-config/src/binds/decode.rs:24-40)",
+                rest,
             )
-            if clash is not None:
-                self.report(
-                    d,
-                    f"sway keeps this apart from the binding at {clash.pos.path}:"
-                    f"{clash.pos.line} (`{clash.command}`), but both translate "
-                    f"to {key.key}"
-                    f"{f' mouse-regions={spelling}' if spelling else ''}, "
-                    "which swayward's KDL binds only once "
-                    "(sway/commands/bind.c:64-104, "
-                    "swayward-config/src/binds/decode.rs:24-40)",
-                    rest,
-                )
-                return
+            return
         # binding_upsert replaces an equal binding in place, and binding_add
         # warns through swaynag unless --no-warn (bind.c:266-302). The later
         # binding wins here too, so the comment that carries sway's warning
         # asks for nothing, and an overwrite that changes nothing has none.
-        binds[sway_identity] = Binding(
-            kdl_identity, node, d.pos, command, f"{d.name} {rest}"
-        )
+        binds[sway_identity] = Binding(node, d.pos, command, f"{d.name} {rest}")
+        kdl_index[kdl_identity] = binds[sway_identity]
         if previous is not None and previous.node != node and options.warn:
             self.doc.note(
                 f"sway-to-kdl: {d.pos.path}:{d.pos.line}: overwriting binding "
