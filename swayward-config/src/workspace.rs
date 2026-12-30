@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
+
 use knuffel::errors::DecodeError;
 
 use crate::LayoutPart;
@@ -66,16 +69,19 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for WorkspaceName {
         val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
         ctx: &mut knuffel::decode::Context<S>,
     ) -> Result<WorkspaceName, DecodeError<S>> {
-        #[derive(Debug)]
-        struct WorkspaceNameSet(Vec<String>);
+        struct WorkspaceNameSet(RefCell<HashSet<String>>);
         match &**val {
             knuffel::ast::Literal::String(ref s) => {
-                let mut name_set: Vec<String> = match ctx.get::<WorkspaceNameSet>() {
-                    Some(h) => h.0.clone(),
-                    None => Vec::new(),
+                let name = s.to_ascii_lowercase();
+                let inserted = match ctx.get::<WorkspaceNameSet>() {
+                    Some(names) => names.0.borrow_mut().insert(name),
+                    None => {
+                        ctx.set(WorkspaceNameSet(RefCell::new(HashSet::from([name]))));
+                        true
+                    }
                 };
 
-                if name_set.iter().any(|name| name.eq_ignore_ascii_case(s)) {
+                if !inserted {
                     ctx.emit_error(DecodeError::unexpected(
                         val,
                         "named workspace",
@@ -84,8 +90,6 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for WorkspaceName {
                     return Ok(Self(String::new()));
                 }
 
-                name_set.push(s.to_string());
-                ctx.set(WorkspaceNameSet(name_set));
                 Ok(Self(s.clone().into()))
             }
             _ => {

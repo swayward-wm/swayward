@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 
 impl State {
@@ -72,15 +74,16 @@ impl State {
 
         self.swayward.config_error_notification.hide();
 
-        // Find & orphan removed named workspaces.
-        let mut removed_workspaces: Vec<String> = vec![];
+        // Compare exact spellings: a case-only change still orphans the old name.
+        let configured_names: HashSet<_> = config
+            .workspaces
+            .iter()
+            .map(|ws| ws.name.0.as_str())
+            .collect();
         for ws in &self.swayward.config.borrow().workspaces {
-            if !config.workspaces.iter().any(|w| w.name == ws.name) {
-                removed_workspaces.push(ws.name.0.clone());
+            if !configured_names.contains(ws.name.0.as_str()) {
+                self.swayward.layout.unname_workspace(&ws.name.0);
             }
-        }
-        for name in removed_workspaces {
-            self.swayward.layout.unname_workspace(&name);
         }
 
         self.swayward.layout.update_config(&config);
@@ -90,11 +93,9 @@ impl State {
 
         // Create native named workspaces eagerly. Sway output assignments take effect when the
         // workspace is first selected, matching sway/sway/tree/workspace.c:153-182.
-        for ws_config in &config.workspaces {
-            if ws_config.sway_output_assignment.is_none() {
-                self.swayward.layout.ensure_named_workspace(ws_config);
-            }
-        }
+        self.swayward
+            .layout
+            .ensure_named_workspaces(&config.workspaces);
 
         let rate = 1.0 / config.animations.slowdown.max(0.001);
         self.swayward.clock.set_rate(rate);

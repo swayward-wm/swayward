@@ -34,6 +34,167 @@ fn reload_rereads_config_and_emits_the_sway_workspace_event() {
 }
 
 #[test]
+fn reload_workspace_case_only_change_recreates_it() {
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (1920, 1080));
+    let state = fixture.niri_state();
+    state.reload_config(Ok(
+        swayward_config::Config::parse_mem("workspace \"Web\"").unwrap()
+    ));
+    let old_id = state
+        .swayward
+        .layout
+        .find_workspace_by_name("Web")
+        .unwrap()
+        .1
+        .id();
+
+    state.reload_config(Ok(
+        swayward_config::Config::parse_mem("workspace \"web\"").unwrap()
+    ));
+    let (_, workspace) = state.swayward.layout.find_workspace_by_name("web").unwrap();
+    assert_eq!(workspace.name().map(String::as_str), Some("web"));
+    assert_ne!(workspace.id(), old_id);
+}
+
+#[test]
+fn reload_workspace_creation_deduplicates_ascii_case_across_includes() {
+    let scratch = ScratchDir::new("reload-workspace-names");
+    let path = scratch.join("config.kdl");
+    let source = "workspace \"Web\"\ninclude \"included.kdl\"";
+    std::fs::write(scratch.join("included.kdl"), "workspace \"web\"").unwrap();
+    let config = swayward_config::Config::parse(&path, source)
+        .config
+        .unwrap();
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (1920, 1080));
+    let state = fixture.niri_state();
+    state.reload_config(Ok(config));
+
+    let names: Vec<_> = state
+        .swayward
+        .layout
+        .workspaces()
+        .filter_map(|(_, _, ws)| ws.name().map(String::as_str))
+        .collect();
+    assert_eq!(names, ["Web"]);
+}
+
+#[test]
+fn reload_workspace_creation_matches_number_only_workspaces() {
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (1920, 1080));
+    let state = fixture.niri_state();
+    assert!(crate::command::execute(state, "workspace number 3")[0].success);
+    let old_id = state
+        .swayward
+        .layout
+        .find_workspace_by_name("3")
+        .unwrap()
+        .1
+        .id();
+
+    state.reload_config(Ok(
+        swayward_config::Config::parse_mem("workspace \"3\"").unwrap()
+    ));
+    let matches: Vec<_> = state
+        .swayward
+        .layout
+        .workspaces()
+        .filter(|(_, _, ws)| ws.sway_name().as_deref() == Some("3"))
+        .map(|(_, _, ws)| (ws.id(), ws.name()))
+        .collect();
+    assert_eq!(matches, [(old_id, None)]);
+}
+
+#[test]
+fn reload_workspace_creation_keeps_non_ascii_case_distinct() {
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (1920, 1080));
+    let state = fixture.niri_state();
+    state.reload_config(Ok(
+        swayward_config::Config::parse_mem("workspace \"Ä\"").unwrap()
+    ));
+    let config = swayward_config::Config::parse_mem("workspace \"Ä\"\nworkspace \"ä\"").unwrap();
+    state.reload_config(Ok(config));
+    let mut names: Vec<_> = state
+        .swayward
+        .layout
+        .workspaces()
+        .filter_map(|(_, _, ws)| ws.name().map(String::as_str))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Ä", "ä"]);
+}
+
+#[test]
+fn reload_workspace_creation_can_reap_a_live_name_before_the_next_lookup() {
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (1920, 1080));
+    let state = fixture.niri_state();
+    state.reload_config(Ok(swayward_config::Config::parse_mem(
+        "workspace \"Anchor\"",
+    )
+    .unwrap()));
+    assert!(crate::command::execute(state, "workspace Transient")[0].success);
+    let layout = &mut state.swayward.layout;
+    let (anchor_index, _) = layout.find_workspace_by_name("Anchor").unwrap();
+    layout.switch_workspace(anchor_index);
+    // Until the in-flight switch settles, name lookup still sees the empty workspace.
+    let old_id = layout.find_workspace_by_name("Transient").unwrap().1.id();
+
+    let config = swayward_config::Config::parse_mem(
+        "workspace \"Anchor\"\nworkspace \"New\"\nworkspace \"Transient\"",
+    )
+    .unwrap();
+    state.reload_config(Ok(config));
+    let (_, workspace) = state
+        .swayward
+        .layout
+        .find_workspace_by_name("Transient")
+        .unwrap();
+    assert!(workspace.is_persistent());
+    assert_ne!(workspace.id(), old_id);
+}
+
+#[test]
+fn reload_workspace_layout_uses_first_exact_match_even_without_overrides() {
+    let scratch = ScratchDir::new("reload-workspace-layout");
+    let path = scratch.join("config.kdl");
+    std::fs::write(scratch.join("first.kdl"), "workspace \"Web\"").unwrap();
+    std::fs::write(
+        scratch.join("second.kdl"),
+        "workspace \"Web\" { layout { gaps 13; }; }",
+    )
+    .unwrap();
+    let config = swayward_config::Config::parse(
+        &path,
+        "workspace \"web\" { layout { gaps 7; }; }\ninclude \"first.kdl\"\ninclude \"second.kdl\"",
+    )
+    .config
+    .unwrap();
+    let mut fixture = Fixture::new();
+    fixture.add_output(1, (1920, 1080));
+    let state = fixture.niri_state();
+    state.reload_config(Ok(swayward_config::Config::parse_mem(
+        "workspace \"Web\" { layout { gaps 11; }; }",
+    )
+    .unwrap()));
+    let id = state
+        .swayward
+        .layout
+        .find_workspace_by_name("Web")
+        .unwrap()
+        .1
+        .id();
+
+    state.reload_config(Ok(config));
+    let (_, workspace) = state.swayward.layout.find_workspace_by_name("Web").unwrap();
+    assert_eq!(workspace.id(), id);
+    assert!(workspace.layout_config().is_none());
+}
+
+#[test]
 fn reload_reports_malformed_config_in_the_command_reply() {
     let mut fixture = Fixture::new();
     let scratch = ScratchDir::new("bad-reload");

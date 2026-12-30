@@ -3306,6 +3306,41 @@ impl<W: LayoutElement> Layout<W> {
             return;
         }
 
+        self.create_named_workspace(ws_config);
+    }
+
+    pub(crate) fn ensure_named_workspaces(&mut self, configs: &[WorkspaceConfig]) {
+        let mut configs = configs
+            .iter()
+            .filter(|ws| ws.sway_output_assignment.is_none())
+            .peekable();
+        if configs.peek().is_none() {
+            return;
+        }
+
+        let mut live_names = self.folded_workspace_names();
+        for ws_config in configs {
+            if live_names.insert(ws_config.name.0.to_ascii_lowercase())
+                && self.create_named_workspace(ws_config)
+            {
+                // Creation can end a workspace switch and reap names still in the set.
+                live_names = self.folded_workspace_names();
+            }
+        }
+    }
+
+    fn folded_workspace_names(&self) -> HashSet<String> {
+        self.workspaces()
+            .filter_map(|(_, _, ws)| {
+                let mut name = ws.sway_name()?;
+                name.make_ascii_lowercase();
+                Some(name)
+            })
+            .collect()
+    }
+
+    /// Create a workspace without a name lookup; return whether cleanup reaped any workspaces.
+    fn create_named_workspace(&mut self, ws_config: &WorkspaceConfig) -> bool {
         let clock = self.clock.clone();
         let options = self.options.clone();
 
@@ -3340,13 +3375,16 @@ impl<W: LayoutElement> Layout<W> {
                     clock,
                     options,
                 );
+                let old_count = mon.workspaces.len();
                 mon.insert_workspace(ws, 0, false);
                 mon.reap_empty_workspaces();
+                mon.workspaces.len() <= old_count
             }
             MonitorSet::NoOutputs { workspaces } => {
                 let ws =
                     Workspace::new_with_config_no_outputs(Some(ws_config.clone()), clock, options);
                 workspaces.insert(0, ws);
+                false
             }
         }
     }
@@ -3360,17 +3398,19 @@ impl<W: LayoutElement> Layout<W> {
         self.initial_workspace_names = initial_workspace_names(config);
         self.workspace_configs = config.workspaces.clone();
 
-        // Update workspace-specific config for all named workspaces.
+        // The first exact declaration wins, even if it has no layout overrides.
+        let mut configs_by_name = HashMap::with_capacity(config.workspaces.len());
+        for ws_config in &config.workspaces {
+            configs_by_name
+                .entry(ws_config.name.0.as_str())
+                .or_insert(ws_config);
+        }
         for ws in self.workspaces_mut() {
-            let workspace_config = ws.sway_name().and_then(|name| {
-                config
-                    .workspaces
-                    .iter()
-                    .find(|candidate| candidate.name.0 == name)
-            });
-            ws.update_layout_config(
-                workspace_config.and_then(|config| config.layout.clone().map(|x| x.0)),
-            );
+            let layout_config = ws
+                .sway_name()
+                .and_then(|name| configs_by_name.get(name.as_str()))
+                .and_then(|config| config.layout.clone().map(|x| x.0));
+            ws.update_layout_config(layout_config);
         }
 
         self.update_options(Options::from_config(config));
