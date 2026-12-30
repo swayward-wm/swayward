@@ -26,5 +26,5 @@ It is not published to crates.io. Depend on a release tag, which also keeps brea
 
 ```toml
 [dependencies]
-swayward-ipc = { git = "https://github.com/swayward-wm/swayward", tag = "swayward-v26.12.0" }
+swayward-ipc = { git = "https://github.com/swayward-wm/swayward", tag = "swayward-v26.12.1" }
 ```
