@@ -1,6 +1,6 @@
 use std::os::unix::fs::FileTypeExt as _;
 
-use super::transport::{queue_ipc_message, socket_dir_from};
+use super::transport::socket_dir_from;
 use super::*;
 
 #[test]
@@ -75,29 +75,6 @@ fn overlong_socket_path_fails_instead_of_truncating() {
     assert!(bind_listener(&path).is_err());
     assert!(!path.exists());
     std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn write_buffer_matches_sways_doubling_limit() {
-    // Sway doubles from 128 until the queue fits and drops the client once
-    // the size passes 4e6 (`sway/sway/ipc-server.c:946-955`), so the last
-    // accepted queue is 2 MiB minus one byte.
-    let queue = |bytes: usize| {
-        let mut buffer = Vec::new();
-        let mut size = INITIAL_WRITE_BUFFER_SIZE;
-        queue_ipc_message(&mut buffer, &mut size, &vec![0; bytes]).map(|()| buffer.len())
-    };
-    assert_eq!(queue(2_097_151).unwrap(), 2_097_151);
-    assert!(queue(2_097_152).is_err());
-
-    // Growth is incremental: small messages accumulate until the same limit.
-    let mut buffer = Vec::new();
-    let mut size = INITIAL_WRITE_BUFFER_SIZE;
-    for _ in 0..2_047 {
-        queue_ipc_message(&mut buffer, &mut size, &[0; 1024]).unwrap();
-    }
-    queue_ipc_message(&mut buffer, &mut size, &[0; 1023]).unwrap();
-    assert!(queue_ipc_message(&mut buffer, &mut size, &[0]).is_err());
 }
 
 /// Any `accept` failure, such as running out of file descriptors, must leave

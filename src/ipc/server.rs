@@ -51,8 +51,8 @@ pub(crate) use query_state::{find_node_by_id, ipc_outputs_snapshot};
 use query_state::{query_reply, serialize_outcomes, QueryState};
 use stall::StallTimer;
 use transport::{
-    bind_listener, default_socket_path, on_new_ipc_client, select_socket_path, socket_dir,
-    ClientCtx, CommandRequest, EventFamilies, EventStreamSender, RequestKind,
+    bind_listener, broadcast_event, default_socket_path, on_new_ipc_client, select_socket_path,
+    socket_dir, ClientCtx, CommandRequest, EventFamilies, EventStreamSender, RequestKind,
 };
 use tree_index::{find_node, TreeIndex};
 
@@ -282,26 +282,7 @@ impl IpcServer {
 
     fn send_event_now(&self, event: Event) {
         trace!(event_type = event.kind(), "emitting IPC event");
-        // An event outside a subscriber's families would take a slot in its
-        // bounded queue, and a full queue disconnects the client, for an
-        // event the client is never sent. Legacy-only events reach no one.
-        let family = transport::event_interest(&event);
-        if family.is_empty() {
-            return;
-        }
-        let mut streams = self.event_streams.borrow_mut();
-        let mut to_remove = Vec::new();
-        for (idx, stream) in streams.iter_mut().enumerate() {
-            if stream.interest.get().intersects(family)
-                && stream.events.try_send(event.clone()).is_err()
-            {
-                to_remove.push(idx);
-            }
-        }
-        for idx in to_remove.into_iter().rev() {
-            let stream = streams.swap_remove(idx);
-            let _ = stream.disconnect.send_blocking(());
-        }
+        broadcast_event(&self.event_streams, event);
     }
 }
 

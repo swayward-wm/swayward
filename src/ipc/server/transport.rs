@@ -1,22 +1,27 @@
+use std::cell::LazyCell;
+use std::collections::VecDeque;
+
 use directories::BaseDirs;
 
 use super::requests::dispatch;
 
 #[path = "transport/events.rs"]
 mod events;
-pub(super) use events::{event_interest, EventFamilies};
-use events::{sway_event, SwayEventType};
+pub(super) use events::EventFamilies;
+use events::{event_interest, BroadcastEvent, SwayEventType};
 
 use super::*;
 
+#[cfg(test)]
+#[path = "transport/tests.rs"]
+mod tests;
+
 struct EventStreamClient {
     pub(super) registration: EventStreamRegistration,
-    pub(super) events: Receiver<Event>,
+    pub(super) events: Receiver<Rc<BroadcastEvent>>,
     pub(super) disconnect: Receiver<()>,
     pub(super) read: Box<dyn AsyncRead + Unpin>,
     pub(super) write: Box<dyn AsyncWrite + Unpin>,
-    /// Shared with this client's [`EventStreamSender::interest`].
-    pub(super) interest: Rc<Cell<EventFamilies>>,
     pub(super) stall: StallTimer,
     pub(super) ctx: ClientCtx,
 }
@@ -47,15 +52,36 @@ impl Drop for EventStreamRegistration {
 
 pub(super) struct EventStreamSender {
     pub(super) id: u64,
-    pub(super) events: Sender<Event>,
-    pub(super) disconnect: Sender<()>,
-    /// The event families the client subscribed to. An event is queued only
-    /// for the streams subscribed to its family, so traffic a client never
-    /// receives cannot fill its queue. The event loop arms these
-    /// ([`State::ipc_subscribe_event_stream`]) once it has warmed the tree
-    /// baseline, so a new subscriber gets neither the events of that warm-up
-    /// nor a gap after it.
-    pub(super) interest: Rc<Cell<EventFamilies>>,
+    events: Sender<Rc<BroadcastEvent>>,
+    disconnect: Sender<()>,
+    /// The event loop arms these ([`State::ipc_subscribe_event_stream`]) once
+    /// it has warmed the tree baseline, so a subscriber gets neither the
+    /// events of that warm-up nor a gap after it.
+    pub(super) interest: Cell<EventFamilies>,
+}
+
+pub(super) fn broadcast_event(event_streams: &RefCell<Vec<EventStreamSender>>, event: Event) {
+    let family = event_interest(&event);
+    if family.is_empty() {
+        return;
+    }
+    // Both sides run on the local executor. Even the shared slot is created
+    // only if a subscriber matches; the first receiver encodes the frame.
+    let event = LazyCell::new(|| Rc::new(BroadcastEvent::new(event)));
+    let mut streams = event_streams.borrow_mut();
+    let mut to_remove = Vec::new();
+    for (idx, stream) in streams.iter().enumerate() {
+        // Unsubscribed events must not fill this client's bounded queue.
+        if stream.interest.get().intersects(family)
+            && stream.events.try_send(Rc::clone(&event)).is_err()
+        {
+            to_remove.push(idx);
+        }
+    }
+    for idx in to_remove.into_iter().rev() {
+        let stream = streams.swap_remove(idx);
+        let _ = stream.disconnect.send_blocking(());
+    }
 }
 
 pub(super) struct CommandRequest {
@@ -187,12 +213,11 @@ pub(super) async fn handle_client(
             ctx.next_event_stream_id.set(id.wrapping_add(1));
             // Registered with no families: the event loop arms them only once
             // it has warmed the baseline.
-            let interest = Rc::new(Cell::new(EventFamilies::NONE));
             ctx.event_streams.borrow_mut().push(EventStreamSender {
                 id,
                 events: events_tx,
                 disconnect: disconnect_tx,
-                interest: interest.clone(),
+                interest: Cell::new(EventFamilies::NONE),
             });
             let registration = EventStreamRegistration {
                 id,
@@ -211,7 +236,6 @@ pub(super) async fn handle_client(
                 disconnect: disconnect_rx,
                 read: Box::new(read),
                 write: Box::new(write),
-                interest,
                 stall,
                 ctx: ctx.clone(),
             })
@@ -381,30 +405,26 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
         disconnect,
         mut read,
         mut write,
-        interest,
         mut stall,
         ctx,
     } = client;
-    let query_state = ctx.query_state.clone();
 
     enum StreamInput {
         Read(io::Result<usize>),
-        Event(Event),
+        Event(Rc<BroadcastEvent>),
         Written(io::Result<usize>),
     }
 
-    let mut write_buffer = Vec::new();
-    let mut write_buffer_size = INITIAL_WRITE_BUFFER_SIZE;
+    let mut write_buffer = WriteBuffer::new();
     let mut header = [0; HEADER_SIZE];
     let mut header_filled = 0;
     // Keep partial bodies in the select loop too: a subscriber may stop
     // writing mid-request while its event backlog still needs servicing.
     let mut body: Option<(u32, Vec<u8>, usize)> = None;
     loop {
-        let write_ready = if write_buffer.is_empty() {
-            futures_util::future::Either::Left(futures_util::future::pending())
-        } else {
-            futures_util::future::Either::Right(stall.write(&mut write, &write_buffer))
+        let write_ready = match write_buffer.front() {
+            None => futures_util::future::Either::Left(futures_util::future::pending()),
+            Some(bytes) => futures_util::future::Either::Right(stall.write(&mut write, bytes)),
         };
         let read_buffer = match &mut body {
             Some((_, buffer, filled)) => &mut buffer[*filled..],
@@ -421,7 +441,7 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
         };
         let event = match input {
             StreamInput::Written(Ok(written)) => {
-                write_buffer.drain(..written);
+                write_buffer.consume(written);
                 continue;
             }
             StreamInput::Written(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
@@ -466,18 +486,14 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
                 // commands here rather than dropping the client.
                 let Some(MessageType::Subscribe) = frame.msg_type else {
                     let reply = request_reply(&ctx, &frame).await;
-                    queue_ipc_message(
-                        &mut write_buffer,
-                        &mut write_buffer_size,
-                        &swayward_ipc::wire::encode_raw_bytes(frame.raw_type, &reply)?,
-                    )?;
+                    let reply = swayward_ipc::wire::encode_raw_bytes(frame.raw_type, &reply)?;
+                    write_buffer.push(Rc::new(reply))?;
                     continue;
                 };
                 let Subscriptions { applied, valid } = parse_subscriptions(&frame.payload);
                 subscribe(&ctx, registration.id, applied).await;
-                let messages = subscribe_messages(applied, valid)?;
-                for message in messages {
-                    queue_ipc_message(&mut write_buffer, &mut write_buffer_size, &message)?;
+                for message in subscribe_messages(applied, valid)? {
+                    write_buffer.push(Rc::new(message))?;
                 }
                 continue;
             }
@@ -486,54 +502,59 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
             }
             StreamInput::Event(event) => event,
         };
-        // Sway builds the tick event with json-c
-        // (`sway/sway/ipc-server.c:480-492,671-676`), which escapes the
-        // payload but copies bytes at or above 0x80 unchanged, so a payload
-        // that is not UTF-8 reaches subscribers byte for byte rather than
-        // through serde.
-        if let Event::Tick { payload, first } = &event {
-            if interest.get().intersects(EventFamilies::TICK) {
-                // Sway passes a NUL-terminated C string to `json_object_new_string`,
-                // so any embedded NUL truncates the tick payload.
-                let c_payload = payload.split(|&b| b == 0).next().unwrap_or(&[]);
-                let mut json = format!(r#"{{ "first": {first}, "payload": ""#).into_bytes();
-                json_escape_into(c_payload, &mut json);
-                json.extend_from_slice(br#"" }"#);
-                let buf = swayward_ipc::wire::encode_raw_bytes(SwayEventType::Tick as u32, &json)?;
-                queue_ipc_message(&mut write_buffer, &mut write_buffer_size, &buf)?;
-            }
-            continue;
+        if let Some(frame) = event.frame(&ctx.query_state)? {
+            write_buffer.push(frame)?;
         }
-        let Some((msg_type, payload)) = sway_event(event, &query_state.borrow()) else {
-            continue;
-        };
-        if !interest.get().intersects(msg_type.interest()) {
-            continue;
-        }
-        let msg_type = msg_type as u32;
-        let payload = serde_json::to_string(&payload).context("error formatting event")?;
-        let buf = swayward_ipc::wire::encode_raw(msg_type, &payload)?;
-        queue_ipc_message(&mut write_buffer, &mut write_buffer_size, &buf)?;
     }
 }
 
-/// Append `message` to a subscriber's write buffer, growing the nominal size
-/// the way sway does (`sway/sway/ipc-server.c:946-955`): double until the
-/// queued bytes fit, then disconnect if the size exceeds 4,000,000. Because
-/// the size only takes power-of-two multiples of 128, the first size past
-/// the limit is 4,194,304, so a client is dropped once about 2 MiB is queued,
-/// not 4 MB. This matches sway on purpose.
-pub(super) fn queue_ipc_message(
-    buffer: &mut Vec<u8>,
-    buffer_size: &mut usize,
-    message: &[u8],
-) -> anyhow::Result<()> {
-    while buffer.len() + message.len() >= *buffer_size {
-        *buffer_size *= 2;
+/// Each client charges the full unwritten length even when sharing a frame.
+struct WriteBuffer {
+    frames: VecDeque<Rc<Vec<u8>>>,
+    front_offset: usize,
+    pending_bytes: usize,
+    size: usize,
+}
+
+impl WriteBuffer {
+    fn new() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            front_offset: 0,
+            pending_bytes: 0,
+            size: INITIAL_WRITE_BUFFER_SIZE,
+        }
     }
-    if *buffer_size > MAX_WRITE_BUFFER_SIZE {
-        anyhow::bail!("IPC client write buffer too big ({buffer_size}), disconnecting client");
+
+    fn front(&self) -> Option<&[u8]> {
+        self.frames.front().map(|frame| &frame[self.front_offset..])
     }
-    buffer.extend_from_slice(message);
-    Ok(())
+
+    fn consume(&mut self, written: usize) {
+        self.pending_bytes -= written;
+        self.front_offset += written;
+        if self.front().is_some_and(<[u8]>::is_empty) {
+            self.frames.pop_front();
+            self.front_offset = 0;
+        }
+    }
+
+    fn push(&mut self, frame: Rc<Vec<u8>>) -> anyhow::Result<()> {
+        // Sway doubles the nominal size from 128 until the queue fits
+        // (`sway/sway/ipc-server.c:946-955`). The first size past 4,000,000
+        // is 4,194,304, so the last accepted backlog is 2 MiB minus one byte.
+        let pending = self.pending_bytes + frame.len();
+        while pending >= self.size {
+            self.size *= 2;
+        }
+        if self.size > MAX_WRITE_BUFFER_SIZE {
+            anyhow::bail!(
+                "IPC client write buffer too big ({}), disconnecting client",
+                self.size
+            );
+        }
+        self.pending_bytes = pending;
+        self.frames.push_back(frame);
+        Ok(())
+    }
 }
