@@ -235,17 +235,12 @@ struct Frame {
     payload: Vec<u8>,
 }
 
-/// Validate a filled header and read the payload that follows it, or `None`
-/// when the header is the close sentinel.
+/// Validate a filled header, or return `None` for the close sentinel.
 ///
-/// The frame is decoded before its type is interpreted. A request type this
-/// build does not model must still get a reply: sway answers IPC_SYNC with
-/// {"success": false} (`sway/sway/ipc-server.c:919-924`) and keeps the
-/// connection open for anything else (`ipc-server.c:927-929`).
-async fn read_frame(
-    read: &mut (impl AsyncRead + Unpin),
-    header: &[u8; HEADER_SIZE],
-) -> anyhow::Result<Option<Frame>> {
+/// Keep the raw type even if this build does not model it: sway answers
+/// IPC_SYNC with {"success": false} (`sway/sway/ipc-server.c:919-924`) and
+/// keeps the connection open for anything else (`ipc-server.c:927-929`).
+fn decode_request_header(header: &[u8; HEADER_SIZE]) -> anyhow::Result<Option<(u32, u32)>> {
     if header == CLOSE_SENTINEL {
         return Ok(None);
     }
@@ -261,13 +256,23 @@ async fn read_frame(
     if payload_len > MAX_PAYLOAD_SIZE {
         anyhow::bail!("IPC payload exceeds {MAX_PAYLOAD_SIZE} bytes");
     }
+    Ok(Some((raw_type, payload_len)))
+}
+
+async fn read_frame(
+    read: &mut (impl AsyncRead + Unpin),
+    header: &[u8; HEADER_SIZE],
+) -> anyhow::Result<Option<Frame>> {
+    let Some((raw_type, payload_len)) = decode_request_header(header)? else {
+        return Ok(None);
+    };
     let mut payload = vec![0; payload_len as usize];
     read.read_exact(&mut payload)
         .await
         .context("error reading IPC payload")?;
     Ok(Some(Frame {
         raw_type,
-        msg_type,
+        msg_type: MessageType::try_from(raw_type).ok(),
         payload,
     }))
 }
@@ -404,15 +409,22 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
     let mut write_buffer_size = INITIAL_WRITE_BUFFER_SIZE;
     let mut header = [0; HEADER_SIZE];
     let mut header_filled = 0;
+    // Keep partial bodies in the select loop too: a subscriber may stop
+    // writing mid-request while its event backlog still needs servicing.
+    let mut body: Option<(u32, Vec<u8>, usize)> = None;
     loop {
         let write_ready = if write_buffer.is_empty() {
             futures_util::future::Either::Left(futures_util::future::pending())
         } else {
             futures_util::future::Either::Right(stall.write(&mut write, &write_buffer))
         };
+        let read_buffer = match &mut body {
+            Some((_, buffer, filled)) => &mut buffer[*filled..],
+            None => &mut header[header_filled..],
+        };
         let input = select_biased! {
             _ = disconnect.recv().fuse() => return Ok(()),
-            result = read.read(&mut header[header_filled..]).fuse() => StreamInput::Read(result),
+            result = read.read(read_buffer).fuse() => StreamInput::Read(result),
             result = write_ready.fuse() => StreamInput::Written(result),
             result = events.recv().fuse() => match result {
                 Ok(event) => StreamInput::Event(event),
@@ -432,13 +444,32 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
             }
             StreamInput::Read(Ok(0)) => return Ok(()),
             StreamInput::Read(Ok(bytes_read)) => {
-                header_filled += bytes_read;
-                if header_filled < HEADER_SIZE {
-                    continue;
-                }
-                header_filled = 0;
-                let Some(frame) = read_frame(&mut read, &header).await? else {
-                    return Ok(());
+                let (raw_type, payload) = if let Some((raw_type, payload, filled)) = body.take() {
+                    let filled = filled + bytes_read;
+                    if filled < payload.len() {
+                        body = Some((raw_type, payload, filled));
+                        continue;
+                    }
+                    (raw_type, payload)
+                } else {
+                    header_filled += bytes_read;
+                    if header_filled < HEADER_SIZE {
+                        continue;
+                    }
+                    header_filled = 0;
+                    let Some((raw_type, payload_len)) = decode_request_header(&header)? else {
+                        return Ok(());
+                    };
+                    if payload_len > 0 {
+                        body = Some((raw_type, vec![0; payload_len as usize], 0));
+                        continue;
+                    }
+                    (raw_type, Vec::new())
+                };
+                let frame = Frame {
+                    raw_type,
+                    msg_type: MessageType::try_from(raw_type).ok(),
+                    payload,
                 };
                 // A subscribed connection stays a normal IPC connection in
                 // sway: `IPC_SUBSCRIBE` only sets `subscribed_events` and the
