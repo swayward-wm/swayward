@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use knuffel::errors::DecodeError;
@@ -8,9 +8,19 @@ use super::{Action, Bind, BindIdentity, Binds, Key, MouseRegions};
 use crate::utils::expect_only_children;
 
 impl Binds {
+    /// Drop the binds `part` replaces, keeping the rest in order, then append
+    /// all of `part` in its own order.
     pub(crate) fn merge(&mut self, part: Self) {
+        if part.0.is_empty() {
+            return;
+        }
+        if self.0.is_empty() {
+            self.0 = part.0;
+            return;
+        }
+        let incoming: HashSet<_> = part.0.iter().map(Bind::identity_ref).collect();
         self.0
-            .retain(|bind| !part.0.iter().any(|new| new.conflicts_with(bind)));
+            .retain(|bind| !incoming.contains(&bind.identity_ref()));
         self.0.extend(part.0);
     }
 
