@@ -258,10 +258,10 @@ impl State {
 
             self.swayward.window_mru_ui.remove_window(id);
             self.swayward.cancel_urgency_timer(id);
-            self.swayward.clear_window_command_state(id);
             self.swayward
                 .layout
                 .remove_window(&window, transaction.clone());
+            self.swayward.clear_window_command_state(id);
             self.add_default_dmabuf_pre_commit_hook(surface);
 
             // If this is the only instance, then this transaction will complete

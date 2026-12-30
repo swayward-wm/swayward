@@ -252,6 +252,13 @@ pub enum ScratchpadPlace {
 }
 
 impl<W: LayoutElement> Layout<W> {
+    /// Check the hidden groups' arenas without building IPC trees.
+    pub(crate) fn contains_hidden_scratchpad_node(&self, node: NodeId) -> bool {
+        self.scratchpad
+            .hidden_trees()
+            .any(|removed| removed.tree.contains(node))
+    }
+
     pub fn move_to_scratchpad(&mut self, window: Option<&W::Id>) {
         let window = window
             .cloned()

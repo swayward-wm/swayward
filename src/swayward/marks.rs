@@ -1,3 +1,5 @@
+use std::collections::hash_map::Entry;
+
 use super::*;
 
 impl Swayward {
@@ -10,11 +12,7 @@ impl Swayward {
                 }
             }
         }
-        if let Some(previous) = self.marks.remove(mark) {
-            if let Some(marks) = self.marks_by_window.get_mut(&previous) {
-                marks.retain(|existing| existing != mark);
-            }
-        }
+        self.unmark(None, Some(mark));
         if !toggle || !had_mark {
             self.marks.insert(mark.to_owned(), window);
             self.marks_by_window
@@ -43,30 +41,44 @@ impl Swayward {
         }
     }
 
+    /// Call only once layout mutations and their node remaps are complete.
+    pub(crate) fn prune_container_marks(&mut self) {
+        if self.marks_by_container.is_empty() {
+            return;
+        }
+        let layout = &self.layout;
+        self.marks_by_container.retain(|&node, marks| {
+            !marks.is_empty()
+                && (layout.workspace_containing_node(node).is_some()
+                    || layout.contains_hidden_scratchpad_node(node))
+        });
+    }
+
+    /// Call after removing the window from the layout, which can reap its split.
     pub(crate) fn clear_window_command_state(&mut self, id: MappedId) {
         self.executed_for_window
             .retain(|(window, _, _)| *window != id);
         self.unmark(Some(id), None);
+        self.prune_container_marks();
     }
 
     pub fn unmark(&mut self, window: Option<MappedId>, mark: Option<&str>) {
         match (window, mark) {
-            (Some(window), Some(mark)) if self.marks.get(mark) == Some(&window) => {
-                self.marks.remove(mark);
-                if let Some(marks) = self.marks_by_window.get_mut(&window) {
-                    marks.retain(|existing| existing != mark);
+            (window, Some(mark))
+                if window.is_none_or(|window| self.marks.get(mark) == Some(&window)) =>
+            {
+                if let Some(window) = self.marks.remove(mark) {
+                    if let Entry::Occupied(mut entry) = self.marks_by_window.entry(window) {
+                        entry.get_mut().retain(|existing| existing != mark);
+                        if entry.get().is_empty() {
+                            entry.remove();
+                        }
+                    }
                 }
             }
             (Some(window), None) => {
                 for mark in self.marks_by_window.remove(&window).unwrap_or_default() {
                     self.marks.remove(&mark);
-                }
-            }
-            (None, Some(mark)) => {
-                if let Some(window) = self.marks.remove(mark) {
-                    if let Some(marks) = self.marks_by_window.get_mut(&window) {
-                        marks.retain(|existing| existing != mark);
-                    }
                 }
             }
             (None, None) => {

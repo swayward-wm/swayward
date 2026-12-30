@@ -1,6 +1,7 @@
 //! Criteria matching, marks, and the target helpers both dispatch tables
 //! share.
 
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 
 use swayward_ipc::command::FocusedNode;
@@ -138,9 +139,10 @@ pub(super) fn mark_target(
 pub(super) fn unmark_globally(state: &mut State, mark: Option<&str>) {
     state.swayward.unmark(None, mark);
     if let Some(mark) = mark {
-        for marks in state.swayward.marks_by_container.values_mut() {
+        state.swayward.marks_by_container.retain(|_, marks| {
             marks.retain(|existing| existing != mark);
-        }
+            !marks.is_empty()
+        });
     } else {
         state.swayward.marks_by_container.clear();
     }
@@ -160,8 +162,11 @@ pub(super) fn unmark_target(state: &mut State, target: CommandTarget, mark: Opti
         CommandTarget::Window(window) => state.swayward.unmark(Some(window), mark),
         CommandTarget::Container(_, node) => {
             if let Some(mark) = mark {
-                if let Some(marks) = state.swayward.marks_by_container.get_mut(&node) {
-                    marks.retain(|existing| existing != mark);
+                if let Entry::Occupied(mut entry) = state.swayward.marks_by_container.entry(node) {
+                    entry.get_mut().retain(|existing| existing != mark);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
                 }
             } else {
                 state.swayward.marks_by_container.remove(&node);

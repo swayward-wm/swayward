@@ -581,6 +581,165 @@ fn opacity_applies_to_a_floating_group() {
     assert_eq!(opacities, [0.5, 0.5]);
 }
 
+fn run_split_mark_command(f: &mut Fixture, command: &str) {
+    let outcomes = crate::command::execute(f.niri_state(), command);
+    assert!(
+        outcomes.iter().all(|outcome| outcome.success),
+        "{command}: {outcomes:?}"
+    );
+}
+
+fn map_marked_split(
+    f: &mut Fixture,
+    client: super::client::ClientId,
+) -> [wayland_client::protocol::wl_surface::WlSurface; 2] {
+    let spec = || windows::WindowSpec {
+        app_id: Some("split-child"),
+        ..Default::default()
+    };
+    let first = windows::map_window(f, client, spec());
+    run_split_mark_command(f, "splitv");
+    let second = windows::map_window(f, client, spec());
+    run_split_mark_command(f, "focus parent; mark split");
+    [first, second]
+}
+
+fn assert_split_mark_released(destroy: bool) {
+    let (mut f, socket) = ipc_fixture();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    map_test_window(&mut f, client, "anchor");
+    run_split_mark_command(&mut f, "mark anchor");
+    let children = map_marked_split(&mut f, client);
+    let mut stream = UnixStream::connect(socket).unwrap();
+    assert_eq!(
+        query_ipc(&mut f, &mut stream, MessageType::GetMarks),
+        serde_json::json!(["anchor", "split"]),
+    );
+    assert_eq!(f.swayward().marks_by_container.len(), 1);
+
+    for surface in children {
+        let window = f.client(client).window(&surface);
+        if destroy {
+            window.destroy_role();
+        } else {
+            window.attach_null();
+            window.commit();
+        }
+        f.double_roundtrip(client);
+    }
+    assert_eq!(f.swayward().layout.windows().count(), 1);
+    assert_eq!(
+        query_ipc(&mut f, &mut stream, MessageType::GetMarks),
+        serde_json::json!(["anchor"]),
+    );
+    assert_eq!(
+        f.swayward().marks_by_container.len(),
+        0,
+        "retired split marks"
+    );
+}
+
+#[test]
+fn split_mark_is_released_on_null_buffer_unmap() {
+    assert_split_mark_released(false);
+}
+
+#[test]
+fn split_mark_is_released_on_direct_toplevel_destroy() {
+    assert_split_mark_released(true);
+}
+
+#[test]
+fn split_mark_is_released_when_commands_move_all_children_out() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    map_test_window(&mut f, client, "anchor");
+    map_marked_split(&mut f, client);
+    assert_eq!(f.swayward().marks_by_container.len(), 1);
+
+    run_split_mark_command(
+        &mut f,
+        "[app_id=^split-child$] move container to workspace moved",
+    );
+    assert_eq!(f.swayward().layout.windows().count(), 3);
+    assert!(f.swayward().marks_by_container.is_empty());
+}
+
+#[test]
+fn split_mark_survives_hiding_and_showing_the_scratchpad_group() {
+    let (mut f, socket) = ipc_fixture();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    map_test_window(&mut f, client, "anchor");
+    map_marked_split(&mut f, client);
+    let mut stream = UnixStream::connect(socket).unwrap();
+
+    // Separate dispatches: the split must survive pruning while it is hidden.
+    run_split_mark_command(&mut f, "[con_mark=^split$] move scratchpad");
+    let tree = query_ipc(&mut f, &mut stream, MessageType::GetTree);
+    let scratchpad = &tree["nodes"][0]["nodes"][0];
+    assert_eq!(scratchpad["name"], "__i3_scratch");
+    assert!(find_json_node_with_mark(scratchpad, "split").is_some());
+
+    run_split_mark_command(&mut f, "[con_mark=^split$] scratchpad show");
+    let tree = query_ipc(&mut f, &mut stream, MessageType::GetTree);
+    let shown = find_json_node_with_mark(&tree["nodes"][1], "split").unwrap();
+    assert_eq!(shown["type"], "floating_con");
+    assert_eq!(shown["nodes"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn split_mark_survives_workspace_move_and_layer_changes() {
+    let (mut f, socket) = ipc_fixture();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    map_test_window(&mut f, client, "anchor");
+    run_split_mark_command(&mut f, "workspace moved");
+    map_test_window(&mut f, client, "destination-anchor");
+    run_split_mark_command(&mut f, "workspace back_and_forth");
+    map_marked_split(&mut f, client);
+    let mut stream = UnixStream::connect(socket).unwrap();
+
+    for (command, expected_type) in [
+        ("move container to workspace moved", "con"),
+        ("floating enable", "floating_con"),
+        ("floating disable", "con"),
+    ] {
+        run_split_mark_command(&mut f, &format!("[con_mark=^split$] {command}"));
+        let tree = query_ipc(&mut f, &mut stream, MessageType::GetTree);
+        let moved = tree["nodes"][1]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["name"] == "moved")
+            .unwrap();
+        let split = find_json_node_with_mark(moved, "split")
+            .unwrap_or_else(|| panic!("{command} lost the split mark: {moved}"));
+        assert_eq!(split["type"], expected_type, "{command}");
+        assert_eq!(split["nodes"].as_array().unwrap().len(), 2, "{command}");
+    }
+}
+
+#[test]
+fn removing_the_last_window_mark_drops_its_index_entry() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    map_test_window(&mut f, client, "marked-view");
+    for command in [
+        "[app_id=^marked-view$] unmark removable",
+        "unmark removable",
+        "mark --add --toggle removable",
+    ] {
+        run_split_mark_command(&mut f, "mark removable");
+        assert_eq!(f.swayward().marks_by_window.len(), 1);
+        run_split_mark_command(&mut f, command);
+        assert!(f.swayward().marks_by_window.is_empty(), "{command}");
+    }
+}
+
 #[test]
 fn container_mark_survives_singleton_flattening() {
     let mut f = Fixture::new();

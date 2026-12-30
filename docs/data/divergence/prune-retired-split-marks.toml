@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/handlers/compositor.rs", "src/handlers/xdg_shell/requests.rs", "src/swayward/marks.rs", "src/command/dispatch.rs", "src/command/targeted.rs", "src/layout/scratchpad.rs"]
+what = "Prune split marks after window removal and after the outermost command list; discard empty mark entries when unmarking."
+why = "niri has no sway marks. Reaped splits must not retain mark storage, but hidden scratchpad groups and containers transferred between trees must keep their marks."
