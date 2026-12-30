@@ -160,6 +160,12 @@ pub(crate) fn compute<W: LayoutElement>(input: GeometryInput<'_, W>) -> Geometry
         input.fullscreen.iter().copied().next(),
         &mut result.titlebars,
     );
+    // Hidden bars keep their IPC geometry, but only shown bars need labels.
+    for (id, bar) in result.titlebars.iter_mut().filter(|(_, bar)| bar.visible) {
+        if let Some(node) = input.nodes.get(id) {
+            bar.title = node_title(input.nodes, node);
+        }
+    }
     result
 }
 
@@ -556,7 +562,7 @@ fn emit_leaf_titlebar<W: LayoutElement>(
             target: tile.window().id().clone(),
             rect: titlebar,
             ipc_rect: Rectangle::new(titlebar.loc - ipc_origin, titlebar.size),
-            title: tile.window().title(),
+            title: String::new(),
             marks: tile.window().marks(),
             state: TitlebarState::Unfocused,
             visible: true,
@@ -858,7 +864,7 @@ fn emit_strip_titlebar<W: LayoutElement>(
     layout: Layout,
     rect: Rectangle<f64, Logical>,
     slot: StripSlot,
-    (leaf, target, title): (NodeId, W::Id, String),
+    (leaf, window): (NodeId, &W),
     decorated_corners: DecoratedCorners,
     result: &mut Geometry<W::Id>,
 ) {
@@ -899,18 +905,11 @@ fn emit_strip_titlebar<W: LayoutElement>(
     result.titlebars.insert(
         child,
         Titlebar {
-            target,
+            target: window.id().clone(),
             rect: title_rect,
             ipc_rect: Rectangle::new(title_rect.loc - rect.loc, title_rect.size),
-            title,
-            marks: context
-                .nodes
-                .get(&leaf)
-                .and_then(|node| match &node.value {
-                    TreeNode::Leaf { tile } => Some(tile.window().marks()),
-                    TreeNode::Split { .. } => None,
-                })
-                .unwrap_or_default(),
+            title: String::new(),
+            marks: window.marks(),
             state: TitlebarState::Unfocused,
             visible: true,
         },
@@ -1008,28 +1007,31 @@ fn split_gap(requested: f64, extent: f64, children: usize, minimum_child_extent:
     (total / separators as f64).floor()
 }
 
+/// Finds the representative window for a strip entry without looking at titles.
 fn first_window<W: LayoutElement>(
     nodes: &HashMap<NodeId, Node<W>>,
-    id: NodeId,
-) -> Option<(NodeId, W::Id, String)> {
-    match &nodes.get(&id)?.value {
-        TreeNode::Leaf { tile } => Some((id, tile.window().id().clone(), tile.window().title())),
+    mut id: NodeId,
+) -> Option<(NodeId, &W)> {
+    loop {
+        match &nodes.get(&id)?.value {
+            TreeNode::Leaf { tile } => return Some((id, tile.window())),
+            TreeNode::Split { children, .. } => id = *children.first()?,
+        }
+    }
+}
+
+fn node_title<W: LayoutElement>(nodes: &HashMap<NodeId, Node<W>>, node: &Node<W>) -> String {
+    match &node.value {
+        TreeNode::Leaf { tile } => tile.window().title(),
         TreeNode::Split {
             layout,
             children,
             meta,
             ..
-        } => {
-            let (leaf, target, _) = first_window(nodes, *children.first()?)?;
-            Some((
-                leaf,
-                target,
-                format_representation(
-                    meta.title_format.as_deref(),
-                    &tree_representation(nodes, *layout, children),
-                ),
-            ))
-        }
+        } => format_representation(
+            meta.title_format.as_deref(),
+            &tree_representation(nodes, *layout, children),
+        ),
     }
 }
 
@@ -1048,18 +1050,7 @@ fn tree_representation<W: LayoutElement>(
     };
     let children = children
         .iter()
-        .filter_map(|child| match &nodes.get(child)?.value {
-            TreeNode::Leaf { tile } => Some(tile.window().title()),
-            TreeNode::Split {
-                layout,
-                children,
-                meta,
-                ..
-            } => Some(format_representation(
-                meta.title_format.as_deref(),
-                &tree_representation(nodes, *layout, children),
-            )),
-        })
+        .filter_map(|child| nodes.get(child).map(|node| node_title(nodes, node)))
         .collect::<Vec<_>>()
         .join(" ");
     format!("{prefix}[{children}]")

@@ -160,6 +160,51 @@ fn nested_container_titlebars_show_the_tree_and_update_after_close() {
 }
 
 #[test]
+fn hidden_titlebars_stay_empty_without_changing_visible_labels() {
+    let mut t = tree((1200., 800.), 0.);
+    let plain = t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);
+    let first = t.add_tile(tile(2, t.view_size()), InsertTarget::Focused);
+    t.set_layout(t.root, Layout::Tabbed);
+    let outer = t.wrap_node(first, Layout::Tabbed);
+    t.set_focus(first);
+    let sibling = t.add_tile(tile(4, t.view_size()), InsertTarget::Focused);
+    let inner = t.wrap_node(first, Layout::SplitV);
+    t.set_focus(first);
+    let second = t.add_tile(tile(3, t.view_size()), InsertTarget::Focused);
+
+    for formatted in [false, true] {
+        let (outer_title, inner_title) = if formatted {
+            assert!(t.set_title_format(outer, "outer %title".into()));
+            assert!(t.set_title_format(inner, "inner <%title>".into()));
+            (
+                "outer T[inner <V[window 2 window 3]> window 4]",
+                "inner <V[window 2 window 3]>",
+            )
+        } else {
+            ("T[V[window 2 window 3] window 4]", "V[window 2 window 3]")
+        };
+        for focus in [plain, second] {
+            t.set_focus(focus);
+            let geometry = t.compute_geometry();
+            let show_inner = focus == second;
+            for (id, visible, title, target) in [
+                (plain, true, "window 1", 1),
+                (outer, true, outer_title, 2),
+                (inner, show_inner, inner_title, 2),
+                (sibling, show_inner, "window 4", 4),
+                (first, show_inner, "window 2", 2),
+                (second, show_inner, "window 3", 3),
+            ] {
+                let bar = &geometry.titlebars[&id];
+                assert_eq!(bar.visible, visible, "{id:?}, focus {focus:?}");
+                assert_eq!(bar.title, if visible { title } else { "" }, "{id:?}");
+                assert_eq!(bar.target, target, "{id:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn split_children_below_a_parent_strip_draw_their_own_titlebars() {
     for parent_layout in [Layout::Tabbed, Layout::Stacked] {
         let mut t = tree((1200., 800.), 0.);
