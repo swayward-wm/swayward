@@ -116,11 +116,57 @@ fn a_failing_accept_keeps_the_event_loop_running() {
 
     let mut fixture = crate::tests::fixture::Fixture::new();
     let event_loop = fixture.swayward().event_loop.clone();
-    accept_clients(&event_loop, listener).unwrap();
+    accept_clients(&event_loop, listener, UnixListener::accept).unwrap();
     // The fixture nests the compositor's event loop in its own.
     for _ in 0..3 {
         fixture.dispatch();
     }
+}
+
+#[test]
+fn a_failing_accept_backs_off_and_recovers() {
+    let path = test_socket_path("accept-backoff");
+    let listener = bind_listener(&path).unwrap();
+    let _client = UnixStream::connect(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+
+    let mut fixture = crate::tests::fixture::Fixture::new();
+    let server = &mut fixture.state.server;
+    let attempts = Rc::new(RefCell::new(Vec::new()));
+    let observed = attempts.clone();
+    accept_clients(&server.event_loop.handle(), listener, move |socket| {
+        let mut observed = observed.borrow_mut();
+        // Keep the real connection pending until two attempts have failed.
+        let result = if observed.len() < 2 {
+            Err(Errno::MFILE.into())
+        } else {
+            socket.accept()
+        };
+        observed.push((Instant::now(), result.is_ok()));
+        result
+    })
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while attempts.borrow().len() < 3 && Instant::now() < deadline {
+        server
+            .event_loop
+            .dispatch(
+                deadline.saturating_duration_since(Instant::now()),
+                &mut server.state,
+            )
+            .unwrap();
+    }
+    let attempts = attempts.borrow();
+    assert_eq!(attempts.len(), 3, "listener did not retry");
+    for pair in attempts.windows(2) {
+        let delay = pair[1].0.duration_since(pair[0].0);
+        assert!(
+            delay >= Duration::from_millis(100),
+            "listener retried after {delay:?}, before the accept backoff expired"
+        );
+    }
+    assert!(attempts[2].1, "pending connection was not accepted");
 }
 
 #[test]
