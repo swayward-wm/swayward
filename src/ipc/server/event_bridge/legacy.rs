@@ -119,19 +119,49 @@ impl State {
         }
     }
 
+    /// Diff the tree against the last refresh and emit what changed.
+    ///
+    /// Only `window`, `workspace` and `output` subscribers receive what the
+    /// diff produces, so with none of them the tree is not described at all
+    /// and the baseline goes stale until one subscribes
+    /// ([`Self::ipc_subscribe_event_stream`] warms it first).
     pub fn ipc_refresh_layout(&mut self) {
         if self
             .swayward
             .ipc_server
             .as_ref()
-            .is_none_or(|server| !server.has_event_streams())
+            .is_none_or(|server| !server.has_tree_interest())
         {
             return;
         }
         self.ipc_initialize_event_state();
     }
 
-    pub(crate) fn ipc_initialize_event_state(&mut self) {
+    /// Arm `interest` on event stream `stream`.
+    ///
+    /// A stream that takes on a tree family first has the baseline warmed in
+    /// this same turn, so it receives neither the events a stale baseline
+    /// yields (they go only to streams already subscribed) nor a gap after
+    /// it. With a tree subscriber already present the baseline is current and
+    /// the warm-up is the refresh every subscribe ran before. Otherwise the
+    /// tree is not described.
+    pub(in crate::ipc::server) fn ipc_subscribe_event_stream(
+        &mut self,
+        stream: u64,
+        interest: EventFamilies,
+    ) {
+        let Some(server) = &self.swayward.ipc_server else {
+            return;
+        };
+        if server.has_tree_interest() || interest.intersects(EventFamilies::TREE) {
+            self.ipc_initialize_event_state();
+        }
+        if let Some(server) = &self.swayward.ipc_server {
+            server.arm_event_stream(stream, interest);
+        }
+    }
+
+    fn ipc_initialize_event_state(&mut self) {
         let Some(server) = &self.swayward.ipc_server else {
             return;
         };

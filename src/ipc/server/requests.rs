@@ -86,7 +86,9 @@ pub(super) async fn dispatch(ctx: &ClientCtx, msg_type: MessageType, payload: &[
             let mut streams = ctx.event_streams.borrow_mut();
             let mut remove = Vec::new();
             for (index, stream) in streams.iter_mut().enumerate() {
-                if stream.tick.get() && stream.events.try_send(event.clone()).is_err() {
+                if stream.interest.get().intersects(EventFamilies::TICK)
+                    && stream.events.try_send(event.clone()).is_err()
+                {
                     remove.push(index);
                 }
             }

@@ -7,8 +7,9 @@ use super::*;
 
 /// What the pass knows about the operation as a whole.
 pub(super) struct Settle<'a> {
-    /// The tree the command settled on.
-    pub(super) settled: &'a TreeIndex<'a>,
+    /// The tree the command settled on, described only when a workspace
+    /// focus change is there to read it.
+    pub(super) settled: Option<&'a TreeIndex<'a>>,
     /// The sticky roots that changed workspace during the operation.
     pub(super) sticky_moves: &'a [StickyMove],
     /// Whether the operation moved a workspace between outputs.
@@ -65,7 +66,10 @@ impl Settle<'_> {
     /// The workspace focus left: the settled tree describes it, minus the
     /// focus, and with the sticky roots that followed the focus away.
     fn leaving(&self, old: &mut Node, moves: &[&StickyMove]) {
-        if let Some(settled) = self.settled.workspace_by_tree_id(old.id) {
+        if let Some(settled) = self
+            .settled
+            .and_then(|settled| settled.workspace_by_tree_id(old.id))
+        {
             *old = settled.clone();
             old.focused = false;
         } else {
@@ -83,7 +87,10 @@ impl Settle<'_> {
     /// The workspace focus arrived at. A sticky root reaches it only once the
     /// move that carries it has run, which is after this event.
     fn entering(&self, current: &mut Node, moves: &[&StickyMove]) {
-        if let Some(settled) = self.settled.workspace_by_tree_id(current.id) {
+        if let Some(settled) = self
+            .settled
+            .and_then(|settled| settled.workspace_by_tree_id(current.id))
+        {
             *current = settled.clone();
             current.focused = true;
         }

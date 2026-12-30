@@ -4,7 +4,7 @@ use super::requests::dispatch;
 
 #[path = "transport/events.rs"]
 mod events;
-pub(super) use events::reaches_sway_clients;
+pub(super) use events::{event_interest, EventFamilies};
 use events::{sway_event, SwayEventType};
 
 use super::*;
@@ -15,9 +15,8 @@ struct EventStreamClient {
     pub(super) disconnect: Receiver<()>,
     pub(super) read: Box<dyn AsyncRead + Unpin>,
     pub(super) write: Box<dyn AsyncWrite + Unpin>,
-    pub(super) subscriptions: HashSet<String>,
-    /// Shared with this client's [`EventStreamSender::tick`].
-    pub(super) tick: Rc<Cell<bool>>,
+    /// Shared with this client's [`EventStreamSender::interest`].
+    pub(super) interest: Rc<Cell<EventFamilies>>,
     pub(super) stall: StallTimer,
     pub(super) ctx: ClientCtx,
 }
@@ -50,10 +49,13 @@ pub(super) struct EventStreamSender {
     pub(super) id: u64,
     pub(super) events: Sender<Event>,
     pub(super) disconnect: Sender<()>,
-    /// Whether the client subscribed to `tick`. SEND_TICK queues only for
-    /// these, so tick traffic cannot fill another subscriber's queue. Set
-    /// again when the client subscribes to more families later.
-    pub(super) tick: Rc<Cell<bool>>,
+    /// The event families the client subscribed to. An event is queued only
+    /// for the streams subscribed to its family, so traffic a client never
+    /// receives cannot fill its queue. The event loop arms these
+    /// ([`State::ipc_subscribe_event_stream`]) once it has warmed the tree
+    /// baseline, so a new subscriber gets neither the events of that warm-up
+    /// nor a gap after it.
+    pub(super) interest: Rc<Cell<EventFamilies>>,
 }
 
 pub(super) struct CommandRequest {
@@ -66,8 +68,12 @@ pub(super) enum RequestKind {
     Command(String),
     /// Serialise one query reply from live compositor state.
     Query(MessageType),
-    /// Establish an event diff baseline immediately before subscribing.
-    RefreshEventState,
+    /// Warm the event diff baseline, then arm `interest` on event stream
+    /// `stream`.
+    Subscribe {
+        stream: u64,
+        interest: EventFamilies,
+    },
 }
 
 pub(super) fn socket_dir() -> PathBuf {
@@ -171,8 +177,6 @@ pub(super) async fn handle_client(
                     .context("error writing IPC reply")?;
                 continue;
             }
-            let subscriptions = applied;
-            refresh_event_state(&ctx).await;
             // Sway has no event queue: it appends to the client's write
             // buffer and drops the client past its size limit
             // (`sway/sway/ipc-server.c:946-955`). This bounded channel is
@@ -181,18 +185,21 @@ pub(super) async fn handle_client(
             let (disconnect_tx, disconnect_rx) = async_channel::bounded(1);
             let id = ctx.next_event_stream_id.get();
             ctx.next_event_stream_id.set(id.wrapping_add(1));
-            let tick = Rc::new(Cell::new(subscriptions.iter().any(|event| event == "tick")));
+            // Registered with no families: the event loop arms them only once
+            // it has warmed the baseline.
+            let interest = Rc::new(Cell::new(EventFamilies::NONE));
             ctx.event_streams.borrow_mut().push(EventStreamSender {
                 id,
                 events: events_tx,
                 disconnect: disconnect_tx,
-                tick: tick.clone(),
+                interest: interest.clone(),
             });
             let registration = EventStreamRegistration {
                 id,
                 event_streams: ctx.event_streams.clone(),
             };
-            for message in subscribe_messages(&subscriptions, valid)? {
+            subscribe(&ctx, id, applied).await;
+            for message in subscribe_messages(applied, valid)? {
                 stall
                     .write_all(&mut write, &message)
                     .await
@@ -204,8 +211,7 @@ pub(super) async fn handle_client(
                 disconnect: disconnect_rx,
                 read: Box::new(read),
                 write: Box::new(write),
-                subscriptions: subscriptions.into_iter().collect(),
-                tick,
+                interest,
                 stall,
                 ctx: ctx.clone(),
             })
@@ -297,20 +303,22 @@ fn subscribe_reply(valid: bool) -> &'static str {
 /// What sway writes back for an `IPC_SUBSCRIBE`: the reply, then the initial
 /// tick when the client just subscribed to `tick`
 /// (`sway/sway/ipc-server.c:770-784`).
-fn subscribe_messages(applied: &[String], valid: bool) -> anyhow::Result<Vec<Vec<u8>>> {
+fn subscribe_messages(applied: EventFamilies, valid: bool) -> anyhow::Result<Vec<Vec<u8>>> {
     let mut messages = vec![encode(MessageType::Subscribe, subscribe_reply(valid))?];
-    if valid && applied.iter().any(|event| event == "tick") {
+    if valid && applied.intersects(EventFamilies::TICK) {
         messages.push(encode_raw(SwayEventType::Tick as u32, FIRST_TICK)?);
     }
     Ok(messages)
 }
 
-pub(super) async fn refresh_event_state(ctx: &ClientCtx) {
+/// Have the event loop arm `interest` on event stream `stream`, after it
+/// warms the event diff baseline if the stream needs one.
+async fn subscribe(ctx: &ClientCtx, stream: u64, interest: EventFamilies) {
     let (reply, receiver) = async_channel::bounded(1);
     if ctx
         .commands
         .send(CommandRequest {
-            kind: RequestKind::RefreshEventState,
+            kind: RequestKind::Subscribe { stream, interest },
             reply,
         })
         .is_ok()
@@ -329,7 +337,7 @@ pub(super) struct Subscriptions {
     /// The event families up to the first unsupported entry. Sway sets each
     /// valid mask as it walks the array and keeps the ones it already set
     /// when it then rejects the request (`sway/sway/ipc-server.c:720-792`).
-    pub(super) applied: Vec<String>,
+    pub(super) applied: EventFamilies,
     /// Whether every entry parsed and named a supported event family.
     pub(super) valid: bool,
 }
@@ -341,38 +349,19 @@ pub(super) fn parse_subscriptions(payload: &[u8]) -> Subscriptions {
     // (`sway/sway/ipc-server.c:720-792`).
     let Ok(requested) = serde_json::from_slice::<Vec<serde_json::Value>>(payload) else {
         return Subscriptions {
-            applied: Vec::new(),
+            applied: EventFamilies::NONE,
             valid: false,
         };
     };
-    let mut applied = Vec::with_capacity(requested.len());
+    let mut applied = EventFamilies::NONE;
     for entry in requested {
-        let Some(event) = entry.as_str() else {
+        let Some(family) = entry.as_str().and_then(EventFamilies::from_name) else {
             return Subscriptions {
                 applied,
                 valid: false,
             };
         };
-        if matches!(
-            event,
-            "workspace"
-                | "output"
-                | "mode"
-                | "shutdown"
-                | "window"
-                | "barconfig_update"
-                | "bar_state_update"
-                | "binding"
-                | "tick"
-                | "input"
-        ) {
-            applied.push(event.to_owned());
-        } else {
-            return Subscriptions {
-                applied,
-                valid: false,
-            };
-        }
+        applied = applied.union(family);
     }
     Subscriptions {
         applied,
@@ -382,13 +371,12 @@ pub(super) fn parse_subscriptions(payload: &[u8]) -> Subscriptions {
 
 async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result<()> {
     let EventStreamClient {
-        registration: _registration,
+        registration,
         events,
         disconnect,
         mut read,
         mut write,
-        mut subscriptions,
-        tick,
+        interest,
         mut stall,
         ctx,
     } = client;
@@ -455,10 +443,8 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
                     continue;
                 };
                 let Subscriptions { applied, valid } = parse_subscriptions(&frame.payload);
-                refresh_event_state(&ctx).await;
-                let messages = subscribe_messages(&applied, valid)?;
-                subscriptions.extend(applied);
-                tick.set(subscriptions.contains("tick"));
+                subscribe(&ctx, registration.id, applied).await;
+                let messages = subscribe_messages(applied, valid)?;
                 for message in messages {
                     queue_ipc_message(&mut write_buffer, &mut write_buffer_size, &message)?;
                 }
@@ -475,7 +461,7 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
         // that is not UTF-8 reaches subscribers byte for byte rather than
         // through serde.
         if let Event::Tick { payload, first } = &event {
-            if subscriptions.contains("tick") {
+            if interest.get().intersects(EventFamilies::TICK) {
                 // Sway passes a NUL-terminated C string to `json_object_new_string`,
                 // so any embedded NUL truncates the tick payload.
                 let c_payload = payload.split(|&b| b == 0).next().unwrap_or(&[]);
@@ -490,7 +476,7 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
         let Some((msg_type, payload)) = sway_event(event, &query_state.borrow()) else {
             continue;
         };
-        if !subscriptions.contains(msg_type.subscription_name()) {
+        if !interest.get().intersects(msg_type.interest()) {
             continue;
         }
         let msg_type = msg_type as u32;

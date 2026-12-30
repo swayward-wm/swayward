@@ -36,6 +36,19 @@ use workspaces::describe_workspace_node;
 pub use workspaces::describe_workspaces;
 pub(crate) use workspaces::{describe_workspaces_with_marks, stacked_roots};
 
+#[cfg(test)]
+thread_local! {
+    /// How many trees this thread described.
+    static DESCRIBE_TREE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many trees this thread described, for tests that pin when the event
+/// bridge describes one.
+#[cfg(test)]
+pub(crate) fn describe_tree_calls() -> usize {
+    DESCRIBE_TREE_CALLS.with(std::cell::Cell::get)
+}
+
 const ROOT_ID: i64 = 1;
 const SCRATCH_OUTPUT_ID: i64 = i32::MAX as i64;
 const SCRATCH_WORKSPACE_ID: i64 = SCRATCH_OUTPUT_ID - 1;
@@ -93,6 +106,8 @@ pub fn describe_tree_with_state(
     container_marks: &ContainerMarks,
     output_state: OutputState<'_>,
 ) -> Node {
+    #[cfg(test)]
+    DESCRIBE_TREE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let outputs: Vec<_> = layout.monitors().collect();
     let root_rect = outputs
         .iter()

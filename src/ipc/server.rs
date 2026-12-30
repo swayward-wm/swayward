@@ -40,6 +40,8 @@ mod stall;
 mod transport;
 mod tree_index;
 
+#[cfg(test)]
+pub(crate) use event_bridge::settled_tree_builds;
 pub(crate) use event_bridge::ScratchpadEventOrder;
 use event_bridge::WorkspaceEventTransaction;
 pub(crate) use query_state::keyboard_layouts;
@@ -49,7 +51,7 @@ use query_state::{query_reply, serialize_outcomes, QueryState};
 use stall::StallTimer;
 use transport::{
     bind_listener, default_socket_path, on_new_ipc_client, select_socket_path, socket_dir,
-    ClientCtx, CommandRequest, EventStreamSender, RequestKind,
+    ClientCtx, CommandRequest, EventFamilies, EventStreamSender, RequestKind,
 };
 use tree_index::{find_node, TreeIndex};
 
@@ -166,8 +168,8 @@ impl IpcServer {
                             .unwrap_or_else(|| {
                                 br#"{"success":false,"error":"not implemented"}"#.to_vec()
                             }),
-                        RequestKind::RefreshEventState => {
-                            state.ipc_initialize_event_state();
+                        RequestKind::Subscribe { stream, interest } => {
+                            state.ipc_subscribe_event_stream(stream, interest);
                             Vec::new()
                         }
                     };
@@ -199,6 +201,27 @@ impl IpcServer {
         !self.event_streams.borrow().is_empty()
     }
 
+    /// Whether a subscriber receives an event the tree diff produces. Only
+    /// then does a refresh describe the tree.
+    fn has_tree_interest(&self) -> bool {
+        self.event_streams
+            .borrow()
+            .iter()
+            .any(|stream| stream.interest.get().intersects(EventFamilies::TREE))
+    }
+
+    /// Add `interest` to event stream `id`, if it is still connected.
+    fn arm_event_stream(&self, id: u64, interest: EventFamilies) {
+        if let Some(stream) = self
+            .event_streams
+            .borrow()
+            .iter()
+            .find(|stream| stream.id == id)
+        {
+            stream.interest.set(stream.interest.get().union(interest));
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn event_stream_count(&self) -> usize {
         self.event_streams.borrow().len()
@@ -221,16 +244,19 @@ impl IpcServer {
 
     fn send_event_now(&self, event: Event) {
         trace!(event_type = event.kind(), "emitting IPC event");
-        // Legacy-only events would take a slot in each subscriber's bounded
-        // queue, and a full queue disconnects the client, for an event the
-        // client is never sent.
-        if !transport::reaches_sway_clients(&event) {
+        // An event outside a subscriber's families would take a slot in its
+        // bounded queue, and a full queue disconnects the client, for an
+        // event the client is never sent. Legacy-only events reach no one.
+        let family = transport::event_interest(&event);
+        if family.is_empty() {
             return;
         }
         let mut streams = self.event_streams.borrow_mut();
         let mut to_remove = Vec::new();
         for (idx, stream) in streams.iter_mut().enumerate() {
-            if stream.events.try_send(event.clone()).is_err() {
+            if stream.interest.get().intersects(family)
+                && stream.events.try_send(event.clone()).is_err()
+            {
                 to_remove.push(idx);
             }
         }
