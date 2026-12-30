@@ -3,6 +3,43 @@
 use super::*;
 
 #[test]
+fn ipc_tiling_membership_uses_pending_fullscreen_for_a_restore_tile() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::ToggleWindowFloating { id: Some(1) },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+    ]);
+    // No client commit has arrived yet: this window already belongs to the
+    // IPC floating list, although its committed sizing mode is still normal.
+    layout.set_fullscreen(&1, true);
+    let workspace = layout.active_workspace().unwrap();
+    let tile = workspace
+        .tiling()
+        .tiles()
+        .find(|tile| *tile.window().id() == 1)
+        .unwrap();
+    assert!(tile.restore_to_floating);
+    let window = tile.window();
+    assert_eq!(window.0.sizing_mode.get(), SizingMode::Normal);
+    assert_eq!(window.pending_sizing_mode(), SizingMode::Fullscreen);
+    let contains_restored = |id: &usize| *id == 1;
+    assert!(!workspace.ipc_tiling_tree().any_window(&contains_restored));
+    assert!(workspace.ipc_tiling_tree().any_window(&|id| *id == 2));
+
+    // In the opposite direction, a client can still have a fullscreen
+    // buffer when the next pending state is maximized. The restore flag
+    // alone must not take the tile out of the tiling reply.
+    window.0.sizing_mode.set(SizingMode::Fullscreen);
+    window.0.pending_sizing_mode.set(SizingMode::Maximized);
+    assert!(workspace.ipc_tiling_tree().any_window(&contains_restored));
+}
+
+#[test]
 fn tiled_window_restores_natural_size_when_first_floated() {
     let mut options = Options::default();
     options.layout.border.off = true;

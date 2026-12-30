@@ -159,7 +159,7 @@ swayward_render_elements! {
 }
 
 /// A floating root, as listed by [`FloatingLayout::stacking`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StackSlot<I> {
     Window(I),
     Tree(NodeId),
@@ -1535,11 +1535,12 @@ impl<W: LayoutElement> FloatingLayout<W> {
         }
     }
 
-    /// When focus last entered group `root` through a view that has since left it.
-    pub fn tree_entered_by_departed(&self, root: NodeId) -> Option<std::time::Duration> {
+    /// When focus last entered each group through a view that has since left it.
+    pub(crate) fn trees_entered_by_departed(
+        &self,
+    ) -> impl Iterator<Item = (NodeId, std::time::Duration)> + '_ {
         self.groups()
-            .find(|entry| entry.root == root)
-            .and_then(|entry| entry.entered_by_departed)
+            .filter_map(|entry| Some((entry.root, entry.entered_by_departed?)))
     }
 
     /// The rectangle of the floating root holding `window`, in workspace view coordinates.
@@ -1603,13 +1604,13 @@ impl<W: LayoutElement> FloatingLayout<W> {
 
     /// How far the children's reported rects sit from where the root's
     /// current position lays them out (see `FloatingTreeEntry::ipc_anchor`).
-    pub fn tree_ipc_shift(
+    pub(crate) fn tree_ipc_shifts(
         &self,
-        root: NodeId,
         origin: Point<f64, Logical>,
-    ) -> Option<Point<f64, Logical>> {
-        let entry = self.groups().find(|entry| entry.root == root)?;
-        Some(entry.ipc_anchor? - (origin + entry.rect.loc))
+    ) -> impl Iterator<Item = (NodeId, Point<f64, Logical>)> + '_ {
+        self.groups().filter_map(move |entry| {
+            Some((entry.root, entry.ipc_anchor? - (origin + entry.rect.loc)))
+        })
     }
 
     pub fn tree_root_for_node(&self, node: NodeId) -> Option<NodeId> {

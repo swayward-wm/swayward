@@ -252,8 +252,7 @@ pub(super) fn describe_output_node(
     monitor: &crate::layout::monitor::Monitor<Mapped>,
     output_state: OutputState<'_>,
     root_rect: Rect,
-    marks: &WindowMarks,
-    container_marks: &ContainerMarks,
+    metadata: &TreeMetadata<'_>,
 ) -> Node {
     let rect = output_rect(global_space, monitor.output());
     // A workspace covers the usable area, not the whole output: sway subtracts
@@ -277,8 +276,7 @@ pub(super) fn describe_output_node(
                 index,
                 rect: workspace_rect(global_space, monitor.output(), workspace),
                 output_origin: rect,
-                marks,
-                container_marks,
+                metadata,
             })
         })
         .collect::<Vec<_>>();

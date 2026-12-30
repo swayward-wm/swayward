@@ -175,15 +175,19 @@ pub(super) fn set_child_windows_visible(
     children: &mut [Node],
     visible: bool,
 ) {
-    let active_tab = matches!(layout, NodeLayout::Tabbed | NodeLayout::Stacked)
-        .then(|| {
-            focus
-                .iter()
-                .copied()
-                .find(|id| children.iter().any(|child| child.id == *id))
-                .or_else(|| children.first().map(|child| child.id))
-        })
-        .flatten();
+    let active_tab = if matches!(layout, NodeLayout::Tabbed | NodeLayout::Stacked) {
+        let child_ids = children
+            .iter()
+            .map(|child| child.id)
+            .collect::<HashSet<_>>();
+        focus
+            .iter()
+            .copied()
+            .find(|id| child_ids.contains(id))
+            .or_else(|| children.first().map(|child| child.id))
+    } else {
+        None
+    };
     for child in children {
         let shown = active_tab.is_none_or(|active| active == child.id);
         set_windows_visible(child, visible && shown);

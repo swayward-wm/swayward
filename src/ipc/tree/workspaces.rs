@@ -8,8 +8,7 @@ pub(super) struct WorkspaceNodeContext<'a> {
     pub(super) index: usize,
     pub(super) rect: Rect,
     pub(super) output_origin: Rect,
-    pub(super) marks: &'a WindowMarks,
-    pub(super) container_marks: &'a ContainerMarks,
+    pub(super) metadata: &'a TreeMetadata<'a>,
 }
 
 pub fn describe_workspaces(
@@ -30,6 +29,7 @@ pub(crate) fn describe_workspaces_with_marks(
     marks: &WindowMarks,
     container_marks: &ContainerMarks,
 ) -> Vec<Workspace> {
+    let metadata = TreeMetadata::new(layout, marks, container_marks);
     layout
         .monitors()
         .flat_map(|monitor| {
@@ -52,8 +52,7 @@ pub(crate) fn describe_workspaces_with_marks(
                 index,
                 rect: workspace_rect(global_space, monitor.output(), workspace),
                 output_origin: output_rect(global_space, monitor.output()),
-                marks,
-                container_marks,
+                metadata: &metadata,
             });
             workspace_reply(
                 node,
@@ -166,10 +165,29 @@ fn describe_workspace(
 ) -> (Node, swayward_ipc::WorkspaceProperties) {
     let state = workspace_state(&context);
     let workspace = context.workspace;
-    let mut tiled = tiled_part(&context, &state);
-    let mut floating_nodes = floating_part(&context, &state);
+    let windows = workspace
+        .windows()
+        .map(|mapped| (&mapped.window, mapped))
+        .collect::<HashMap<_, _>>();
+    let (tree, restored) = workspace.ipc_tiling_snapshot();
+    let stale_tiling = tree
+        .nodes()
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| workspace.tiling().ipc_focus_is_stale(*id))
+        .collect::<Vec<_>>();
+    let find_window = |window: &Window| windows.get(window).copied();
+    let mut tiled = tiled_part(&context, &state, tree, &find_window);
+    let mut floating_nodes = floating_part(&context, &state, &restored, &find_window);
     let mut focus = std::mem::take(&mut tiled.focus);
-    order_focus(workspace, &mut focus, &tiled.nodes, &floating_nodes);
+    order_focus(
+        workspace,
+        &mut focus,
+        &tiled.nodes,
+        &floating_nodes,
+        &stale_tiling,
+        &find_window,
+    );
     let representation = workspace.tiling().has_had_tile().then(|| {
         tree_representation(
             ipc_layout(workspace.tiling().representation_layout()),
@@ -217,7 +235,12 @@ fn describe_workspace(
 
 /// The tiling tree's root, whose layout, children and focus the workspace
 /// node adopts.
-fn tiled_part(context: &WorkspaceNodeContext<'_>, state: &WorkspaceState) -> Node {
+fn tiled_part<'a>(
+    context: &WorkspaceNodeContext<'_>,
+    state: &WorkspaceState,
+    tree: IpcNode<Window>,
+    find_window: &impl Fn(&Window) -> Option<&'a Mapped>,
+) -> Node {
     let workspace = context.workspace;
     // Layout geometry is output-relative and already carries the working-area
     // origin: tiled leaves come from `parent_area`, which is the gap-inset
@@ -226,11 +249,11 @@ fn tiled_part(context: &WorkspaceNodeContext<'_>, state: &WorkspaceState) -> Nod
     // workspace rect, which would add the exclusive zone and the gaps twice.
     // Only the workspace node itself is reported at `rect`.
     let mut tiled = describe_tiling(
-        workspace.ipc_tiling_tree(),
-        &|window| workspace.windows().find(|mapped| mapped.window == *window),
+        tree,
+        find_window,
         context.output_origin,
-        context.marks,
-        context.container_marks,
+        context.metadata.marks,
+        context.metadata.container_marks,
     )
     .unwrap_or_else(|| empty_tiling_node(context.rect));
     if !state.focused || workspace.floating_is_active() {
@@ -255,43 +278,74 @@ fn tiled_part(context: &WorkspaceNodeContext<'_>, state: &WorkspaceState) -> Nod
 pub(crate) fn stacked_roots(
     workspace: &crate::layout::workspace::Workspace<Mapped>,
 ) -> Vec<StackSlot<Window>> {
-    let mut slots = workspace
-        .ipc_floating_trees()
-        .map(|(root, _, _)| StackSlot::Tree(root))
+    let stacking = stacking_keys(workspace);
+    let restored = workspace.ipc_restored_floating_windows();
+    let groups = workspace
+        .floating()
+        .tree_roots()
+        .map(|root| (StackSlot::Tree(root), None));
+    let singles = workspace
+        .floating()
+        .tiles_with_offsets()
+        .map(|(tile, _)| tile)
         .chain(
             workspace
-                .tiles_with_ipc_layouts()
-                .map(|(tile, _)| tile.window().window.clone())
-                .filter(|window| workspace.is_floating_for_ipc(window))
-                .map(StackSlot::Window),
-        )
-        .collect::<Vec<_>>();
-    let stacking = workspace.floating().stacking_stamps();
-    // The sort is stable, so roots the floating layer no longer stacks keep
-    // groups ahead of single windows, as the chain above built them.
-    slots.sort_by_key(|slot| {
-        if let Some(index) = stacking.iter().position(|(candidate, _)| candidate == slot) {
-            return (stacking[index].1, Reverse(index));
-        }
-        let stamp = match slot {
-            StackSlot::Window(window) => workspace
+                .tiling()
                 .tiles()
-                .find(|tile| tile.window().window == *window)
-                .and_then(|tile| tile.floating_stamp()),
-            StackSlot::Tree(_) => None,
-        };
-        (stamp.unwrap_or(u64::MAX), Reverse(0))
-    });
-    slots
+                .filter(|tile| restored.contains(&tile.window().window)),
+        )
+        .map(|tile| {
+            (
+                StackSlot::Window(tile.window().window.clone()),
+                tile.floating_stamp(),
+            )
+        });
+    let mut slots = groups.chain(singles).collect::<Vec<_>>();
+    // Stable sorting keeps groups ahead of single windows when stamps are missing.
+    slots.sort_by_key(|(slot, fallback)| stacking_key(&stacking, slot, *fallback));
+    slots.into_iter().map(|(slot, _)| slot).collect()
+}
+
+type StackingKeys = HashMap<StackSlot<Window>, (u64, Reverse<usize>)>;
+
+fn stacking_keys(workspace: &crate::layout::workspace::Workspace<Mapped>) -> StackingKeys {
+    workspace
+        .floating()
+        .stacking_stamps()
+        .into_iter()
+        .enumerate()
+        .map(|(index, (slot, stamp))| (slot, (stamp, Reverse(index))))
+        .collect()
+}
+
+fn stacking_key(
+    stacking: &StackingKeys,
+    slot: &StackSlot<Window>,
+    fallback: Option<u64>,
+) -> (u64, Reverse<usize>) {
+    stacking
+        .get(slot)
+        .copied()
+        .unwrap_or((fallback.unwrap_or(u64::MAX), Reverse(0)))
 }
 
 /// The workspace's floating nodes, in [`stacked_roots`] order.
-fn floating_part(context: &WorkspaceNodeContext<'_>, state: &WorkspaceState) -> Vec<Node> {
+fn floating_part<'a>(
+    context: &WorkspaceNodeContext<'_>,
+    state: &WorkspaceState,
+    restored: &HashSet<&Window>,
+    find_window: &impl Fn(&Window) -> Option<&'a Mapped>,
+) -> Vec<Node> {
     let workspace = context.workspace;
-    let active_window = state
-        .focused
-        .then(|| workspace.active_window().map(|window| window.id()))
-        .flatten();
+    let active_window = state.focused.then(|| workspace.active_window()).flatten();
+    let active_group = active_window
+        .filter(|_| workspace.floating_is_active())
+        .and_then(|active| workspace.floating_tree_root_for_window(&active.window));
+    let active_window = active_window.map(Mapped::id);
+    let shifts = workspace
+        .floating_tree_ipc_shifts()
+        .collect::<HashMap<_, _>>();
+    let stacking = stacking_keys(workspace);
     let mut floating_nodes = workspace
         .ipc_floating_trees()
         .filter_map(|(root, tree, sticky)| {
@@ -300,15 +354,15 @@ fn floating_part(context: &WorkspaceNodeContext<'_>, state: &WorkspaceState) -> 
             // (sway/sway/tree/container.c:1471-1564), so a group holding a
             // scratchpad window is itself the scratchpad container.
             let in_scratchpad =
-                tree.any_window(&|window| context.compositor_layout.is_scratchpad_window(window));
+                tree.any_window(&|window| context.metadata.scratchpad.contains_key(window));
             let mut node = describe_tiling(
                 tree,
-                &|window| workspace.windows().find(|mapped| mapped.window == *window),
+                find_window,
                 context.output_origin,
-                context.marks,
-                context.container_marks,
+                context.metadata.marks,
+                context.metadata.container_marks,
             )?;
-            if let Some(shift) = workspace.floating_tree_ipc_shift(root) {
+            if let Some(shift) = shifts.get(&root) {
                 shift_descendants(&mut node, shift.x.round() as i32, shift.y.round() as i32);
             }
             node.node_type = NodeType::FloatingCon;
@@ -317,31 +371,32 @@ fn floating_part(context: &WorkspaceNodeContext<'_>, state: &WorkspaceState) -> 
             node.sticky = sticky;
             // A floating group's own tree keeps its internal focus while another layer is
             // active; sway reports a container focused only when it holds the seat focus.
-            let holds_focus = state.focused
-                && workspace.active_window().is_some_and(|active| {
-                    workspace.floating_tree_root_for_window(&active.window) == Some(root)
-                });
-            if !state.focused || !workspace.floating_is_active() || !holds_focus {
+            if active_group != Some(root) {
                 clear_focused(&mut node);
             }
-            Some((StackSlot::Tree(root), node))
+            Some((stacking_key(&stacking, &StackSlot::Tree(root), None), node))
         })
         .chain(
             workspace
-                .tiles_with_ipc_layouts()
-                .filter(|(tile, _)| workspace.is_floating_for_ipc(&tile.window().window))
-                .map(|(tile, layout)| {
+                .ipc_floating_windows(restored)
+                .map(|(tile, layout, sticky, mode)| {
                     let mut node = describe_floating_window(context, tile, &layout);
+                    node.sticky = sticky;
+                    // A fullscreen floating view keeps its global or workspace mode
+                    // (sway/commands/fullscreen.c:47-52, sway/ipc-json.c:619).
+                    if let Some(mode) = mode {
+                        node.fullscreen_mode = mode as i32;
+                    }
                     // With the workspace itself focused no view holds the seat focus, even a
                     // fullscreen floating view that is the tiling tree's only leaf.
                     node.focused = active_window == Some(tile.window().id())
                         && !workspace.is_workspace_focused();
-                    (StackSlot::Window(tile.window().window.clone()), node)
+                    let slot = StackSlot::Window(tile.window().window.clone());
+                    (stacking_key(&stacking, &slot, tile.floating_stamp()), node)
                 }),
         )
         .collect::<Vec<_>>();
-    let order = stacked_roots(workspace);
-    floating_nodes.sort_by_key(|(slot, _)| order.iter().position(|candidate| candidate == slot));
+    floating_nodes.sort_by_key(|(key, _)| *key);
     floating_nodes.into_iter().map(|(_, node)| node).collect()
 }
 
@@ -386,45 +441,41 @@ fn describe_floating_window(
         node_type: NodeType::FloatingCon,
         floating: "user_on",
         parent: Some(context.rect),
-        marks: context.marks,
+        marks: context.metadata.marks,
         in_scratchpad: context
-            .compositor_layout
-            .is_scratchpad_window(&tile.window().window),
+            .metadata
+            .scratchpad
+            .contains_key(&tile.window().window),
         visible: true,
     });
     node.deco_rect = deco_rect.map_or_else(Rect::default, |rect| {
         offset_rect(rect, context.output_origin)
     });
-    node.sticky = workspace.is_window_sticky(&tile.window().window);
-    // A fullscreen floating view keeps the mode it was given, global or
-    // workspace (sway/commands/fullscreen.c:47-52, sway/ipc-json.c:619).
-    if let Some(mode) = workspace.fullscreen_mode_for_window(&tile.window().window) {
-        node.fullscreen_mode = mode as i32;
-    }
     node
 }
 
 /// Merge floating ids into the tiled focus list, then order it most recent first.
-fn order_focus(
+fn order_focus<'a>(
     workspace: &crate::layout::workspace::Workspace<Mapped>,
     focus: &mut Vec<i64>,
     nodes: &[Node],
     floating_nodes: &[Node],
+    stale_tiling: &[NodeId],
+    find_window: &impl Fn(&Window) -> Option<&'a Mapped>,
 ) {
-    let focus_timestamps = workspace
-        .windows()
-        .filter_map(|window| {
-            window
-                .focus_timestamp()
-                .map(|timestamp| (window_id(window.id()), timestamp))
-        })
-        .collect::<std::collections::HashMap<_, _>>();
     let floating_focus = floating_nodes.iter().rev().map(|node| node.id);
     focus.extend(floating_focus);
     // With a floating container focused, every entry follows the focus stack, which the
     // recency sort reproduces (`focus_inactive_children_iterator`, sway/ipc-json.c:786-807).
     if workspace.floating_is_active() || !workspace.tiling().ipc_focus_follows_history() {
-        order_by_recency(workspace, focus, nodes, floating_nodes, &focus_timestamps);
+        order_by_recency(
+            workspace,
+            focus,
+            nodes,
+            floating_nodes,
+            stale_tiling,
+            find_window,
+        );
     }
     // A fullscreen view floated while focused is the seat focus too: sway
     // raises its old parent and then the view (`container_set_floating`,
@@ -454,18 +505,16 @@ fn order_focus(
         .tiles()
         .filter(|tile| tile.window().focus_timestamp().is_none())
         .map(|tile| (window_id(tile.window().id()), tile.seat_stack_seq()))
-        .chain(
-            workspace
-                .ipc_tiling_tree()
-                .nodes()
-                .into_iter()
-                .filter(|(id, _)| workspace.tiling().ipc_focus_is_stale(*id))
-                .map(|(id, _)| (container_id(id), id.0)),
-        )
-        .filter(|(id, _)| focus.contains(id))
+        .chain(stale_tiling.iter().map(|id| (container_id(*id), id.0)))
         .collect::<Vec<_>>();
+    if tail.is_empty() {
+        return;
+    }
+    let focus_ids = focus.iter().copied().collect::<HashSet<_>>();
+    tail.retain(|(id, _)| focus_ids.contains(id));
     tail.sort_unstable_by_key(|(_, seq)| *seq);
-    focus.retain(|id| !tail.iter().any(|(entry, _)| entry == id));
+    let tail_ids = tail.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
+    focus.retain(|id| !tail_ids.contains(id));
     focus.extend(tail.into_iter().map(|(id, _)| id));
 }
 
@@ -473,49 +522,42 @@ fn node_holds(node: &Node, id: i64) -> bool {
     node.id == id || node.nodes.iter().any(|child| node_holds(child, id))
 }
 
-fn order_by_recency(
+fn order_by_recency<'a>(
     workspace: &crate::layout::workspace::Workspace<Mapped>,
     focus: &mut [i64],
     nodes: &[Node],
     floating_nodes: &[Node],
-    focus_timestamps: &std::collections::HashMap<i64, std::time::Duration>,
+    stale_tiling: &[NodeId],
+    find_window: &impl Fn(&Window) -> Option<&'a Mapped>,
 ) {
-    let stale_tiling = workspace
-        .ipc_tiling_tree()
-        .nodes()
-        .into_iter()
-        .filter_map(|(id, _)| {
-            workspace
-                .tiling()
-                .ipc_focus_is_stale(id)
-                .then_some(container_id(id))
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let children = nodes.iter().chain(floating_nodes).collect::<Vec<_>>();
+    let stale_tiling = stale_tiling
+        .iter()
+        .map(|id| container_id(*id))
+        .collect::<HashSet<_>>();
+    let focus_timestamps = workspace
+        .windows()
+        .filter_map(|window| Some((window_id(window.id()), window.focus_timestamp()?)))
+        .collect::<HashMap<_, _>>();
     // A node that was never focused joins the tail of sway's focus stack
     // (`seat_node_from_node`, sway/input/seat.c:327-349). So a wrapper that
     // was never focused sorts behind every focused node. A never-focused
     // window beside it was created after the wrapper took every workspace
     // child, so it joined the tail later and sorts behind the wrapper.
-    let timestamp_of = |id: &i64| {
-        children
-            .iter()
-            .find(|child| child.id == *id)
-            .and_then(|child| newest_focus_timestamp(child, focus_timestamps))
-    };
+    let timestamps = nodes
+        .iter()
+        .chain(floating_nodes)
+        .map(|child| (child.id, newest_focus_timestamp(child, &focus_timestamps)))
+        .collect::<HashMap<_, _>>();
     // The tiled list already follows sway's focus stack, which raises a
     // container whenever focus enters it (`seat_set_raw_focus`,
     // sway/input/seat.c). A container keeps that place after the focused
     // view leaves it, so a tiled entry ranks as recent as the last time
     // focus entered it.
-    let tiled_ids = nodes.iter().map(|node| node.id).collect::<Vec<_>>();
     let last_entered = workspace
         .tiling()
         .last_entered_windows()
         .filter_map(|(node, window)| {
-            let mapped = workspace
-                .windows()
-                .find(|mapped| &mapped.window == window)?;
+            let mapped = find_window(window)?;
             Some((container_id(node), mapped.focus_timestamp()?))
         })
         .chain(
@@ -531,14 +573,10 @@ fn order_by_recency(
         });
     // A floating group keeps its place too after a view focus entered it through leaves it.
     let departed = workspace
-        .ipc_floating_trees()
-        .filter_map(|(root, _, _)| {
-            Some((
-                container_id(root),
-                workspace.floating_tree_entered_by_departed(root)?,
-            ))
-        })
-        .collect::<std::collections::HashMap<_, _>>();
+        .floating()
+        .trees_entered_by_departed()
+        .map(|(root, stamp)| (container_id(root), stamp))
+        .collect::<HashMap<_, _>>();
     // A split a view swapped into without raising it keeps its own place on the stack, below
     // that view's newer focus (`swap_places`, sway/tree/container.c:1718-1764).
     let capped = workspace
@@ -546,28 +584,21 @@ fn order_by_recency(
         .capped_entry_stamps()
         .map(|(node, stamp)| (container_id(node), stamp))
         .collect::<std::collections::HashMap<_, _>>();
-    let effective = tiled_ids
-        .iter()
-        .chain(floating_nodes.iter().map(|node| &node.id))
-        .map(|id| {
-            if let Some(stamp) = capped.get(id) {
-                return (*id, Some(*stamp));
-            }
-            let entered = last_entered.get(id).max(departed.get(id)).copied();
-            (*id, timestamp_of(id).max(entered))
-        })
-        .collect::<std::collections::HashMap<_, _>>();
-    focus.sort_by_key(|id| {
-        let timestamp = timestamp_of(id);
+    focus.sort_by_cached_key(|id| {
+        let effective = timestamps.get(id).and_then(|timestamp| {
+            capped
+                .get(id)
+                .copied()
+                .or_else(|| (*timestamp).max(last_entered.get(id).max(departed.get(id)).copied()))
+        });
         // A container focus entered ranks on the stack even when no view in it holds a
         // focus time of its own, such as one a departed view raised.
-        let entered = effective.get(id).copied().flatten().is_some();
-        let rank = match (stale_tiling.contains(id), timestamp.is_some() || entered) {
+        let rank = match (stale_tiling.contains(id), effective.is_some()) {
             (false, true) => 2,
             (true, _) => 1,
             (false, false) => 0,
         };
-        Reverse((rank, effective.get(id).copied().unwrap_or(timestamp)))
+        Reverse((rank, effective))
     });
 }
 
