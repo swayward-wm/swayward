@@ -2039,6 +2039,48 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Visits the same windows as [`Self::with_windows`], in the same order and with the same
+    /// outputs, without building IPC layouts for tiled leaves.
+    ///
+    /// Tiled IPC layouts need a full `compute_geometry` per workspace, which per-frame callers
+    /// that only want each window's output must not pay for.
+    pub fn for_each_window_with_output(&self, mut f: impl FnMut(&W, Option<&Output>)) {
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            f(move_.tile.window(), Some(&move_.output));
+        }
+
+        // Like `with_windows`, hidden scratchpad splits are not visited.
+        for removed in self.scratchpad.hidden_tiles() {
+            f(removed.tile.window(), None);
+        }
+
+        let mut visit_ws = |ws: &Workspace<W>, output: Option<&Output>| {
+            // `Workspace::tiles_with_ipc_layouts` order: standalone floaters, then tiled leaves
+            // depth-first. Floating groups are not visited.
+            for (tile, _) in ws.floating().tiles_with_ipc_layouts() {
+                f(tile.window(), output);
+            }
+            for tile in ws.tiling().tiles() {
+                f(tile.window(), output);
+            }
+        };
+
+        match &self.monitor_set {
+            MonitorSet::Normal { monitors, .. } => {
+                for mon in monitors {
+                    for ws in &mon.workspaces {
+                        visit_ws(ws, Some(&mon.output));
+                    }
+                }
+            }
+            MonitorSet::NoOutputs { workspaces } => {
+                for ws in workspaces {
+                    visit_ws(ws, None);
+                }
+            }
+        }
+    }
+
     pub fn with_windows_mut(&mut self, mut f: impl FnMut(&mut W, Option<&Output>)) {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             f(move_.tile.window_mut(), Some(&move_.output));

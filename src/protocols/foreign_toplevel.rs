@@ -111,14 +111,21 @@ pub fn refresh(state: &mut State) {
 
     let protocol_state = &mut state.swayward.foreign_toplevel_state;
 
-    // Handle closed windows.
+    // Handle closed windows. A set of live surfaces keeps this linear: a lookup per toplevel
+    // would rescan the whole layout for each one.
+    let layout = &state.swayward.layout;
+    // WlSurface equality and hashing depend only on stable object identity.
+    #[allow(clippy::mutable_key_type)]
+    let live: HashSet<&WlSurface> = if protocol_state.toplevels.is_empty() {
+        HashSet::new()
+    } else {
+        layout
+            .windows()
+            .map(|(_, mapped)| mapped.toplevel().wl_surface())
+            .collect()
+    };
     protocol_state.toplevels.retain(|surface, data| {
-        if state
-            .swayward
-            .layout
-            .find_window_and_output(surface)
-            .is_some()
-        {
+        if live.contains(surface) {
             return true;
         }
 
@@ -138,7 +145,7 @@ pub fn refresh(state: &mut State) {
     // Save the focused window for last, this way when the focus changes, we will first deactivate
     // the previous window and only then activate the newly focused window.
     let mut focused = None;
-    state.swayward.layout.with_windows(|mapped, output, _, _| {
+    layout.for_each_window_with_output(|mapped, output| {
         let toplevel = mapped.toplevel();
         let wl_surface = toplevel.wl_surface();
         with_toplevel_role_and_current(toplevel, |role, cur| {

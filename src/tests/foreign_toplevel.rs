@@ -267,3 +267,48 @@ fn closed_window_and_removed_output_requests_are_safe() {
     handle.set_rectangle(&surface, 0, 0, 1, 1);
     f.double_roundtrip(client);
 }
+
+/// `foreign_toplevel::refresh` sends `closed` only for windows that left the layout, keeps
+/// every live window, a scratchpad-hidden one too, and still sends updates to live ones.
+#[test]
+fn refresh_closes_only_unmapped_windows_and_updates_live_ones() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    let mut surfaces = Vec::new();
+    for title in ["first", "second", "third", "hidden"] {
+        surfaces.push(windows::map_window(
+            &mut f,
+            client,
+            windows::WindowSpec::titled_size(title, 200, 100),
+        ));
+    }
+    let hidden = window_id(&mut f, &surfaces[3]);
+    f.swayward().layout.move_to_scratchpad(Some(&hidden));
+    f.double_roundtrip(client);
+    assert!(f.swayward().layout.is_scratchpad_hidden(&hidden));
+    assert_eq!(f.client(client).state.foreign_toplevels.len(), 4);
+
+    f.client(client).window(&surfaces[1]).attach_null();
+    f.client(client).window(&surfaces[1]).commit();
+    f.double_roundtrip(client);
+    let closed = |f: &mut Fixture, title: &str| f.client(client).foreign_toplevel(title).closed;
+    assert!(closed(&mut f, "second"));
+    for title in ["first", "third", "hidden"] {
+        assert!(!closed(&mut f, title), "{title} was closed");
+    }
+
+    let first_events = f.client(client).foreign_toplevel("first").title_events;
+    f.client(client).window(&surfaces[2]).set_title("renamed");
+    f.client(client).window(&surfaces[2]).commit();
+    f.double_roundtrip(client);
+    let renamed = f.client(client).foreign_toplevel("renamed");
+    assert!(!renamed.closed);
+    assert_eq!(renamed.title_events, 2);
+    assert_eq!(
+        f.client(client).foreign_toplevel("first").title_events,
+        first_events
+    );
+    // No handle was re-announced.
+    assert_eq!(f.client(client).state.foreign_toplevels.len(), 4);
+}

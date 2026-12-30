@@ -479,7 +479,7 @@ impl Swayward {
         let mut seen = HashSet::new();
         let mut output_changed = vec![];
 
-        self.layout.with_windows(|mapped, output, _, _| {
+        self.layout.for_each_window_with_output(|mapped, output| {
             seen.insert(mapped.window.clone());
 
             let Some(output) = output else {
