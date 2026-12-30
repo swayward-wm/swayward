@@ -147,6 +147,43 @@ impl<W: LayoutElement> TilingTree<W> {
         geometries.tiled_ipc_nodes.get(&slot).copied()
     }
 
+    /// Whether [`Self::ipc_tree`]'s root is a view, read without serializing
+    /// the tree.
+    pub fn ipc_root_is_leaf(&self) -> bool {
+        let root = self.resident_root().unwrap_or(self.root);
+        matches!(
+            self.nodes.get(&root).map(|node| &node.value),
+            Some(TreeNode::Leaf { .. })
+        )
+    }
+
+    /// [`Self::ipc_tree`]'s nodes in its pre-order, with each view's window,
+    /// as `ipc_tree().nodes()` lists them, read in one linear walk without
+    /// serializing the tree.
+    pub fn ipc_nodes(&self) -> Vec<(NodeId, Option<&W::Id>)> {
+        let root = self.resident_root().unwrap_or(self.root);
+        if !self.nodes.contains_key(&root) {
+            // `ipc_tree`'s empty split fallback.
+            return vec![(root, None)];
+        }
+        let mut nodes = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            // `IpcSnapshot::node` drops a child missing from the arena.
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            match &node.value {
+                TreeNode::Split { children, .. } => {
+                    nodes.push((id, None));
+                    stack.extend(children.iter().rev().copied());
+                }
+                TreeNode::Leaf { tile } => nodes.push((id, Some(tile.window().id()))),
+            }
+        }
+        nodes
+    }
+
     pub fn ipc_tree(&self) -> IpcNode<W::Id> {
         let geometries = self.compute_geometry();
         let snapshot = IpcSnapshot::new(self, &geometries);

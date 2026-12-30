@@ -415,6 +415,8 @@ impl Match {
 /// tree and then the floating containers, each depth first with parents
 /// before children, then the hidden scratchpad
 /// (`sway/sway/tree/root.c:246-261`, `sway/sway/tree/workspace.c:836-850`).
+///
+/// [`target_candidate`] mirrors this walk for a single window.
 fn collect_candidates(state: &State) -> Vec<Candidate> {
     use std::collections::{HashMap, HashSet};
 
@@ -636,22 +638,10 @@ impl Candidates {
                         node: None,
                     }),
                 Candidate::Container(target, node) => {
-                    let marks = state
-                        .swayward
-                        .marks_by_container
-                        .get(node)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    criteria
-                        .matches_container(
-                            crate::ipc::tree::container_id(*node) as u64,
-                            marks,
-                            &focus,
-                        )
-                        .then_some(Match {
-                            target: *target,
-                            node: Some(*node),
-                        })
+                    container_matches(state, criteria, *node, &focus).then_some(Match {
+                        target: *target,
+                        node: Some(*node),
+                    })
                 }
             };
             if let Some(found) = found.filter(|found| seen.insert(found.target)) {
@@ -662,9 +652,199 @@ impl Candidates {
     }
 }
 
+/// Whether `criteria` selects container `node`.
+fn container_matches(
+    state: &State,
+    criteria: &criteria::Criteria,
+    node: crate::layout::tiling_tree::NodeId,
+    focus: &criteria::Focus<'_>,
+) -> bool {
+    let marks = state
+        .swayward
+        .marks_by_container
+        .get(&node)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    criteria.matches_container(crate::ipc::tree::container_id(node) as u64, marks, focus)
+}
+
 /// One criteria block's matches, for a caller with no walk to reuse.
 pub(super) fn matching_targets(state: &State, criteria: &criteria::Criteria) -> Vec<Match> {
     Candidates::collect(state).matching(state, criteria)
+}
+
+/// The candidates of one window, as [`collect_candidates`] would build
+/// them, found without snapshotting any other window.
+struct TargetCandidate {
+    /// The window's view candidate. A consistent layout holds each window
+    /// once, so the walk visits it once.
+    view: WindowSnapshot,
+    /// The splits of the hidden scratchpad group the window represents. The
+    /// walk lists them as container candidates that target this window.
+    hidden_splits: Vec<crate::layout::tiling_tree::NodeId>,
+}
+
+/// Whether the walk in [`collect_candidates`] sees `window` on `workspace`
+/// as floating, read from the window's own container rather than the
+/// workspace's trees. Only a parentless floater is floating
+/// (`sway/sway/criteria.c:422-432`, `sway/sway/tree/container.c:1041-1050`):
+/// a floating group's view is floating only when the group's tree is that
+/// lone view, and otherwise `is_floating_for_ipc` decides between a
+/// standalone floater or fullscreen floater, which the walk visits on the
+/// floating list (`crate::ipc::tree::stacked_roots`), and a view
+/// `ipc_tiling_tree` keeps.
+fn floating_for_criteria(
+    workspace: &crate::layout::workspace::Workspace<crate::window::Mapped>,
+    window: &smithay::desktop::Window,
+) -> bool {
+    match workspace.floating_tree_root_for_window(window) {
+        Some(root) => workspace
+            .floating()
+            .tree(root)
+            .is_some_and(|tree| tree.ipc_root_is_leaf()),
+        None => workspace.is_floating_for_ipc(window),
+    }
+}
+
+/// [`collect_candidates`] restricted to the candidates that target window
+/// `id`: the same placement and `floating` rule, but only the window's own
+/// container, or its hidden scratchpad group, is read. Keep the two in step.
+fn target_candidate(state: &State, id: crate::window::mapped::MappedId) -> Option<TargetCandidate> {
+    let layout = &state.swayward.layout;
+    let mapped = layout
+        .windows()
+        .map(|(_, mapped)| mapped)
+        .find(|mapped| mapped.id() == id)?;
+    let window = &mapped.window;
+    let view = |workspace, floating| WindowSnapshot::new(mapped, workspace, floating);
+
+    if let Some(workspace) = layout
+        .workspaces()
+        .map(|(_, _, workspace)| workspace)
+        .find(|workspace| workspace.has_window(window))
+    {
+        return Some(TargetCandidate {
+            view: view(
+                workspace.sway_name(),
+                floating_for_criteria(workspace, window),
+            ),
+            hidden_splits: Vec::new(),
+        });
+    }
+
+    // Off every workspace, the window is a hidden scratchpad singleton, a
+    // view of a hidden scratchpad group, or under an interactive move. A
+    // hidden singleton counts as floating, a group's view has a parent and
+    // is tiling, and a moving window keeps its own state.
+    if layout
+        .scratchpad_tiles()
+        .any(|(hidden, _)| hidden.window == *window)
+    {
+        return Some(TargetCandidate {
+            view: view(None, true),
+            hidden_splits: Vec::new(),
+        });
+    }
+    let Some(group_splits) = layout.hidden_scratchpad_group_splits(window) else {
+        return Some(TargetCandidate {
+            view: view(None, mapped.is_floating()),
+            hidden_splits: Vec::new(),
+        });
+    };
+    let hidden_splits = if layout.represents_hidden_scratchpad_group(window) {
+        group_splits
+    } else {
+        Vec::new()
+    };
+    Some(TargetCandidate {
+        view: view(None, false),
+        hidden_splits,
+    })
+}
+
+/// The runtime `for_window` rules whose criteria select window `id`, by
+/// index in rule order.
+///
+/// A rule matches when its criteria's walk would select the window: its view
+/// candidate, or for a hidden scratchpad group's representative one of the
+/// group's splits. Only those candidates and the focused view's are built.
+/// A rule with `urgent`, which ranks every urgent view, uses one full walk,
+/// built lazily.
+pub(crate) fn matching_for_window_rules(
+    state: &State,
+    id: crate::window::mapped::MappedId,
+) -> Vec<usize> {
+    let rules = &state.swayward.for_window;
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let Some(target) = target_candidate(state, id) else {
+        return Vec::new();
+    };
+    // `Candidates::matching`'s focus, from the focused view's candidate.
+    let focused = (focused_node(state) == FocusedNode::View)
+        .then(|| focused_id(state))
+        .flatten();
+    let focused_candidate = focused
+        .filter(|focused| *focused != id)
+        .and_then(|focused| target_candidate(state, focused));
+    let focused_view = match focused {
+        Some(focused) if focused == id => Some(&target.view),
+        Some(_) => focused_candidate.as_ref().map(|candidate| &candidate.view),
+        None => None,
+    };
+    let focus = criteria::Focus {
+        view: focused_view
+            .map(|snapshot| snapshot.info(state))
+            .unwrap_or_default(),
+        con_id: focused_con_id(state),
+    };
+    let view = target.view.info(state);
+    let window = CommandTarget::Window(id);
+    let mut walk = None;
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, (criteria, _))| {
+            if criteria.urgent().is_some() {
+                walk.get_or_insert_with(|| Candidates::collect(state))
+                    .matching(state, criteria)
+                    .iter()
+                    .any(|found| found.target == window)
+            } else {
+                criteria.matches(&view, &focus)
+                    || target
+                        .hidden_splits
+                        .iter()
+                        .any(|node| container_matches(state, criteria, *node, &focus))
+            }
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// [`matching_for_window_rules`] by a full walk per rule, the reference the
+/// single-window path must agree with.
+#[cfg(test)]
+pub(crate) fn matching_for_window_rules_by_walk(
+    state: &State,
+    id: crate::window::mapped::MappedId,
+) -> Vec<usize> {
+    let candidates = Candidates::collect(state);
+    let target = CommandTarget::Window(id);
+    state
+        .swayward
+        .for_window
+        .iter()
+        .enumerate()
+        .filter(|(_, (criteria, _))| {
+            candidates
+                .matching(state, criteria)
+                .iter()
+                .any(|found| found.target == target)
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Execute newly matching runtime `for_window` criteria once for this window.
@@ -678,22 +858,12 @@ pub(super) fn matching_targets(state: &State, criteria: &criteria::Criteria) -> 
 /// outer walk has not reached yet; the record it leaves stops the outer walk
 /// from running it a second time.
 pub fn run_for_window(state: &mut State, id: crate::window::mapped::MappedId) {
-    if state.swayward.for_window.is_empty() {
-        return;
-    }
-    let candidates = Candidates::collect(state);
-    let target = CommandTarget::Window(id);
-    let rules = state
-        .swayward
-        .for_window
-        .iter()
-        .filter(|(criteria, _)| {
-            candidates
-                .matching(state, criteria)
-                .iter()
-                .any(|found| found.target == target)
+    let rules = matching_for_window_rules(state, id)
+        .into_iter()
+        .map(|index| {
+            let (criteria, command) = &state.swayward.for_window[index];
+            (criteria.raw().to_owned(), command.clone())
         })
-        .map(|(criteria, command)| (criteria.raw().to_owned(), command.clone()))
         .collect::<Vec<_>>();
     for (raw, command) in rules {
         if !state

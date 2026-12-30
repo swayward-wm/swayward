@@ -27,6 +27,8 @@ use movement::output_target_by_name_or_direction;
 pub(crate) use settings::{global_setting_executions, reset_global_setting_executions};
 pub use targeted::run_for_window;
 use targeted::tiling_target;
+#[cfg(test)]
+pub(crate) use targeted::{matching_for_window_rules, matching_for_window_rules_by_walk};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CommandTarget {

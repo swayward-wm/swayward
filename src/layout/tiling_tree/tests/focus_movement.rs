@@ -698,3 +698,58 @@ fn splitting_a_lone_container_under_a_split_sets_the_parent_layout() {
     assert_eq!(t.focus(), Some(inner));
     t.check_invariants();
 }
+
+/// `ipc_nodes` and `ipc_root_is_leaf` read what `ipc_tree` serializes, for a
+/// nested workspace tree and for floating groups with a resident root.
+#[test]
+fn ipc_nodes_mirror_the_serialized_tree() {
+    fn assert_mirrors(t: &TilingTree<TestWindow>) {
+        let tree = t.ipc_tree();
+        let expected: Vec<_> = tree
+            .nodes()
+            .into_iter()
+            .map(|(node, kind)| (node, kind, tree.window_for_node(node).cloned()))
+            .collect();
+        let actual: Vec<_> = t
+            .ipc_nodes()
+            .into_iter()
+            .map(|(node, window)| {
+                let kind = if window.is_some() {
+                    IpcNodeKind::Leaf
+                } else {
+                    IpcNodeKind::Split
+                };
+                (node, kind, window.cloned())
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(t.ipc_root_is_leaf(), matches!(tree, IpcNode::Leaf { .. }));
+    }
+
+    let mut t = tree((1200., 800.), 0.);
+    assert_mirrors(&t);
+    t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);
+    t.add_tile(tile(2, t.view_size()), InsertTarget::Focused);
+    t.split_focused(Layout::SplitV);
+    t.add_tile(tile(3, t.view_size()), InsertTarget::Focused);
+    t.split_focused(Layout::Tabbed);
+    t.add_tile(tile(4, t.view_size()), InsertTarget::Focused);
+    t.add_tile(tile(5, t.view_size()), InsertTarget::Focused);
+    assert_mirrors(&t);
+
+    let workspace = tree((1200., 800.), 0.);
+    let (mut group, _) = TilingTree::from_floating_tile(
+        workspace.view_size(),
+        Rectangle::new((100., 100.).into(), (600., 400.).into()),
+        1.,
+        workspace.clock().clone(),
+        workspace.options.clone(),
+        Box::new(tile(6, workspace.view_size())),
+        Layout::SplitH,
+    );
+    assert_mirrors(&group);
+    group.add_tile(tile(7, workspace.view_size()), InsertTarget::Focused);
+    group.split_focused(Layout::SplitV);
+    group.add_tile(tile(8, workspace.view_size()), InsertTarget::Focused);
+    assert_mirrors(&group);
+}
