@@ -52,6 +52,12 @@ impl<W: LayoutElement> Scratchpad<W> {
         self.tile_index(window).is_some() || self.tree_index(window).is_some()
     }
 
+    fn all_hidden(&self) -> bool {
+        // Order contains every hidden view, including each member of a group.
+        let group_members: usize = self.trees.iter().map(|tree| tree.window_ids().len()).sum();
+        self.tiles.len() + group_members == self.order.len()
+    }
+
     pub fn hidden_tiles(&self) -> impl Iterator<Item = &RemovedTile<W>> {
         self.tiles.iter()
     }
@@ -364,19 +370,31 @@ impl<W: LayoutElement> Layout<W> {
                 return None;
             }
         }
-        let shown = focused
-            .clone()
-            .filter(|id| !self.is_scratchpad_hidden(id))
-            .or_else(|| {
-                // Sway looks for a container with a parent
-                // (sway/commands/scratchpad.c:51-61): a window must still be
-                // in the layout to count as shown.
-                self.scratchpad
-                    .order()
-                    .iter()
-                    .find(|id| !self.is_scratchpad_hidden(id) && self.has_window(id))
-                    .cloned()
-            });
+        let shown = if window.is_some() {
+            None
+        } else {
+            focused
+                .clone()
+                .filter(|id| !self.is_scratchpad_hidden(id))
+                .or_else(|| {
+                    if self.scratchpad.all_hidden() {
+                        debug_assert!(self
+                            .scratchpad
+                            .order()
+                            .iter()
+                            .all(|id| self.is_scratchpad_hidden(id)));
+                        return None;
+                    }
+                    // Sway looks for a container with a parent
+                    // (sway/commands/scratchpad.c:51-61): a window must still be
+                    // in the layout to count as shown.
+                    self.scratchpad
+                        .order()
+                        .iter()
+                        .find(|id| !self.is_scratchpad_hidden(id) && self.has_window(id))
+                        .cloned()
+                })
+        };
         let target_tree = window
             .and_then(|window| self.scratchpad.tree_index(window))
             .or_else(|| {
@@ -667,6 +685,21 @@ impl<W: LayoutElement> Layout<W> {
             return ScratchpadPlace::Hidden;
         }
         for removed in self.scratchpad.hidden_trees() {
+            if let Some(root) = removed.tree.resident_root() {
+                if removed
+                    .tree
+                    .window_for_node(root)
+                    .is_some_and(|w| w.id() == window)
+                {
+                    return ScratchpadPlace::Hidden;
+                }
+                if removed.contains_window(window) {
+                    return ScratchpadPlace::InHiddenGroup;
+                }
+                continue;
+            }
+
+            // Without a resident root, IPC reports the synthetic root instead.
             if !removed.contains_window(window) {
                 continue;
             }
@@ -689,6 +722,17 @@ impl<W: LayoutElement> Layout<W> {
     /// from the live tree.
     pub fn container_scratchpad_place(&self, node: NodeId) -> ScratchpadPlace {
         for removed in self.scratchpad.hidden_trees() {
+            if let Some(root) = removed.tree.resident_root() {
+                if node == root {
+                    return ScratchpadPlace::Hidden;
+                }
+                if removed.tree.contains_node(root, node) {
+                    return ScratchpadPlace::InHiddenGroup;
+                }
+                continue;
+            }
+
+            // Without a resident root, IPC reports the synthetic root instead.
             let nodes = removed.ipc_tree().nodes();
             match nodes.iter().position(|(id, _)| *id == node) {
                 Some(0) => return ScratchpadPlace::Hidden,
