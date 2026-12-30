@@ -117,7 +117,17 @@ pub struct TitlebarRenderer {
 const TEST_TEXT_HEIGHT: i32 = 14;
 
 #[cfg(test)]
+std::thread_local! {
+    // Opt in to real measurement and count calls without affecting other tests.
+    pub(super) static HEIGHT_MEASUREMENTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 pub fn height(scale: f64, config: &swayward_config::Titlebar) -> f64 {
+    if let Some(calls) = HEIGHT_MEASUREMENTS.get() {
+        HEIGHT_MEASUREMENTS.set(Some(calls + 1));
+        return height_measured(scale, config);
+    }
     f64::from(TEST_TEXT_HEIGHT) / scale + config.vertical_padding * 2.
 }
 

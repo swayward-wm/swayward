@@ -2362,6 +2362,75 @@ proptest! {
 }
 
 #[test]
+fn floating_titlebar_height_is_cached_across_geometry_queries_and_refreshed_on_update() {
+    use swayward_config::layout::SwayBorderStyle;
+
+    use super::floating_tree::FloatingLayout;
+    use super::titlebar::{height, HEIGHT_MEASUREMENTS};
+
+    HEIGHT_MEASUREMENTS.set(Some(0));
+    let mut options = Options::default();
+    options.layout.default_border.style = SwayBorderStyle::Normal;
+    options.layout.border.off = false;
+    options.layout.border.width = 2.;
+    let base = Rc::new(options);
+    let mut font = (*base).clone();
+    font.layout.titlebar.font = "monospace 22".into();
+    let font = Rc::new(font);
+    let mut padding = (*font).clone();
+    padding.layout.titlebar.vertical_padding += 3.;
+    let padding = Rc::new(padding);
+
+    let area = Rectangle::from_size((800., 600.).into());
+    let clock = Clock::with_time(Duration::ZERO);
+    let tile = Tile::new(
+        TestWindow::new(TestWindowParams::new(1)),
+        area.size,
+        1.,
+        clock.clone(),
+        base.clone(),
+    );
+    let mut floating = FloatingLayout::new(area.size, area, area, None, 1., clock, base.clone());
+    floating.add_tile(tile, true);
+
+    let check = |floating: &FloatingLayout<TestWindow>, scale, options: &Options| {
+        let expected = height(scale, &options.layout.titlebar);
+        let calls = HEIGHT_MEASUREMENTS.get();
+        let (tile, layout) = floating.tiles_with_ipc_layouts().next().unwrap();
+        assert_eq!(
+            floating.ipc_decoration_rect(tile, &layout).unwrap().size.h,
+            expected
+        );
+        assert_eq!(
+            tile.tile_height_for_window_height(200.),
+            200. + expected + 2.
+        );
+        assert_eq!(
+            tile.floating_tile_size_for_window_size((100., 200.).into())
+                .h,
+            200. + expected + 2.
+        );
+        assert!(floating.window_under((-1., -1.).into()).is_none());
+        assert_eq!(
+            HEIGHT_MEASUREMENTS.get(),
+            calls,
+            "geometry queries remeasured the titlebar"
+        );
+    };
+
+    check(&floating, 1., &base);
+    for (scale, options) in [(1.5, &base), (2., &base), (2., &font), (2., &padding)] {
+        let calls = HEIGHT_MEASUREMENTS.get().unwrap();
+        floating.update_config(area.size, area, area, None, scale, options.clone());
+        // Even if the logical height rounds to the same value at two scales, both caches
+        // must refresh: the tile and its floating layer each use their own effective config.
+        assert_eq!(HEIGHT_MEASUREMENTS.get(), Some(calls + 2));
+        check(&floating, scale, options);
+    }
+    HEIGHT_MEASUREMENTS.set(None);
+}
+
+#[test]
 fn floating_a_floating_fullscreen_view_beside_a_new_tiled_view_keeps_floating_active_consistent() {
     // Proptest seed d17cdea7: a split floating view fullscreened, then a tiled
     // view mapped beside the tiling focus, then the focus floated.

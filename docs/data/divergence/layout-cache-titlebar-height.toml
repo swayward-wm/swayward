@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/layout/tile.rs", "src/layout/floating_tree.rs", "src/layout/titlebar.rs", "src/layout/tests.rs"]
+what = "cache the logical titlebar height on the tile and floating layer, refreshing it when output scale or titlebar options change."
+why = "Tile geometry and floating titlebar queries repeatedly measured the same glyphs through Cairo/Pango; workspace and output overrides make a single global height incorrect."
