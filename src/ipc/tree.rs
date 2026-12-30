@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use smithay::desktop::{Space, Window};
 use smithay::utils::{Logical, Rectangle};
@@ -44,6 +45,30 @@ const WORKSPACE_ID_BASE: i64 = 2 * ID_NAMESPACE_SIZE;
 const CONTAINER_ID_BASE: i64 = 3 * ID_NAMESPACE_SIZE;
 const WINDOW_ID_BASE: i64 = 4 * ID_NAMESPACE_SIZE;
 
+struct TreeMetadata<'a> {
+    marks: &'a WindowMarks,
+    container_marks: &'a ContainerMarks,
+    scratchpad: HashMap<&'a Window, usize>,
+}
+
+impl<'a> TreeMetadata<'a> {
+    fn new(
+        layout: &'a Layout<Mapped>,
+        marks: &'a WindowMarks,
+        container_marks: &'a ContainerMarks,
+    ) -> Self {
+        let mut scratchpad = HashMap::new();
+        for (position, window) in layout.scratchpad_order().iter().enumerate() {
+            scratchpad.entry(window).or_insert(position);
+        }
+        Self {
+            marks,
+            container_marks,
+            scratchpad,
+        }
+    }
+}
+
 pub fn describe_tree(
     layout: &Layout<Mapped>,
     global_space: &Space<Window>,
@@ -75,7 +100,8 @@ pub fn describe_tree_with_state(
         .reduce(|a, b| a.merge(b))
         .map(rect_from_rectangle)
         .unwrap_or_default();
-    let mut nodes = vec![scratch_output(layout, root_rect, marks, container_marks)];
+    let metadata = TreeMetadata::new(layout, marks, container_marks);
+    let mut nodes = vec![scratch_output(layout, root_rect, &metadata)];
     nodes.extend(outputs.iter().map(|monitor| {
         describe_output_node(
             layout,
@@ -83,8 +109,7 @@ pub fn describe_tree_with_state(
             monitor,
             output_state,
             root_rect,
-            marks,
-            container_marks,
+            &metadata,
         )
     }));
     let active_output = layout.active_monitor_ref().map(|monitor| monitor.output());
@@ -116,29 +141,24 @@ pub fn describe_tree_with_state(
     root
 }
 
-fn scratch_output(
-    layout: &Layout<Mapped>,
-    rect: Rect,
-    marks: &WindowMarks,
-    container_marks: &ContainerMarks,
-) -> Node {
+fn scratch_output(layout: &Layout<Mapped>, rect: Rect, metadata: &TreeMetadata<'_>) -> Node {
+    // The windows of hidden groups are included in the hidden window iterator.
+    let windows = layout
+        .scratchpad_windows()
+        .map(|mapped| (&mapped.window, mapped))
+        .collect::<HashMap<_, _>>();
     let mut floating_nodes = layout
         .scratchpad_trees()
         .filter_map(|(tree, sticky)| {
             let mut node = describe_tiling(
                 tree,
-                &|window| {
-                    layout
-                        .windows()
-                        .find(|(_, mapped)| mapped.window == *window)
-                        .map(|(_, mapped)| mapped)
-                },
+                &|window| windows.get(window).copied(),
                 Rect::default(),
-                marks,
+                metadata.marks,
                 // A hidden group keeps its marks, as sway's GET_TREE and
                 // GET_MARKS walk hidden scratchpad containers
                 // (`sway/sway/tree/root.c:250-257`).
-                container_marks,
+                metadata.container_marks,
             )?;
             node.node_type = NodeType::FloatingCon;
             node.floating = Some("user_on".into());
@@ -154,33 +174,29 @@ fn scratch_output(
             Some(node)
         })
         .collect::<Vec<_>>();
-    fn contains_id(node: &Node, id: i64) -> bool {
-        node.id == id
-            || node
-                .nodes
-                .iter()
-                .chain(&node.floating_nodes)
-                .any(|child| contains_id(child, id))
+    fn collect_ids(node: &Node, ids: &mut HashSet<i64>) {
+        ids.insert(node.id);
+        for child in node.nodes.iter().chain(&node.floating_nodes) {
+            collect_ids(child, ids);
+        }
     }
-    let tree_window_ids = layout
-        .scratchpad_windows()
-        .filter(|mapped| {
-            floating_nodes
-                .iter()
-                .any(|node| contains_id(node, window_id(mapped.id())))
-        })
-        .map(|mapped| mapped.id())
-        .collect::<Vec<_>>();
+    let mut tree_ids = HashSet::new();
+    for node in &floating_nodes {
+        collect_ids(node, &mut tree_ids);
+    }
+    let tile_metadata = layout
+        .scratchpad_tiles_with_borders()
+        .map(|(mapped, sticky, border)| (mapped.id(), (sticky, border)))
+        .collect::<HashMap<_, _>>();
     floating_nodes.extend(
         layout
             .scratchpad_windows()
-            .filter(|mapped| !tree_window_ids.contains(&mapped.id()))
+            .filter(|mapped| !tree_ids.contains(&window_id(mapped.id())))
             .map(|mapped| {
-                let (border, border_width) = layout
-                    .scratchpad_border_thickness(&mapped.window)
-                    .map_or((NodeBorder::Normal, 2), |border| {
-                        (ipc_border(border.0), i32::from(border.1))
-                    });
+                let (sticky, border, border_width) = tile_metadata.get(&mapped.id()).map_or(
+                    (false, NodeBorder::Normal, 2),
+                    |&(sticky, (style, width))| (sticky, ipc_border(style), i32::from(width)),
+                );
                 let mut node = describe_window(WindowNodeContext {
                     mapped,
                     rect: Rect::default(),
@@ -195,30 +211,36 @@ fn scratch_output(
                     node_type: NodeType::FloatingCon,
                     floating: "user_on",
                     parent: None,
-                    marks,
+                    marks: metadata.marks,
                     in_scratchpad: true,
                     visible: false,
                 });
-                node.sticky = layout
-                    .scratchpad_tiles()
-                    .find_map(|(window, sticky)| (window.id() == mapped.id()).then_some(sticky))
-                    .unwrap_or(false);
+                node.sticky = sticky;
                 node
             }),
     );
     // Sway lists hidden containers in `root->scratchpad` order, where a
     // container hidden last comes last (sway/ipc-json.c:476-482).
-    let order = layout
-        .scratchpad_order()
-        .iter()
-        .filter_map(|window| {
-            layout
-                .scratchpad_windows()
-                .find(|mapped| mapped.window == *window)
-                .map(|mapped| window_id(mapped.id()))
+    let order = windows
+        .values()
+        .filter_map(|mapped| {
+            Some((
+                window_id(mapped.id()),
+                *metadata.scratchpad.get(&mapped.window)?,
+            ))
         })
-        .collect::<Vec<_>>();
-    floating_nodes.sort_by_key(|node| order.iter().position(|id| contains_id(node, *id)));
+        .collect::<HashMap<_, _>>();
+    // A group's key is the earliest scratchpad entry below it. Unlisted
+    // roots still sort first, as with the previous Option position key.
+    fn first_position(node: &Node, order: &HashMap<i64, usize>) -> Option<usize> {
+        node.nodes
+            .iter()
+            .chain(&node.floating_nodes)
+            .filter_map(|child| first_position(child, order))
+            .chain(order.get(&node.id).copied())
+            .min()
+    }
+    floating_nodes.sort_by_cached_key(|node| first_position(node, &order));
     let focus = floating_nodes.iter().rev().map(|node| node.id).collect();
     let mut workspace = common_node(CommonNodeContext {
         id: SCRATCH_WORKSPACE_ID,

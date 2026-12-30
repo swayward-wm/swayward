@@ -578,17 +578,17 @@ impl<W: LayoutElement> Layout<W> {
             .map(|removed| (removed.tile.window(), removed.tile.is_sticky))
     }
 
-    /// A hidden scratchpad window's border style and stored thickness. Sway
-    /// reports the thickness as `current_border_width` even under `border
-    /// none` (`c->current.border_thickness`, sway/ipc-json.c:760-761).
-    pub fn scratchpad_border_thickness(
+    /// Hidden scratchpad windows with their sticky flag and border style and
+    /// stored thickness. Sway reports the thickness as `current_border_width`
+    /// even under `border none` (`c->current.border_thickness`,
+    /// sway/ipc-json.c:760-761).
+    pub(crate) fn scratchpad_tiles_with_borders(
         &self,
-        window: &W::Id,
-    ) -> Option<(swayward_ipc::command::BorderStyle, u16)> {
-        self.scratchpad
-            .hidden_tiles()
-            .find(|removed| removed.tile.window().id() == window)
-            .map(|removed| removed.tile.sway_border_thickness())
+    ) -> impl Iterator<Item = (&W, bool, (swayward_ipc::command::BorderStyle, u16))> {
+        self.scratchpad.hidden_tiles().map(|removed| {
+            let tile = &removed.tile;
+            (tile.window(), tile.is_sticky, tile.sway_border_thickness())
+        })
     }
 
     pub fn scratchpad_windows(&self) -> impl Iterator<Item = &W> {

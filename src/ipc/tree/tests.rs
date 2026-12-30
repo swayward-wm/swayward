@@ -97,6 +97,130 @@ fn id_namespaces_are_disjoint() {
     }
 }
 
+fn map_titled(f: &mut crate::tests::fixture::Fixture, title: &str) {
+    // These tests reuse the fixture's first client.
+    let client = f.state.clients[0].id;
+    let window = f.client(client).create_window();
+    window.set_title(title);
+    let surface = window.surface.clone();
+    window.commit();
+    f.roundtrip(client);
+    let window = f.client(client).window(&surface);
+    window.attach_new_buffer();
+    window.set_size(32, 32);
+    window.ack_last_and_commit();
+    f.double_roundtrip(client);
+}
+
+fn command(f: &mut crate::tests::fixture::Fixture, command: &str) {
+    let reply = crate::command::execute(f.niri_state(), command);
+    assert!(
+        reply.iter().all(|result| result.success),
+        "{command}: {reply:?}"
+    );
+}
+
+fn fixture_tree(f: &mut crate::tests::fixture::Fixture) -> Node {
+    let s = f.swayward();
+    describe_tree(
+        &s.layout,
+        &s.global_space,
+        &s.marks_by_window,
+        &s.marks_by_container,
+    )
+}
+
+#[test]
+fn large_tabbed_workspace_orders_floating_and_tiled_focus_by_recency() {
+    let mut f = crate::tests::fixture::Fixture::new();
+    f.add_output(1, (1920, 1080));
+    f.add_client();
+    command(&mut f, "layout tabbed");
+    for i in 0..64 {
+        map_titled(&mut f, &format!("pane-{i:02}"));
+    }
+    command(&mut f, "[title=^pane-07$] focus");
+    command(&mut f, "[title=^pane-23$] focus");
+    map_titled(&mut f, "floating");
+    command(&mut f, "floating enable");
+    command(&mut f, "[title=^pane-23$] focus");
+    command(&mut f, "[title=^floating$] focus");
+
+    let tree = fixture_tree(&mut f);
+    let workspace = &tree.nodes[1].nodes[0];
+    assert_eq!(workspace.layout, NodeLayout::Tabbed);
+    assert_eq!(workspace.nodes.len(), 64);
+    assert_eq!(workspace.floating_nodes.len(), 1);
+    let tiled_ids = workspace
+        .nodes
+        .iter()
+        .map(|node| node.id)
+        .collect::<Vec<_>>();
+    let floating = &workspace.floating_nodes[0];
+    let expected = [floating.id, tiled_ids[23], tiled_ids[7]]
+        .into_iter()
+        .chain(
+            (0..64)
+                .rev()
+                .filter(|i| ![7, 23].contains(i))
+                .map(|i| tiled_ids[i]),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(workspace.focus, expected);
+    assert!(floating.focused);
+    let visible_tabs = workspace
+        .nodes
+        .iter()
+        .filter(|node| matches!(&node.properties, NodeProperties::View(props) if props.visible))
+        .map(|node| node.name.as_deref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(visible_tabs, ["pane-23"]);
+}
+
+#[test]
+fn floating_group_keeps_its_children_and_place_in_scratchpad_order() {
+    let mut f = crate::tests::fixture::Fixture::new();
+    f.add_output(1, (1920, 1080));
+    f.add_client();
+    map_titled(&mut f, "hidden-old");
+    command(&mut f, "move scratchpad");
+    map_titled(&mut f, "group-a");
+    map_titled(&mut f, "group-b");
+    command(&mut f, "focus parent; layout tabbed; floating enable");
+    map_titled(&mut f, "single");
+    command(&mut f, "floating enable");
+    let shown = fixture_tree(&mut f);
+    let workspace = &shown.nodes[1].nodes[0];
+    let [group, single] = workspace.floating_nodes.as_slice() else {
+        panic!("expected a group below a single floating window");
+    };
+    assert_eq!(single.name.as_deref(), Some("single"));
+    let child_names = |group: &Node| {
+        group
+            .nodes
+            .iter()
+            .map(|node| node.name.clone().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(child_names(group), ["group-a", "group-b"]);
+    assert_eq!(workspace.focus, [single.id, group.id]);
+
+    command(&mut f, &format!("[con_id={}] move scratchpad", group.id));
+    map_titled(&mut f, "hidden-last");
+    command(&mut f, "move scratchpad");
+    let hidden = fixture_tree(&mut f);
+    let scratch = &hidden.nodes[0].nodes[0];
+    let [first, hidden_group, last] = scratch.floating_nodes.as_slice() else {
+        panic!("expected two singles around the hidden group");
+    };
+    assert_eq!(first.name.as_deref(), Some("hidden-old"));
+    assert_eq!(last.name.as_deref(), Some("hidden-last"));
+    assert_eq!(hidden_group.id, group.id);
+    assert_eq!(child_names(hidden_group), ["group-a", "group-b"]);
+    assert_eq!(hidden_group.focus, group.focus);
+    assert_eq!(scratch.focus, [last.id, group.id, first.id]);
+}
+
 #[test]
 fn fullscreen_descendants_keep_percentages() {
     let leaf = |id, percent, fullscreen_mode| {

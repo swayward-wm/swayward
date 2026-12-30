@@ -184,7 +184,10 @@ impl<W: LayoutElement> TilingTree<W> {
             .find(|(_, tile)| tile.window().id() == window)
     }
 
-    pub(super) fn leaf_tiles_in(&self, id: NodeId) -> impl Iterator<Item = (NodeId, &Tile<W>)> {
+    pub(in crate::layout) fn leaf_tiles_in(
+        &self,
+        id: NodeId,
+    ) -> impl Iterator<Item = (NodeId, &Tile<W>)> {
         self.leaf_tiles_in_order(id, None)
     }
 

@@ -148,25 +148,23 @@ fn describe_split_children<'a, I>(
     marks: &WindowMarks,
     container_marks: &ContainerMarks,
 ) -> (Vec<Node>, Vec<i64>) {
+    let mut child_ids = HashMap::with_capacity(children.len());
     let children = children
         .into_iter()
         .filter_map(|child| {
             let id = match &child {
                 IpcNode::Split { id, .. } | IpcNode::Leaf { id, .. } => *id,
             };
-            describe_tiling(child, find_window, workspace_rect, marks, container_marks)
-                .map(|node| (id, node))
-        })
-        .collect::<Vec<_>>();
-    let focus = focus
-        .iter()
-        .filter_map(|id| {
-            children
-                .iter()
-                .find_map(|(child_id, node)| (child_id == id).then_some(node.id))
+            let node = describe_tiling(child, find_window, workspace_rect, marks, container_marks)?;
+            child_ids.entry(id).or_insert(node.id);
+            Some(node)
         })
         .collect();
-    (children.into_iter().map(|(_, node)| node).collect(), focus)
+    let focus = focus
+        .iter()
+        .filter_map(|id| child_ids.get(id).copied())
+        .collect();
+    (children, focus)
 }
 
 /// One [`IpcNode::Leaf`], the view it holds and the boxes GET_TREE reports
