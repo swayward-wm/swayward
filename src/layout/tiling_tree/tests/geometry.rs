@@ -273,3 +273,194 @@ fn a_fractional_split_width_rounds_shares_like_sway() {
         "the first child takes the rounded-up half: {percents:?}"
     );
 }
+
+/// Strip visibility as `hide_invisible_strips` defines it, walking the owner's subtree for
+/// every entry: an entry is shown when the container that draws it (its strip's container, or
+/// the leaf itself) holds a visible leaf and, under fullscreen, lies in the fullscreen subtree.
+fn expected_strip_visibility(
+    t: &TilingTree<TestWindow>,
+    geometry: &crate::layout::tiling_tree::geometry::Geometry<usize>,
+) -> HashMap<NodeId, bool> {
+    fn holds_visible(t: &TilingTree<TestWindow>, id: NodeId, visible: &HashSet<NodeId>) -> bool {
+        match &t.nodes[&id].value {
+            TreeNode::Leaf { .. } => visible.contains(&id),
+            TreeNode::Split { children, .. } => children
+                .iter()
+                .any(|child| holds_visible(t, *child, visible)),
+        }
+    }
+    let fullscreen = t.fullscreen_node();
+    geometry
+        .titlebars
+        .keys()
+        .map(|&id| {
+            let parent = t.nodes[&id].parent;
+            let in_strip = parent.is_some_and(|parent| {
+                matches!(
+                    t.nodes[&parent].value,
+                    TreeNode::Split {
+                        layout: Layout::Tabbed | Layout::Stacked,
+                        ..
+                    }
+                )
+            });
+            let owner = if in_strip { parent.unwrap() } else { id };
+            let in_fullscreen = fullscreen.is_none_or(|root| {
+                std::iter::successors(Some(owner), |id| t.nodes[id].parent).any(|id| id == root)
+            });
+            let shown = in_fullscreen && holds_visible(t, owner, &geometry.visible_leaves);
+            (id, shown)
+        })
+        .collect()
+}
+
+/// Checks the pass against `expected_strip_visibility` with each leaf focused in turn, with
+/// every titlebar entry kept whatever its visibility.
+fn assert_strip_visibility_for_every_focus(t: &mut TilingTree<TestWindow>, label: &str) {
+    let leaves: Vec<_> = t
+        .nodes
+        .iter()
+        .filter(|(_, node)| matches!(node.value, TreeNode::Leaf { .. }))
+        .map(|(id, _)| *id)
+        .collect();
+    let entries = t.compute_geometry().titlebars.len();
+    for leaf in leaves {
+        t.set_focus(leaf);
+        let geometry = t.compute_geometry();
+        assert_eq!(
+            geometry.titlebars.len(),
+            entries,
+            "{label}: entries stay for GET_TREE"
+        );
+        let expected = expected_strip_visibility(t, &geometry);
+        let actual: HashMap<_, _> = geometry
+            .titlebars
+            .iter()
+            .map(|(id, bar)| (*id, bar.visible))
+            .collect();
+        assert_eq!(actual, expected, "{label}, focus {leaf:?}");
+    }
+}
+
+fn tabs(t: &mut TilingTree<TestWindow>, count: usize, first_window: usize) -> Vec<NodeId> {
+    (0..count)
+        .map(|i| t.add_tile(tile(first_window + i, t.view_size()), InsertTarget::Focused))
+        .collect()
+}
+
+#[test]
+fn flat_strip_keeps_every_tab_title_whichever_tab_is_active() {
+    for layout in [Layout::Tabbed, Layout::Stacked] {
+        let mut t = tree((1200., 800.), 0.);
+        let ids = tabs(&mut t, 12, 1);
+        t.set_layout(t.root, layout);
+        for active in [ids[0], *ids.last().unwrap()] {
+            t.set_focus(active);
+            let geometry = t.compute_geometry();
+            assert_eq!(geometry.titlebars.len(), ids.len(), "{layout:?}");
+            assert!(
+                ids.iter().all(|id| geometry.titlebars[id].visible),
+                "{layout:?}: inactive tabs keep their titles in the shown strip"
+            );
+        }
+        assert_strip_visibility_for_every_focus(&mut t, &format!("flat {layout:?}"));
+    }
+}
+
+#[test]
+fn strips_in_inactive_nested_branches_stay_hidden() {
+    for (outer, inner) in [
+        (Layout::Tabbed, Layout::Tabbed),
+        (Layout::Tabbed, Layout::Stacked),
+        (Layout::Stacked, Layout::Tabbed),
+        (Layout::SplitH, Layout::Stacked),
+    ] {
+        let mut t = tree((1200., 800.), 0.);
+        let heads = tabs(&mut t, 4, 1);
+        t.set_layout(t.root, outer);
+        let mut groups = Vec::new();
+        for (g, head) in heads.iter().copied().enumerate() {
+            t.set_focus(head);
+            let container = t.wrap_node(head, inner);
+            t.set_focus(head);
+            let mut members = vec![head];
+            members.extend(tabs(&mut t, 4, 100 * (g + 1)));
+            groups.push((container, members));
+        }
+
+        let (_, active_members) = &groups[3];
+        t.set_focus(*active_members.last().unwrap());
+        let geometry = t.compute_geometry();
+        let outer_strip = outer != Layout::SplitH;
+        let outer_entries = if outer_strip { 4 } else { 0 };
+        assert_eq!(
+            geometry.titlebars.len(),
+            outer_entries + 4 * 5,
+            "{outer:?}/{inner:?}"
+        );
+        for (container, members) in &groups {
+            if outer_strip {
+                assert!(geometry.titlebars[container].visible, "outer strip shown");
+            }
+            let shown = *container == groups[3].0 || !outer_strip;
+            for member in members {
+                assert_eq!(
+                    geometry.titlebars[member].visible, shown,
+                    "{outer:?}/{inner:?}: inner strip shown only with its branch"
+                );
+            }
+        }
+        assert_strip_visibility_for_every_focus(&mut t, &format!("{outer:?}/{inner:?}"));
+    }
+}
+
+#[test]
+fn fullscreen_strip_visibility_matches_the_owner_walk() {
+    // A fullscreen leaf inside nested strips: every strip is outside it.
+    let mut t = tree((1200., 800.), 0.);
+    let heads = tabs(&mut t, 3, 1);
+    t.set_layout(t.root, Layout::Tabbed);
+    t.set_focus(heads[1]);
+    t.wrap_node(heads[1], Layout::Stacked);
+    t.set_focus(heads[1]);
+    let inner = tabs(&mut t, 3, 10);
+    assert!(t.set_node_fullscreen(inner[1], Some(FullscreenMode::Workspace)));
+    let geometry = t.compute_geometry();
+    assert!(!geometry.titlebars.is_empty());
+    assert!(geometry.titlebars.values().all(|bar| !bar.visible));
+    assert_eq!(
+        expected_strip_visibility(&t, &geometry),
+        geometry
+            .titlebars
+            .iter()
+            .map(|(id, bar)| (*id, bar.visible))
+            .collect()
+    );
+
+    // A fullscreen tabbed container keeps its own strip, including the owner at its root, and
+    // hides the strips of the containers around it.
+    let mut t = tree((1200., 800.), 0.);
+    let heads = tabs(&mut t, 2, 1);
+    t.set_layout(t.root, Layout::Tabbed);
+    t.set_focus(heads[1]);
+    let container = t.wrap_node(heads[1], Layout::Tabbed);
+    t.set_focus(heads[1]);
+    let members = tabs(&mut t, 3, 10);
+    t.set_focus(members[0]);
+    assert!(t.set_node_fullscreen(container, Some(FullscreenMode::Workspace)));
+    let geometry = t.compute_geometry();
+    assert!(!geometry.titlebars[&heads[0]].visible);
+    // The fullscreen container's own entry is dropped by the fullscreen pass.
+    assert!(!geometry.titlebars.contains_key(&container));
+    for member in members.iter().chain([&heads[1]]) {
+        assert!(geometry.titlebars[member].visible);
+    }
+    assert_eq!(
+        expected_strip_visibility(&t, &geometry),
+        geometry
+            .titlebars
+            .iter()
+            .map(|(id, bar)| (*id, bar.visible))
+            .collect()
+    );
+}
