@@ -342,21 +342,37 @@ impl<I> IpcNode<I> {
         }
     }
 
-    pub fn nodes(&self) -> Vec<(NodeId, IpcNodeKind)> {
-        fn collect<I>(node: &IpcNode<I>, nodes: &mut Vec<(NodeId, IpcNodeKind)>) {
-            match node {
-                IpcNode::Split { id, children, .. } => {
-                    nodes.push((*id, IpcNodeKind::Split));
-                    for child in children {
-                        collect(child, nodes);
+    /// Visit nodes in preorder, with a window for each leaf and `None` for splits.
+    pub fn nodes_with_windows(&self) -> impl Iterator<Item = (NodeId, Option<&I>)> {
+        let mut stack = vec![std::slice::from_ref(self).iter()];
+        std::iter::from_fn(move || {
+            while let Some(siblings) = stack.last_mut() {
+                match siblings.next() {
+                    Some(Self::Split { id, children, .. }) => {
+                        stack.push(children.iter());
+                        return Some((*id, None));
+                    }
+                    Some(Self::Leaf { id, window, .. }) => return Some((*id, Some(window))),
+                    None => {
+                        stack.pop();
                     }
                 }
-                IpcNode::Leaf { id, .. } => nodes.push((*id, IpcNodeKind::Leaf)),
             }
-        }
-        let mut nodes = Vec::new();
-        collect(self, &mut nodes);
-        nodes
+            None
+        })
+    }
+
+    pub fn nodes(&self) -> Vec<(NodeId, IpcNodeKind)> {
+        self.nodes_with_windows()
+            .map(|(id, window)| {
+                let kind = if window.is_some() {
+                    IpcNodeKind::Leaf
+                } else {
+                    IpcNodeKind::Split
+                };
+                (id, kind)
+            })
+            .collect()
     }
 }
 
