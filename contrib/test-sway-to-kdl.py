@@ -4290,6 +4290,101 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(nodes[0].raw, ("<commands> {", "a", "}"))
 
 
+class VariableExpansionTests(unittest.TestCase):
+    """Frontend variable expansion, called directly; no goldens."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.s2k = load_script()
+
+    def test_dollar_escapes_take_precedence_over_variable_names(self):
+        frontend = self.s2k.Frontend()
+        frontend.define("$var", "value")
+        frontend.define("$$var", "shadowed")
+        for source, expected in [
+            ("$$var", r"\$var"),
+            (r"\$var", r"\$var"),
+            (r"\\$var", r"\\$var"),
+            ("$$$var", r"\$value"),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(frontend.expand(source), expected)
+
+    def test_longer_names_win_and_regex_metacharacters_are_literal(self):
+        frontend = self.s2k.Frontend()
+        frontend.define("$a", "short")
+        frontend.define("$ab", "long")
+        frontend.define("$a.b[1]", "literal")
+        self.assertEqual(
+            frontend.expand("$ab $a $a.b[1] $axb1"), "long short literal shortxb1"
+        )
+
+    def test_replacement_is_literal_and_is_not_expanded_again(self):
+        frontend = self.s2k.Frontend()
+        frontend.define("$a", "expanded")
+        frontend.define("$value", r"\$a \1")
+        self.assertEqual(frontend.expand("$value"), r"$a \1")
+
+    def test_definition_expands_before_storing_then_updates_later_expansions(self):
+        frontend = self.s2k.Frontend()
+        frontend.define("$a", "first")
+        self.assertEqual(frontend.expand("$a"), "first")
+        frontend.define("$a", "$a-x")
+        self.assertEqual(frontend.expand("$a"), "first-x")
+        frontend.define("$ab", "$a-y")
+        self.assertEqual(frontend.expand("$ab $a"), "first-x-y first-x")
+
+
+class BindingClashTests(unittest.TestCase):
+    """Bind diagnostics and rendering, called through Translator; no goldens."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.s2k = load_script()
+
+    def translate(self, source):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config"
+            path.write_text(source)
+            translator = self.s2k.Translator()
+            translator.parse(path)
+            self.assertIsNone(translator.failure)
+            return path, self.s2k.render(translator.doc)
+
+    def test_clash_names_the_latest_binding_even_after_an_unchanged_replacement(self):
+        path, rendered = self.translate(
+            "bindsym BTN_SIDE nop first\n"
+            "bindsym button8 nop latest\n"
+            "bindsym button8 nop latest\n"
+            "bindsym BTN_BACK nop clash\n"
+        )
+        self.assertIn(
+            f"{path}:4: sway keeps this apart from the binding at {path}:3 "
+            "(`nop latest`), but both translate to MouseBack,",
+            rendered,
+        )
+
+    def test_clashes_are_local_to_each_mode_block_including_reopened_modes(self):
+        path, rendered = self.translate(
+            "bindsym BTN_SIDE nop top\n"
+            'mode "m" {\n'
+            "    bindsym BTN_BACK nop first\n"
+            "}\n"
+            'mode "m" {\n'
+            "    bindsym BTN_SIDE nop reopened\n"
+            "    bindsym BTN_BACK nop clash\n"
+            "}\n"
+        )
+        for command in ("nop top", "nop first", "nop reopened"):
+            self.assertIn(f'MouseBack {{ command "{command}"; }}', rendered)
+        self.assertEqual(rendered.count("sway keeps this apart"), 1)
+        self.assertIn(
+            f"{path}:7: sway keeps this apart from the binding at {path}:6 "
+            "(`nop reopened`), but both translate to MouseBack,",
+            rendered,
+        )
+
+
 class UnreadableConfigTests(unittest.TestCase):
     """A config that cannot be read: no output and a failing status."""
 
