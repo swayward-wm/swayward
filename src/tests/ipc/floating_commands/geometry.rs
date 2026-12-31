@@ -9,14 +9,7 @@ fn floating_grow_edges_change_origin_and_size_like_sway() {
     let mut f = Fixture::with_config(config);
     f.add_output_at(1, (1280, 800), Some((100, 50)));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    let surface = windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
     assert!(crate::command::execute(f.niri_state(), "resize set 400 px 300 px")[0].success);
     let requested = f
@@ -34,18 +27,7 @@ fn floating_grow_edges_change_origin_and_size_like_sway() {
     window.ack_last_and_commit();
     f.double_roundtrip(client);
 
-    let rect = |f: &mut Fixture| {
-        f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
-        find_json_node(&tree, "floating_con", false).unwrap()["rect"].clone()
-    };
+    let rect = |f: &mut Fixture| floating_con_json(f)["rect"].clone();
 
     for (direction, delta) in [
         ("left", (-10, 0, 10, 0)),
@@ -160,14 +142,7 @@ fn move_command_rejects_fullscreen_floating_windows() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
     assert!(crate::command::execute(f.niri_state(), "fullscreen enable")[0].success);
 
@@ -189,14 +164,7 @@ fn directional_move_of_a_fullscreen_floating_group_is_refused() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for _ in 0..2 {
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
     }
     for command in ["focus parent", "floating toggle", "fullscreen toggle"] {
         let reply = crate::command::execute(f.niri_state(), command);
@@ -215,25 +183,11 @@ fn move_command_uses_sway_floating_pixel_distances() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
 
     let rect = |f: &mut Fixture| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
+        let tree = bare_tree_json(f);
         find_json_node(&tree, "floating_con", false).unwrap()["rect"].clone()
     };
     let before = rect(&mut f);
@@ -252,25 +206,11 @@ fn move_position_uses_workspace_coordinates_and_rejects_absolute_ppt() {
     let mut f = Fixture::new();
     f.add_output(1, (1000, 800));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
 
     let rect = |f: &mut Fixture| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
+        let tree = bare_tree_json(f);
         find_json_node(&tree, "floating_con", false).unwrap()["rect"].clone()
     };
 
@@ -303,27 +243,13 @@ fn resize_set_after_floating_enable_in_one_command_uses_pixels() {
     let mut f = Fixture::new();
     f.add_output(1, (1000, 800));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let outcome = crate::command::execute(f.niri_state(), "floating enable, resize set width 500");
     assert!(outcome.iter().all(|reply| reply.success), "{outcome:?}");
 
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+    let tree = bare_tree_json(&mut f);
     let floating = find_json_node(&tree, "floating_con", false).unwrap();
     assert_eq!(floating["rect"]["width"], 500, "{floating}");
 }
@@ -345,28 +271,10 @@ fn ppt_only_resize_of_a_floating_window_is_refused_after(float: &str) {
     let mut f = Fixture::new();
     f.add_output(1, (1000, 800));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), float)[0].success);
 
-    let rect = |f: &mut Fixture| {
-        f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
-        find_json_node(&tree, "floating_con", false).unwrap()["rect"].clone()
-    };
+    let rect = |f: &mut Fixture| floating_con_json(f)["rect"].clone();
     let before = rect(&mut f);
 
     for command in [
@@ -435,14 +343,7 @@ fn move_absolute_position_is_verbatim_under_a_bar_and_gaps() {
     // A top bar, so the workspace origin is not the output origin.
     map_top_bar(&mut f, client, None, 20);
 
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
 
     // find_json_node would return the hidden __i3 scratch workspace, whose
@@ -457,14 +358,7 @@ fn move_absolute_position_is_verbatim_under_a_bar_and_gaps() {
     }
 
     let node = |f: &mut Fixture, kind: &str| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
+        let tree = bare_tree_json(f);
         visible(&tree, kind).unwrap()["rect"].clone()
     };
 
@@ -551,25 +445,11 @@ fn move_position_centers_on_root_and_pointer() {
     let mut f = Fixture::new();
     f.add_output_at(1, (1000, 800), Some((100, 50)));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
 
     let rect = |f: &mut Fixture| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
+        let tree = bare_tree_json(f);
         find_json_node(&tree, "floating_con", false).unwrap()["rect"].clone()
     };
 
@@ -620,15 +500,7 @@ fn move_position_targets_floating_windows_by_criteria() {
     f.add_output(1, (1000, 800));
     let client = f.add_client();
     for app_id in ["first", "second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
         assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
     }
 
@@ -640,14 +512,7 @@ fn move_position_targets_floating_windows_by_criteria() {
         .success
     );
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+    let tree = bare_tree_json(&mut f);
     fn find_first(value: &Value) -> Option<&Value> {
         if value["app_id"] == "first" {
             return Some(value);
@@ -666,15 +531,7 @@ fn floating_ipc_rect_uses_final_position_during_animation() {
     let (mut f, _) = ipc_fixture();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("animated".into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "animated");
     f.swayward().layout.toggle_window_floating(None);
     f.swayward().layout.move_floating_window(
         None,
@@ -699,15 +556,15 @@ fn floating_input_region_holes_click_through_but_decorations_activate() {
     let client = f.add_client();
     let mut surfaces = Vec::new();
     for app_id in ["bottom", "top"] {
-        let window = f.client(client).create_ssd_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        let surface = windows::map_window(
+            &mut f,
+            client,
+            windows::WindowSpec {
+                app_id: Some(app_id),
+                server_decorations: true,
+                ..Default::default()
+            },
+        );
         assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
         assert!(
             crate::command::execute(f.niri_state(), "resize set width 200 height 100")[0].success
@@ -831,16 +688,15 @@ fn floating_stacking_and_focus_match_sway_before_and_after_raise() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for title in ["fixture-tiled", "fixture-1", "fixture-2", "fixture-3"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(title.into());
-        window.set_title(title);
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(
+            &mut f,
+            client,
+            windows::WindowSpec {
+                app_id: Some(title),
+                title: Some(title),
+                ..Default::default()
+            },
+        );
         if title != "fixture-tiled" {
             assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
         }
@@ -994,14 +850,7 @@ fn split_before_the_floating_commit_keeps_the_floating_box() {
     assert!(crate::command::execute(f.niri_state(), "splith")[0].success);
 
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+    let tree = bare_tree_json(&mut f);
     let split = find_json_node(&tree, "floating_con", false).unwrap();
     let child = &split["nodes"][0];
     let titlebar = child["deco_rect"]["height"].as_i64().unwrap();
@@ -1030,27 +879,13 @@ fn split_toggle_wraps_a_floating_view_against_the_workspace_layout() {
         let mut f = Fixture::new();
         f.add_output(1, output);
         let client = f.add_client();
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
         assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
         f.niri_state().ipc_refresh_layout();
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
 
         f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
+        let tree = bare_tree_json(&mut f);
         let split = find_json_node(&tree, "floating_con", false).unwrap();
         assert_eq!(
             split["layout"], expected,
@@ -1092,34 +927,16 @@ fn floating_border_change_keeps_the_content_box() {
     window.ack_last_and_commit();
     f.double_roundtrip(client);
 
-    let floating = |f: &mut Fixture| {
-        f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
-        find_json_node(&tree, "floating_con", false)
-            .unwrap()
-            .clone()
-    };
-    let before = floating(&mut f);
-    let content = |node: &Value| {
-        (
-            node["rect"]["x"].as_i64().unwrap() + node["window_rect"]["x"].as_i64().unwrap(),
-            node["rect"]["y"].as_i64().unwrap()
-                + node["deco_rect"]["height"].as_i64().unwrap()
-                + node["window_rect"]["y"].as_i64().unwrap(),
-        )
-    };
-    let (content_x, content_y) = content(&before);
+    let before = floating_con_json(&mut f);
+    let (content_x, content_y) = content_origin(&before);
 
     assert!(crate::command::execute(f.niri_state(), "border pixel 3")[0].success);
-    let after = floating(&mut f);
-    assert_eq!(content(&after), (content_x, content_y), "{before}\n{after}");
+    let after = floating_con_json(&mut f);
+    assert_eq!(
+        content_origin(&after),
+        (content_x, content_y),
+        "{before}\n{after}"
+    );
     assert_eq!(
         after["rect"],
         serde_json::json!({"x": content_x - 3, "y": content_y - 3, "width": 702, "height": 497}),
@@ -1127,7 +944,7 @@ fn floating_border_change_keeps_the_content_box() {
     );
 
     assert!(crate::command::execute(f.niri_state(), "split v")[0].success);
-    let split = floating(&mut f);
+    let split = floating_con_json(&mut f);
     assert_eq!(split["rect"], after["rect"], "{split}");
     assert_eq!(split["nodes"][0]["rect"], after["rect"], "{split}");
 }
@@ -1164,37 +981,19 @@ fn floating_csd_split_wraps_the_content_box() {
     window.ack_last_and_commit();
     f.double_roundtrip(client);
 
-    let floating = |f: &mut Fixture| {
-        f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
-        find_json_node(&tree, "floating_con", false)
-            .unwrap()
-            .clone()
-    };
-    let before = floating(&mut f);
-    let content_x =
-        before["rect"]["x"].as_i64().unwrap() + before["window_rect"]["x"].as_i64().unwrap();
-    let content_y = before["rect"]["y"].as_i64().unwrap()
-        + before["deco_rect"]["height"].as_i64().unwrap()
-        + before["window_rect"]["y"].as_i64().unwrap();
+    let before = floating_con_json(&mut f);
+    let (content_x, content_y) = content_origin(&before);
 
     assert!(crate::command::execute(f.niri_state(), "border csd")[0].success);
     f.double_roundtrip(client);
-    let csd = floating(&mut f);
+    let csd = floating_con_json(&mut f);
     let content = serde_json::json!({"x": content_x, "y": content_y, "width": 696, "height": 491});
     assert_eq!(csd["border"], "csd", "{csd}");
     assert_eq!(csd["rect"], content, "{before}\n{csd}");
 
     assert!(crate::command::execute(f.niri_state(), "split v")[0].success);
     f.double_roundtrip(client);
-    let split = floating(&mut f);
+    let split = floating_con_json(&mut f);
     assert_eq!(split["layout"], "splitv", "{split}");
     assert_eq!(split["rect"], content, "{split}");
     let child = &split["nodes"][0];
@@ -1220,14 +1019,7 @@ fn output_rescale_keeps_floating_position_and_client_size() {
     let (mut f, _) = ipc_fixture();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    let surface = windows::map_window(&mut f, client, windows::WindowSpec::default());
     for command in [
         "floating enable",
         "resize set 700 px 500 px",
@@ -1590,21 +1382,7 @@ fn floating_resize_set_keeps_the_centre_and_split_wraps_it() {
     window.ack_last_and_commit();
     f.double_roundtrip(client);
 
-    let floating = |f: &mut Fixture| {
-        f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
-        find_json_node(&tree, "floating_con", false)
-            .unwrap()
-            .clone()
-    };
-    let before = floating(&mut f);
+    let before = floating_con_json(&mut f);
     let int = |node: &Value, key: &str| node["rect"][key].as_i64().unwrap();
     let (x, y, w, h) = (
         int(&before, "x"),
@@ -1625,7 +1403,7 @@ fn floating_resize_set_keeps_the_centre_and_split_wraps_it() {
         "width": 381,
         "height": 563,
     });
-    let split = floating(&mut f);
+    let split = floating_con_json(&mut f);
     assert_eq!(split["layout"], "splitv", "{split}");
     assert_eq!(split["rect"], expected, "{before}\n{split}");
     let child = &split["nodes"][0];
@@ -1647,26 +1425,12 @@ fn floating_move_to_another_output_rehomes_like_sway() {
     f.add_named_output_at("right-head".into(), (1280, 720), Some((1280, 0)));
     f.niri_focus_output(2);
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
 
     let home = |f: &mut Fixture| {
         f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
+        let tree = bare_tree_json(f);
         let outputs = tree["nodes"].as_array().unwrap();
         let (output, rect) = outputs
             .iter()
@@ -1714,14 +1478,7 @@ fn fullscreen_floater_move_absolute_position_crosses_output_like_sway() {
     f.add_named_output_at("right-head".into(), (1280, 720), Some((1280, 0)));
     f.niri_focus_output(2);
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "fullscreen toggle")[0].success);
     assert!(crate::command::execute(f.niri_state(), "floating toggle")[0].success);
     assert!(crate::command::execute(f.niri_state(), "move position 10 px 20 px")[0].success);
@@ -1859,14 +1616,7 @@ fn ppt_only_resize_of_a_fullscreen_floating_window_is_refused() {
     let mut f = Fixture::new();
     f.add_output(1, (1000, 800));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     for command in ["fullscreen toggle", "floating toggle"] {
         assert!(
             crate::command::execute(f.niri_state(), command)[0].success,
@@ -1928,16 +1678,20 @@ fn assert_rect_near(rect: &Value, (x, y, w, h): (i64, i64, i64, i64), context: &
     );
 }
 
+/// The top-left corner of a node's content box: its rect origin shifted by the
+/// titlebar and the window rect inset.
+fn content_origin(node: &Value) -> (i64, i64) {
+    (
+        node["rect"]["x"].as_i64().unwrap() + node["window_rect"]["x"].as_i64().unwrap(),
+        node["rect"]["y"].as_i64().unwrap()
+            + node["deco_rect"]["height"].as_i64().unwrap()
+            + node["window_rect"]["y"].as_i64().unwrap(),
+    )
+}
+
 fn floating_con_json(f: &mut Fixture) -> Value {
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+    let tree = bare_tree_json(f);
     find_json_node(&tree, "floating_con", false)
         .unwrap()
         .clone()
@@ -2078,14 +1832,7 @@ fn px_grow_of_fullscreen_floater_cannot_resize_further(float: &str) {
     let mut f = Fixture::new();
     f.add_output(1, (1000, 800));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     for command in [float, "fullscreen toggle"] {
         for reply in crate::command::execute(f.niri_state(), command) {
             assert!(reply.success, "{command}: {reply:?}");
@@ -2223,14 +1970,7 @@ fn px_shrink_of_a_fullscreen_floating_container_moves_its_children() {
     let mut f = Fixture::new();
     f.add_output(1, (1000, 800));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     for command in [
         "focus parent; floating toggle",
         "fullscreen toggle",
@@ -2288,14 +2028,7 @@ fn px_shrink_of_a_fullscreen_floating_view_succeeds() {
     let mut f = Fixture::new();
     f.add_output(1, (1000, 800));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     for command in ["floating toggle", "fullscreen toggle"] {
         for reply in crate::command::execute(f.niri_state(), command) {
             assert!(reply.success, "{command}: {reply:?}");
@@ -2323,14 +2056,7 @@ fn px_grow_of_a_fullscreen_floater_succeeds_beside_a_second_output() {
         f.add_output(1, (1000, 800));
         f.add_output(2, (1000, 800));
         let client = f.add_client();
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
         for command in [float, "fullscreen toggle", "resize grow left 20 px"] {
             for reply in crate::command::execute(f.niri_state(), command) {
                 assert!(reply.success, "{float}: {command}: {reply:?}");

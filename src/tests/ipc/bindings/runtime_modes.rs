@@ -11,10 +11,7 @@ fn runtime_bindsym_fires_unbinds_and_is_discarded_by_reload() {
         "bindsym Mod4+a workspace runtime-bound",
     );
     assert!(added[0].success, "{added:?}");
-    key_event(&mut fixture, 133, true);
-    key_event(&mut fixture, 38, true);
-    key_event(&mut fixture, 38, false);
-    key_event(&mut fixture, 133, false);
+    press_mod_a(&mut fixture);
     assert_eq!(
         active_workspace_name(&mut fixture).as_deref(),
         Some("runtime-bound")
@@ -23,10 +20,7 @@ fn runtime_bindsym_fires_unbinds_and_is_discarded_by_reload() {
     assert!(crate::command::execute(fixture.niri_state(), "workspace unbound-check")[0].success);
     let removed = crate::command::execute(fixture.niri_state(), "unbindsym Mod4+a");
     assert!(removed[0].success, "{removed:?}");
-    key_event(&mut fixture, 133, true);
-    key_event(&mut fixture, 38, true);
-    key_event(&mut fixture, 38, false);
-    key_event(&mut fixture, 133, false);
+    press_mod_a(&mut fixture);
     assert_eq!(
         active_workspace_name(&mut fixture).as_deref(),
         Some("unbound-check")
@@ -43,10 +37,7 @@ fn runtime_bindsym_fires_unbinds_and_is_discarded_by_reload() {
         .niri_state()
         .reload_config(Ok(swayward_config::Config::default()));
     assert!(crate::command::execute(fixture.niri_state(), "workspace reload-check")[0].success);
-    key_event(&mut fixture, 133, true);
-    key_event(&mut fixture, 38, true);
-    key_event(&mut fixture, 38, false);
-    key_event(&mut fixture, 133, false);
+    press_mod_a(&mut fixture);
     assert_eq!(
         active_workspace_name(&mut fixture).as_deref(),
         Some("reload-check")
@@ -157,10 +148,7 @@ fn runtime_bindsym_duplicate_overwrites_the_old_command() {
         )[0]
         .success
     );
-    key_event(&mut fixture, 133, true);
-    key_event(&mut fixture, 38, true);
-    key_event(&mut fixture, 38, false);
-    key_event(&mut fixture, 133, false);
+    press_mod_a(&mut fixture);
 
     assert_eq!(
         active_workspace_name(&mut fixture).as_deref(),
@@ -281,10 +269,7 @@ mode "resize" {
             .success
     );
 
-    key_event(&mut fixture, 133, true);
-    key_event(&mut fixture, 38, true);
-    key_event(&mut fixture, 38, false);
-    key_event(&mut fixture, 133, false);
+    press_mod_a(&mut fixture);
     assert_eq!(
         active_workspace_name(&mut fixture).as_deref(),
         Some("resize-mode")
@@ -292,10 +277,7 @@ mode "resize" {
 
     // The default table was not overwritten.
     assert!(crate::command::execute(fixture.niri_state(), "mode default")[0].success);
-    key_event(&mut fixture, 133, true);
-    key_event(&mut fixture, 38, true);
-    key_event(&mut fixture, 38, false);
-    key_event(&mut fixture, 133, false);
+    press_mod_a(&mut fixture);
     assert_eq!(
         active_workspace_name(&mut fixture).as_deref(),
         Some("default-mode")
@@ -314,10 +296,7 @@ fn runtime_bindsym_captures_the_current_variable_value() {
     );
     assert!(crate::command::execute(fixture.niri_state(), "set $dest later")[0].success);
 
-    key_event(&mut fixture, 133, true);
-    key_event(&mut fixture, 38, true);
-    key_event(&mut fixture, 38, false);
-    key_event(&mut fixture, 133, false);
+    press_mod_a(&mut fixture);
     assert_eq!(
         active_workspace_name(&mut fixture).as_deref(),
         Some("captured")
@@ -339,10 +318,7 @@ fn a_binding_may_rebind_and_unbind_itself_while_dispatching() {
     fixture.add_output(1, (1280, 720));
 
     // Mod4+a adds Mod4+b from inside its own dispatch.
-    key_event(&mut fixture, 133, true);
-    key_event(&mut fixture, 38, true);
-    key_event(&mut fixture, 38, false);
-    key_event(&mut fixture, 133, false);
+    press_mod_a(&mut fixture);
     key_event(&mut fixture, 133, true);
     key_event(&mut fixture, 56, true);
     key_event(&mut fixture, 56, false);
@@ -574,10 +550,7 @@ fn unqualified_binding_dispatches_while_numlock_is_active() {
 
     key_event(&mut fixture, 77, true);
     key_event(&mut fixture, 77, false);
-    key_event(&mut fixture, 133, true);
-    key_event(&mut fixture, 38, true);
-    key_event(&mut fixture, 38, false);
-    key_event(&mut fixture, 133, false);
+    press_mod_a(&mut fixture);
 
     assert!(fixture
         .swayward()

@@ -40,3 +40,36 @@ fn windows_on_workspaces(fixture: &mut Fixture, plan: &[(&str, &str)]) {
         fixture.double_roundtrip(client);
     }
 }
+
+/// The IPC tree as JSON with no marks and without refreshing the layout, for
+/// tests that only read geometry or structure.
+fn bare_tree_json(f: &mut Fixture) -> Value {
+    let swayward = f.swayward();
+    serde_json::to_value(describe_tree(
+        &swayward.layout,
+        &swayward.global_space,
+        &Default::default(),
+        &Default::default(),
+    ))
+    .unwrap()
+}
+
+/// The workspace node holding a view with `app_id`, searched output by output.
+fn workspace_with_app_id<'a>(tree: &'a Value, app_id: &str) -> Option<&'a Value> {
+    tree["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|output| output["nodes"].as_array().unwrap())
+        .find(|workspace| find_json_node_with_app_id(workspace, app_id).is_some())
+}
+
+/// The workspace node named `name`, searched output by output.
+fn workspace_named<'a>(tree: &'a Value, name: &str) -> Option<&'a Value> {
+    tree["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|output| output["nodes"].as_array().unwrap())
+        .find(|workspace| workspace["name"] == name)
+}

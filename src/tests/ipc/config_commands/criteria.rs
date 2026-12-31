@@ -132,14 +132,7 @@ fn focus_floating_succeeds_when_a_floating_window_exists() {
     fixture.add_output(1, (1920, 1080));
     let client = fixture.add_client();
     for _ in 0..2 {
-        let window = fixture.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
+        windows::map_window(&mut fixture, client, windows::WindowSpec::default());
     }
     assert!(crate::command::execute(fixture.niri_state(), "floating enable")[0].success);
     assert!(crate::command::execute(fixture.niri_state(), "focus tiling")[0].success);
@@ -177,14 +170,7 @@ fn workspace_root_cannot_be_marked() {
     fixture.add_output(1, (1920, 1080));
     let client = fixture.add_client();
     for _ in 0..2 {
-        let window = fixture.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
+        windows::map_window(&mut fixture, client, windows::WindowSpec::default());
     }
     assert!(crate::command::execute(fixture.niri_state(), "focus parent")[0].success);
 
@@ -590,14 +576,7 @@ fn layout_and_split_commands_preserve_a_focused_floating_window_and_the_tree() {
     let (mut fixture, socket) = ipc_fixture();
     fixture.add_output(1, (1920, 1080));
     let client = fixture.add_client();
-    let window = fixture.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    windows::map_window(&mut fixture, client, windows::WindowSpec::default());
     fixture.swayward().layout.toggle_window_floating(None);
 
     let mut stream = UnixStream::connect(socket).unwrap();
@@ -676,14 +655,7 @@ fn moving_a_focused_split_to_scratchpad_preserves_the_subtree() {
     fixture.add_output(1, (1920, 1080));
     let client = fixture.add_client();
     for _ in 0..3 {
-        let window = fixture.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
+        windows::map_window(&mut fixture, client, windows::WindowSpec::default());
     }
     assert!(crate::command::execute(fixture.niri_state(), "focus parent")[0].success);
 
@@ -704,14 +676,7 @@ fn split_wraps_a_focused_floating_leaf() {
     let mut fixture = Fixture::new();
     fixture.add_output(1, (1920, 1080));
     let client = fixture.add_client();
-    let window = fixture.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    windows::map_window(&mut fixture, client, windows::WindowSpec::default());
     assert!(crate::command::execute(fixture.niri_state(), "floating enable")[0].success);
 
     assert!(crate::command::execute(fixture.niri_state(), "split v")[0].success);

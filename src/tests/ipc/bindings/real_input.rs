@@ -668,14 +668,7 @@ workspace "2" {}"#,
 
     for command in ["workspace 1", "workspace 2"] {
         assert!(crate::command::execute(fixture.niri_state(), command)[0].success);
-        let window = fixture.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
+        windows::map_window(&mut fixture, client, windows::WindowSpec::default());
     }
 
     let output = fixture.swayward().layout.active_output().unwrap().clone();
@@ -799,14 +792,7 @@ fn focused_window_with_binds(
     let mut fixture = Fixture::with_config(config);
     fixture.add_output(1, (1280, 720));
     let client = fixture.add_client();
-    let window = fixture.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    let surface = windows::map_window(&mut fixture, client, windows::WindowSpec::default());
 
     let server_surface = fixture
         .swayward()

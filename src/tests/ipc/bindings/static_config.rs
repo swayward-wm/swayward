@@ -33,16 +33,15 @@ fn mark_event_matches_captured_sway_schema() {
     let (mut fixture, socket) = ipc_fixture();
     fixture.add_output(1, (800, 600));
     let client = fixture.add_client();
-    let window = fixture.client(client).create_window();
-    window.xdg_toplevel.set_app_id("event-one".into());
-    window.set_title("event-one");
-    window.commit();
-    let surface = window.surface.clone();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    windows::map_window(
+        &mut fixture,
+        client,
+        windows::WindowSpec {
+            app_id: Some("event-one"),
+            title: Some("event-one"),
+            ..Default::default()
+        },
+    );
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
@@ -72,22 +71,22 @@ fn mark_event_matches_captured_sway_schema() {
     assert!(remainder.is_empty());
 }
 
-#[test]
-fn plain_mark_on_container_emits_clear_then_add_events() {
+/// Three `event-N` views mapped into nested splits, leaving the split
+/// container that holds the last two of them focused.
+fn split_container_fixture() -> (Fixture, std::path::PathBuf) {
     let (mut fixture, socket) = ipc_fixture();
     fixture.add_output(1, (800, 600));
     let client = fixture.add_client();
     for index in 0..3 {
-        let window = fixture.client(client).create_window();
-        window.xdg_toplevel.set_app_id(format!("event-{index}"));
-        window.set_title(&format!("event-{index}"));
-        let surface = window.surface.clone();
-        window.commit();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
+        windows::map_window(
+            &mut fixture,
+            client,
+            windows::WindowSpec {
+                app_id: Some(&format!("event-{index}")),
+                title: Some(&format!("event-{index}")),
+                ..Default::default()
+            },
+        );
         if index == 0 {
             assert!(crate::command::execute(fixture.niri_state(), "splitv")[0].success);
         }
@@ -96,6 +95,12 @@ fn plain_mark_on_container_emits_clear_then_add_events() {
         }
     }
     assert!(crate::command::execute(fixture.niri_state(), "focus parent")[0].success);
+    (fixture, socket)
+}
+
+#[test]
+fn plain_mark_on_container_emits_clear_then_add_events() {
+    let (mut fixture, socket) = split_container_fixture();
 
     let mut subscriber = UnixStream::connect(socket).unwrap();
     subscriber
@@ -127,28 +132,7 @@ fn moving_a_mark_off_a_container_emits_the_containers_unmark_event() {
     // cmd_mark calls container_find_and_unmark, which emits `mark` on the container that loses
     // the mark (sway/tree/container.c:1582-1600). Oracle row
     // events/criteria_order_split_before_child.
-    let (mut fixture, socket) = ipc_fixture();
-    fixture.add_output(1, (800, 600));
-    let client = fixture.add_client();
-    for index in 0..3 {
-        let window = fixture.client(client).create_window();
-        window.xdg_toplevel.set_app_id(format!("event-{index}"));
-        window.set_title(&format!("event-{index}"));
-        let surface = window.surface.clone();
-        window.commit();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
-        if index == 0 {
-            assert!(crate::command::execute(fixture.niri_state(), "splitv")[0].success);
-        }
-        if index == 1 {
-            assert!(crate::command::execute(fixture.niri_state(), "splith")[0].success);
-        }
-    }
-    assert!(crate::command::execute(fixture.niri_state(), "focus parent")[0].success);
+    let (mut fixture, socket) = split_container_fixture();
     assert!(crate::command::execute(fixture.niri_state(), "mark moving")[0].success);
     assert!(crate::command::execute(fixture.niri_state(), "focus child")[0].success);
     fixture.niri_state().ipc_refresh_layout();
@@ -194,16 +178,15 @@ fn close_event_matches_captured_sway_schema_before_removal() {
     let (mut fixture, socket) = ipc_fixture();
     fixture.add_output(1, (800, 600));
     let client = fixture.add_client();
-    let window = fixture.client(client).create_window();
-    window.xdg_toplevel.set_app_id("event-one".into());
-    window.set_title("event-one");
-    window.commit();
-    let surface = window.surface.clone();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    let surface = windows::map_window(
+        &mut fixture,
+        client,
+        windows::WindowSpec {
+            app_id: Some("event-one"),
+            title: Some("event-one"),
+            ..Default::default()
+        },
+    );
 
     assert!(crate::command::execute(fixture.niri_state(), "floating enable")[0].success);
     fixture.niri_state().ipc_refresh_layout();
@@ -232,16 +215,15 @@ fn marks_round_trip_through_commands_get_marks_and_tree() {
     let (mut fixture, socket) = ipc_fixture();
     fixture.add_output(1, (1920, 1080));
     let id = fixture.add_client();
-    let window = fixture.client(id).create_window();
-    window.xdg_toplevel.set_app_id("fixture-1".into());
-    window.set_title("fixture-1");
-    let surface = window.surface.clone();
-    window.commit();
-    fixture.roundtrip(id);
-    let window = fixture.client(id).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(id);
+    windows::map_window(
+        &mut fixture,
+        id,
+        windows::WindowSpec {
+            app_id: Some("fixture-1"),
+            title: Some("fixture-1"),
+            ..Default::default()
+        },
+    );
 
     let mut stream = UnixStream::connect(&socket).unwrap();
     stream
@@ -262,14 +244,7 @@ fn marks_round_trip_through_commands_get_marks_and_tree() {
         serde_json::json!(["testmark"])
     );
 
-    let swayward = fixture.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut fixture);
     let marked = find_json_node(&tree, "con", true).unwrap();
     let oracle: Value = serde_json::from_str(&sway_fixture!("marked.tree.json")).unwrap();
     let expected = find_json_node(&oracle, "con", true).unwrap();
@@ -315,16 +290,15 @@ fn get_marks_reports_container_marks_in_tree_order_like_sway() {
 
     // Two windows, so there is a split container to mark.
     for index in 0..2 {
-        let window = fixture.client(id).create_window();
-        window.xdg_toplevel.set_app_id(format!("fixture-{index}"));
-        window.set_title(&format!("fixture-{index}"));
-        let surface = window.surface.clone();
-        window.commit();
-        fixture.roundtrip(id);
-        let window = fixture.client(id).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(id);
+        windows::map_window(
+            &mut fixture,
+            id,
+            windows::WindowSpec {
+                app_id: Some(&format!("fixture-{index}")),
+                title: Some(&format!("fixture-{index}")),
+                ..Default::default()
+            },
+        );
     }
 
     let mut stream = UnixStream::connect(&socket).unwrap();
@@ -336,23 +310,21 @@ fn get_marks_reports_container_marks_in_tree_order_like_sway() {
         reply
     };
 
-    // "zeta" is marked first but sorts last, so a sorted reply reorders it.
     // Split the second window vertically and add a third, so the tree holds a
     // real split container below the workspace. `focus parent` from a leaf of
     // that split reaches the container, not the workspace: sway rejects `mark`
     // on a workspace with "Only containers can have marks"
     // (`sway/commands/mark.c:20-23`).
     run(&mut fixture, &mut stream, "splitv");
-    let window = fixture.client(id).create_window();
-    window.xdg_toplevel.set_app_id("fixture-2".into());
-    window.set_title("fixture-2");
-    let surface = window.surface.clone();
-    window.commit();
-    fixture.roundtrip(id);
-    let window = fixture.client(id).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(id);
+    windows::map_window(
+        &mut fixture,
+        id,
+        windows::WindowSpec {
+            app_id: Some("fixture-2"),
+            title: Some("fixture-2"),
+            ..Default::default()
+        },
+    );
 
     // "zeta" is marked first but sorts last, so a sorted reply reorders it.
     run(&mut fixture, &mut stream, "mark zeta");
