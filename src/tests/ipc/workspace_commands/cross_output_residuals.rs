@@ -285,11 +285,7 @@ fn tiled_view_moved_to_an_output_focused_on_a_floater_floats() {
             ..Default::default()
         },
     );
-    let ok = |f: &mut Fixture, command: &str| {
-        let reply = crate::command::execute(f.niri_state(), command);
-        assert!(reply.iter().all(|o| o.success), "{command}: {reply:?}");
-    };
-    ok(&mut f, "focus output left");
+    run_ok(&mut f, "focus output left");
     windows::map_window(
         &mut f,
         client,
@@ -298,7 +294,7 @@ fn tiled_view_moved_to_an_output_focused_on_a_floater_floats() {
             ..Default::default()
         },
     );
-    ok(&mut f, "move container to output left");
+    run_ok(&mut f, "move container to output left");
     f.double_roundtrip(client);
     f.swayward().layout.verify_invariants();
     let tree = get_tree(&mut f);

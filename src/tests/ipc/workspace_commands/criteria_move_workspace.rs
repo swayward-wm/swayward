@@ -4,17 +4,6 @@
 // it once per match (sway/commands/move.c:419-627). Oracle row
 // workspace_focused_criteria_move.
 
-fn criteria_move_tree(f: &mut Fixture) -> serde_json::Value {
-    let swayward = f.swayward();
-    serde_json::to_value(crate::ipc::tree::describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap()
-}
-
 fn criteria_move_workspace<'a>(tree: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
     tree["nodes"]
         .as_array()
@@ -52,7 +41,7 @@ fn focused_workspace_criteria_match_nothing_without_a_focused_view() {
     );
     assert!(!outcome[0].success, "{outcome:?}");
     assert_eq!(outcome[0].error.as_deref(), Some("No matching node."));
-    let tree = criteria_move_tree(&mut f);
+    let tree = tree_json(&mut f);
     assert_eq!(
         criteria_move_apps(criteria_move_workspace(&tree, "1")),
         ["one", "two"]
@@ -75,7 +64,7 @@ fn criteria_move_to_own_workspace_follows_the_focus_inactive_container() {
         "[workspace=__focused__] move container to workspace 1",
     );
     assert!(outcome[0].success, "{outcome:?}");
-    let tree = criteria_move_tree(&mut f);
+    let tree = tree_json(&mut f);
     let workspace = criteria_move_workspace(&tree, "1");
     assert_eq!(criteria_move_apps(workspace), ["two", "one"]);
     assert_eq!(workspace["nodes"][0]["focused"], true, "{workspace}");
@@ -103,7 +92,7 @@ fn criteria_move_refuses_a_global_fullscreen_match() {
         outcome[0].error.as_deref(),
         Some("Can't move fullscreen global container")
     );
-    let tree = criteria_move_tree(&mut f);
+    let tree = tree_json(&mut f);
     assert_eq!(
         criteria_move_apps(criteria_move_workspace(&tree, "1")),
         ["one"]
@@ -130,10 +119,10 @@ fn moved_view_does_not_raise_the_split_it_joins() {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
     }
     map_test_window(&mut f, client, "four");
-    let before = criteria_move_workspace(&criteria_move_tree(&mut f), "2")["focus"].clone();
+    let before = criteria_move_workspace(&tree_json(&mut f), "2")["focus"].clone();
 
     assert!(crate::command::execute(f.niri_state(), "move container to workspace 2")[0].success);
-    let tree = criteria_move_tree(&mut f);
+    let tree = tree_json(&mut f);
     let workspace = criteria_move_workspace(&tree, "2");
     assert_eq!(criteria_move_apps(workspace), ["two", "split"]);
     assert_eq!(workspace["focus"], before, "{workspace}");

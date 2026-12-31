@@ -4,15 +4,7 @@ fn criteria_targeted_move_workspace_moves_all_matches_without_changing_focus() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["special", "special", "ordinary"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
 
     assert!(crate::command::execute(f.niri_state(), r#"[app_id="ordinary"] focus"#)[0].success);
@@ -51,15 +43,7 @@ fn directional_move_to_output_inserts_before_destination_focus() {
 
     assert!(crate::command::execute(f.niri_state(), "focus output left")[0].success);
     for app_id in ["first", "second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
 
     assert!(crate::command::execute(f.niri_state(), "move right")[0].success);
@@ -101,15 +85,7 @@ fn criteria_move_workspace_to_output_uses_the_matched_workspace() {
             .iter()
             .all(|outcome| outcome.success)
     );
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("moveme".into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "moveme");
     assert!(crate::command::execute(f.niri_state(), "focus output west")[0].success);
 
     let workspace_output = |f: &mut Fixture| {
@@ -155,14 +131,7 @@ fn criteria_move_workspace_to_output_uses_the_matched_workspace() {
     f.add_named_output_at("middle".into(), (100, 100), Some((100, 0)));
     f.add_named_output_at("east".into(), (100, 100), Some((200, 0)));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     let floating = f.swayward().layout.focus().unwrap().window.clone();
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
     f.swayward().layout.move_floating_window(
@@ -202,15 +171,7 @@ fn criteria_move_workspace_ignores_hidden_scratchpad_matches() {
         assert!(crate::command::execute(f.niri_state(), &command)
             .iter()
             .all(|outcome| outcome.success));
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
         if scratchpad {
             assert!(crate::command::execute(f.niri_state(), "move to scratchpad")[0].success);
         }
@@ -247,14 +208,7 @@ fn cross_workspace_swap_exchanges_positions_marks_and_fullscreen() {
         )
         .iter()
         .all(|outcome| outcome.success));
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
         let mapped = f.swayward().layout.focus().unwrap();
         windows.push((workspace, mapped.id(), mapped.window.clone()));
         assert!(crate::command::execute(f.niri_state(), &format!("mark {mark}"))[0].success);
@@ -340,15 +294,7 @@ fn moving_a_window_out_of_a_fullscreen_container_leaves_fullscreen_behind() {
     f.add_output(1, (1280, 720));
     let client = f.add_client();
     for app_id in ["moved", "other"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     for command in [
         "splitv",
@@ -366,14 +312,7 @@ fn moving_a_window_out_of_a_fullscreen_container_leaves_fullscreen_behind() {
         );
     }
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(crate::ipc::tree::describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     assert_eq!(
         find_json_node_with_app_id(&tree, "moved").unwrap()["fullscreen_mode"],
         0
@@ -392,29 +331,14 @@ fn moving_a_floating_fullscreen_window_keeps_it_floating() {
         assert!(
             crate::command::execute(f.niri_state(), &format!("workspace {workspace}"))[0].success
         );
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
     assert!(crate::command::execute(f.niri_state(), "fullscreen enable")[0].success);
 
     assert!(crate::command::execute(f.niri_state(), "move container to workspace 2")[0].success);
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(crate::ipc::tree::describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let moved = find_json_node_with_app_id(&tree, "floating").unwrap();
     assert_eq!(moved["type"], "floating_con");
     assert_eq!(moved["fullscreen_mode"], 1);
@@ -427,15 +351,7 @@ fn live_ipc_move_to_an_empty_workspace_preserves_the_container_layout() {
     let client = f.add_client();
     assert!(crate::command::execute(f.niri_state(), "splith")[0].success);
     for app_id in ["first", "second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     f.swayward().layout.nest_or_unnest_window_left(None);
     let mut stream = UnixStream::connect(socket).unwrap();
@@ -475,15 +391,7 @@ fn moving_a_workspace_to_itself_still_wraps_its_children() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["first", "second", "third"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     assert!(crate::command::execute(f.niri_state(), "focus parent")[0].success);
 
@@ -516,14 +424,7 @@ fn failed_workspace_move_to_missing_mark_or_output_still_wraps_children() {
         let mut f = Fixture::new();
         f.add_output(1, (1920, 1080));
         let client = f.add_client();
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
         assert!(crate::command::execute(f.niri_state(), "focus parent")[0].success);
 
         let outcome = crate::command::execute(f.niri_state(), command);
@@ -578,29 +479,14 @@ fn criteria_targeted_move_workspace_preserves_a_container_subtree() {
     let client = f.add_client();
     assert!(crate::command::execute(f.niri_state(), "workspace source")[0].success);
     for app_id in ["first", "second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     f.swayward().layout.nest_or_unnest_window_left(None);
     assert!(crate::command::execute(f.niri_state(), r#"[app_id="first"] focus"#)[0].success);
     assert!(crate::command::execute(f.niri_state(), "focus parent")[0].success);
     assert!(crate::command::execute(f.niri_state(), "mark group")[0].success);
     assert!(crate::command::execute(f.niri_state(), "workspace target")[0].success);
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let outcome = crate::command::execute(f.niri_state(), "[con_mark=group] move workspace target");
     assert!(outcome[0].success, "{outcome:?}");
@@ -630,15 +516,7 @@ fn criteria_targeted_scratchpad_show_toggles_every_matching_window() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for _ in 0..2 {
-        let window = f.client(client).create_window();
-        window.set_title("toggle-window");
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::titled("toggle-window"));
         assert!(crate::command::execute(f.niri_state(), "move scratchpad")[0].success);
     }
 
@@ -667,15 +545,7 @@ fn criteria_targeted_scratchpad_show_toggles_each_match_from_its_own_state() {
     let client = f.add_client();
     let mut windows = Vec::new();
     for title in ["mixed-toggle-1", "mixed-toggle-2"] {
-        let window = f.client(client).create_window();
-        window.set_title(title);
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::titled(title));
         let mapped = f
             .swayward()
             .layout
@@ -714,15 +584,7 @@ fn criteria_targeted_scratchpad_commands_move_only_the_matching_window() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["ordinary", "special"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
 
     assert!(
@@ -758,14 +620,7 @@ fn dialog_rect_after_parent_move(animations_off: bool) -> Value {
     let mut f = Fixture::with_config(config);
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let first = f.client(client).create_window();
-    first.commit();
-    let first_surface = first.surface.clone();
-    f.roundtrip(client);
-    let first = f.client(client).window(&first_surface);
-    first.attach_new_buffer();
-    first.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let parent = f.client(client).create_window();
     parent.xdg_toplevel.set_app_id("parent".into());
@@ -865,14 +720,7 @@ fn unfloating_a_scratchpad_window_emits_move_then_floating() {
     let (mut f, socket) = ipc_fixture();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     let id = f.swayward().layout.focus().unwrap().id();
 
     assert!(crate::command::execute(f.niri_state(), "move scratchpad")[0].success);
@@ -947,15 +795,7 @@ fn moving_a_window_away_refocuses_the_most_recent_container_under_its_parent() {
     f.add_output(1, (1280, 720));
     let client = f.add_client();
     let map = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        let surface = window.surface.clone();
-        window.commit();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
     let focused = |f: &mut Fixture| {
         let swayward = f.swayward();
@@ -1002,15 +842,7 @@ fn moving_a_window_under_fullscreen_keeps_its_border() {
         assert!(
             crate::command::execute(f.niri_state(), &format!("workspace {workspace}"))[0].success
         );
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
         if app_id == "fullscreen" {
             assert!(crate::command::execute(f.niri_state(), "fullscreen enable")[0].success);
         }
@@ -1018,14 +850,7 @@ fn moving_a_window_under_fullscreen_keeps_its_border() {
 
     assert!(crate::command::execute(f.niri_state(), "move container to workspace 2")[0].success);
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(crate::ipc::tree::describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let moved = find_json_node_with_app_id(&tree, "moved").unwrap();
     let fullscreen = find_json_node_with_app_id(&tree, "fullscreen").unwrap();
     assert_eq!(moved["border"], "normal");
@@ -1061,15 +886,7 @@ fn moving_a_window_onto_a_focused_split_joins_that_split() {
     let client = f.add_client();
     let mut stream = UnixStream::connect(socket).unwrap();
     let map = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
     map(&mut f, "first");
     map(&mut f, "second");
@@ -1109,15 +926,7 @@ fn a_reorienting_move_lists_the_new_wrapper_last_in_focus() {
     let client = f.add_client();
     let mut stream = UnixStream::connect(socket).unwrap();
     let map = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
     map(&mut f, "floater");
     let outcome = query_ipc_with_payload(
@@ -1157,15 +966,7 @@ fn a_tabbed_childs_percent_uses_the_tabbed_containers_own_box() {
     let client = f.add_client();
     let mut stream = UnixStream::connect(socket).unwrap();
     let map = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
     map(&mut f, "a");
     for command in ["splitv", "layout tabbed"] {
@@ -1217,15 +1018,7 @@ fn a_container_keeps_its_focus_place_after_the_focused_view_leaves() {
     let client = f.add_client();
     let mut stream = UnixStream::connect(socket).unwrap();
     let map = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
     let run = |f: &mut Fixture, stream: &mut UnixStream, command: &str| {
         let outcome = query_ipc_with_payload(f, stream, MessageType::RunCommand, command);
@@ -1278,15 +1071,7 @@ fn a_moved_workspace_ranks_by_its_own_focus_not_tree_order() {
     let client = f.add_client();
     let mut stream = UnixStream::connect(socket).unwrap();
     let map = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
     let run = |f: &mut Fixture, stream: &mut UnixStream, command: &str| {
         let outcome = query_ipc_with_payload(f, stream, MessageType::RunCommand, command);
@@ -1348,15 +1133,7 @@ fn criteria_move_to_workspace_keeps_match_order() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     let open = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
     open(&mut f, "one");
     assert!(crate::command::execute(f.niri_state(), "workspace 2")[0].success);
@@ -1385,18 +1162,6 @@ fn criteria_move_to_workspace_keeps_match_order() {
     assert_eq!(apps, ["one", "two", "three"]);
 }
 
-fn map_window(f: &mut Fixture, client: crate::tests::client::ClientId, app_id: &str) {
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id(app_id.into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
-}
-
 // Differential family diff-fam-move-baf-no-history (random-v2 seed 10023):
 // without history sway refuses with CMD_FAILURE "No workspace was previously
 // active." (sway/commands/move.c:460-468), not a parse error.
@@ -1405,7 +1170,7 @@ fn move_to_workspace_back_and_forth_without_history_uses_sway_error() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "moved");
+    map_test_window(&mut f, client, "moved");
 
     let outcome =
         crate::command::execute(f.niri_state(), "move container to workspace back_and_forth");
@@ -1429,20 +1194,13 @@ fn move_to_workspace_back_and_forth_recreates_a_reaped_previous_workspace() {
             crate::command::execute(f.niri_state(), &format!("workspace {workspace}"))[0].success
         );
     }
-    map_window(&mut f, client, "moved");
+    map_test_window(&mut f, client, "moved");
 
     let outcome =
         crate::command::execute(f.niri_state(), "move container to workspace back_and_forth");
     assert!(outcome[0].success, "{outcome:?}");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(crate::ipc::tree::describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = tree["nodes"]
         .as_array()
         .unwrap()
@@ -1462,14 +1220,7 @@ fn move_to_workspace_back_and_forth_recreates_a_reaped_previous_workspace() {
 // move_to_mark_from_split_focuses_old_sibling.
 fn mark_move_workspace(f: &mut Fixture) -> serde_json::Value {
     f.niri_state().refresh_and_flush_clients();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(crate::ipc::tree::describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(f);
     tree["nodes"][1]["nodes"][0].clone()
 }
 
@@ -1491,8 +1242,8 @@ fn move_to_mark_in_split_keeps_the_moved_view_first_in_focus() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "mtm-1");
-    map_window(&mut f, client, "mtm-2");
+    map_test_window(&mut f, client, "mtm-1");
+    map_test_window(&mut f, client, "mtm-2");
     for command in ["split v", "mark m", r#"[app_id="^mtm-1$"] focus"#] {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
     }
@@ -1514,11 +1265,11 @@ fn move_to_mark_from_split_focuses_the_old_sibling() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "mtm-1");
+    map_test_window(&mut f, client, "mtm-1");
     assert!(crate::command::execute(f.niri_state(), "mark m")[0].success);
-    map_window(&mut f, client, "mtm-2");
+    map_test_window(&mut f, client, "mtm-2");
     assert!(crate::command::execute(f.niri_state(), "split v")[0].success);
-    map_window(&mut f, client, "mtm-3");
+    map_test_window(&mut f, client, "mtm-3");
     let outcome = crate::command::execute(f.niri_state(), "move container to mark m");
     assert!(outcome[0].success, "{outcome:?}");
 
@@ -1545,7 +1296,7 @@ fn failed_move_wraps_tabbed_workspace_children_unarranged() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "mtm-1");
+    map_test_window(&mut f, client, "mtm-1");
     for command in ["focus parent", "layout tabbed"] {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
     }
@@ -1579,9 +1330,9 @@ fn workspace_move_to_own_mark_wraps_children_arranged() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "mtm-1");
+    map_test_window(&mut f, client, "mtm-1");
     assert!(crate::command::execute(f.niri_state(), "mark m")[0].success);
-    map_window(&mut f, client, "mtm-2");
+    map_test_window(&mut f, client, "mtm-2");
     for command in ["focus parent", "layout tabbed"] {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
     }
@@ -1609,12 +1360,12 @@ fn move_to_floating_mark_keeps_seat_recency_across_layers() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "mtm-1");
+    map_test_window(&mut f, client, "mtm-1");
     for command in ["floating enable", "mark m"] {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
     }
-    map_window(&mut f, client, "mtm-2");
-    map_window(&mut f, client, "mtm-3");
+    map_test_window(&mut f, client, "mtm-2");
+    map_test_window(&mut f, client, "mtm-3");
     let outcome = crate::command::execute(f.niri_state(), "move container to mark m");
     assert!(outcome[0].success, "{outcome:?}");
 
@@ -1649,7 +1400,7 @@ fn floating_container_move_to_own_mark_is_a_successful_noop() {
     // workspace to splith (sway/commands/floating.c:29-31).
     f.add_output(1, (1270, 1408));
     let client = f.add_client();
-    map_window(&mut f, client, "mtm-1");
+    map_test_window(&mut f, client, "mtm-1");
     for command in ["focus parent", "floating enable", "mark m"] {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
     }
@@ -1691,7 +1442,7 @@ fn move_to_other_output_keeps_arrival_order() {
     let client = f.add_client();
 
     assert!(crate::command::execute(f.niri_state(), "focus output left")[0].success);
-    map_window(&mut f, client, "one");
+    map_test_window(&mut f, client, "one");
     assert!(crate::command::execute(f.niri_state(), "focus output right")[0].success);
     let right = f
         .swayward()
@@ -1700,15 +1451,15 @@ fn move_to_other_output_keeps_arrival_order() {
         .unwrap()
         .sway_name()
         .unwrap();
-    map_window(&mut f, client, "two");
-    map_window(&mut f, client, "three");
+    map_test_window(&mut f, client, "two");
+    map_test_window(&mut f, client, "three");
     assert!(crate::command::execute(f.niri_state(), "focus output left")[0].success);
     // `three` was focused after `two`, so after crossing it is the right
     // workspace's focus-inactive container and `four` lands after it.
-    map_window(&mut f, client, "four");
+    map_test_window(&mut f, client, "four");
     assert!(crate::command::execute(f.niri_state(), "move container to output right")[0].success);
     assert_eq!(workspace_apps(&mut f, &right), ["two", "three", "four"]);
-    map_window(&mut f, client, "five");
+    map_test_window(&mut f, client, "five");
     assert!(crate::command::execute(f.niri_state(), "move container to output right")[0].success);
     assert_eq!(
         workspace_apps(&mut f, &right),
@@ -1728,7 +1479,7 @@ fn move_to_other_output_lands_after_focus_not_an_assigned_view() {
     let client = f.add_client();
 
     assert!(crate::command::execute(f.niri_state(), "focus output left")[0].success);
-    map_window(&mut f, client, "one");
+    map_test_window(&mut f, client, "one");
     assert!(crate::command::execute(f.niri_state(), "focus output right")[0].success);
     let right = f
         .swayward()
@@ -1737,14 +1488,14 @@ fn move_to_other_output_lands_after_focus_not_an_assigned_view() {
         .unwrap()
         .sway_name()
         .unwrap();
-    map_window(&mut f, client, "two");
-    map_window(&mut f, client, "three");
+    map_test_window(&mut f, client, "two");
+    map_test_window(&mut f, client, "three");
     assert!(crate::command::execute(f.niri_state(), "focus output left")[0].success);
     let assign = format!(r#"assign [app_id="four"] workspace {right}"#);
     assert!(crate::command::execute(f.niri_state(), &assign)[0].success);
-    map_window(&mut f, client, "four");
+    map_test_window(&mut f, client, "four");
     assert_eq!(workspace_apps(&mut f, &right), ["two", "three", "four"]);
-    map_window(&mut f, client, "five");
+    map_test_window(&mut f, client, "five");
     assert!(crate::command::execute(f.niri_state(), "move container to output right")[0].success);
     assert_eq!(
         workspace_apps(&mut f, &right),
@@ -1762,15 +1513,7 @@ fn swap_trades_places_between_a_floating_and_a_tiled_view() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["one", "two", "three"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
         if app_id == "one" {
             assert!(crate::command::execute(f.niri_state(), "mark tiled")[0].success);
         }
@@ -1832,15 +1575,7 @@ fn a_view_mapped_after_a_tiled_floating_swap_lands_beside_the_focus_inactive_vie
     f.add_output(1, (1280, 720));
     let client = f.add_client();
     let open = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
     let run = |f: &mut Fixture, command: &str| {
         let outcome = crate::command::execute(f.niri_state(), command);
@@ -1879,15 +1614,7 @@ fn a_lone_split_under_tabs_keeps_the_tab_bar_out_of_its_percent_after_border_non
     f.add_output(1, (1280, 720));
     let client = f.add_client();
     let mut stream = UnixStream::connect(socket).unwrap();
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("a".into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "a");
     let split_percent = |f: &mut Fixture, stream: &mut UnixStream, command: &str| {
         let outcome = query_ipc_with_payload(f, stream, MessageType::RunCommand, command);
         assert_eq!(outcome[0]["success"], true, "{command}: {outcome}");
@@ -1922,22 +1649,13 @@ fn a_lone_split_under_tabs_keeps_the_tab_bar_out_of_its_percent_after_border_non
 // `container_swap` trades any two containers, wherever they live
 // (sway/tree/container.c:1718-1798, 1800-1890).
 fn open_swap_view(f: &mut Fixture, client: crate::tests::client::ClientId, app_id: &str) -> i64 {
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id(app_id.into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(f, client, app_id);
     crate::ipc::tree::window_id(f.swayward().layout.focus().unwrap().id())
 }
 
 fn run_swap_commands(f: &mut Fixture, commands: &[&str]) {
     for command in commands {
-        let outcome = crate::command::execute(f.niri_state(), command);
-        assert!(outcome.iter().all(|o| o.success), "{command}: {outcome:?}");
+        run_ok(f, command);
     }
 }
 
