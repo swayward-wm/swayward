@@ -13,6 +13,8 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for State {
                     proxy: head,
                     name: None,
                     modes: Vec::new(),
+                    enabled: None,
+                    current_mode: None,
                 });
             }
             zwlr_output_manager_v1::Event::Done { serial } => {
@@ -45,10 +47,15 @@ impl Dispatch<ZwlrOutputHeadV1, ()> for State {
         match event {
             zwlr_output_head_v1::Event::Name { name } => output.name = Some(name),
             zwlr_output_head_v1::Event::Mode { mode } => output.modes.push(mode),
+            zwlr_output_head_v1::Event::Enabled { enabled } => {
+                output.enabled = Some(enabled != 0);
+                if enabled == 0 {
+                    output.current_mode = None;
+                }
+            }
+            zwlr_output_head_v1::Event::CurrentMode { mode } => output.current_mode = Some(mode),
             zwlr_output_head_v1::Event::Description { .. }
             | zwlr_output_head_v1::Event::PhysicalSize { .. }
-            | zwlr_output_head_v1::Event::Enabled { .. }
-            | zwlr_output_head_v1::Event::CurrentMode { .. }
             | zwlr_output_head_v1::Event::Position { .. }
             | zwlr_output_head_v1::Event::Transform { .. }
             | zwlr_output_head_v1::Event::Scale { .. }

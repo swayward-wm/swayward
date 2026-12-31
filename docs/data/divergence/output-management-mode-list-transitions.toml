@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/protocols/output_management.rs", "src/tests/output_management.rs", "src/tests/client/core.rs", "src/tests/client/output_management.rs"]
+what = "Send current-mode and enable events after updating the advertised output mode resources, including when modes are added or removed."
+why = "Advancing the server snapshot without these events leaves already-bound Wayland clients with stale head state."

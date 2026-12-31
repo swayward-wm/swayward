@@ -137,6 +137,56 @@ fn removed_head_cannot_be_enabled_by_a_new_configuration() {
     assert!(f.swayward().config.borrow().outputs.0.is_empty());
 }
 
+fn assert_added_current_mode_is_announced(was_enabled: bool) {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let outputs = f.niri_state().backend.headless().ipc_outputs();
+    if !was_enabled {
+        outputs
+            .lock()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap()
+            .current_mode = None;
+    }
+    f.niri_state().refresh_ipc_outputs();
+    let client = f.add_client();
+    f.roundtrip(client);
+    let head = &f.client(client).state.output_heads[0];
+    assert_eq!(head.enabled, Some(was_enabled));
+    assert_eq!(head.modes.len(), 1);
+
+    {
+        let mut outputs = outputs.lock().unwrap();
+        let output = outputs.values_mut().next().unwrap();
+        output.modes.push(swayward_ipc::Mode {
+            width: 1280,
+            height: 720,
+            refresh_rate: 60_000,
+            is_preferred: false,
+        });
+        output.current_mode = Some(1);
+    }
+    f.swayward().ipc_outputs_changed = true;
+    f.niri_state().refresh_ipc_outputs();
+    f.roundtrip(client);
+    let head = &f.client(client).state.output_heads[0];
+    assert_eq!(head.enabled, Some(true));
+    assert_eq!(head.modes.len(), 2);
+    assert_eq!(head.current_mode.as_ref(), Some(&head.modes[1]));
+}
+
+#[test]
+fn added_output_mode_is_announced_when_selected() {
+    assert_added_current_mode_is_announced(true);
+}
+
+#[test]
+fn added_output_mode_is_announced_when_enabling_head() {
+    assert_added_current_mode_is_announced(false);
+}
+
 #[test]
 fn removed_mode_is_rejected_before_it_can_configure_a_head() {
     let mut f = Fixture::new();

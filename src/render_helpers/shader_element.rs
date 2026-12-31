@@ -14,9 +14,38 @@ use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size};
 
 use super::renderer::AsGlesFrame;
-use super::resources::Resources;
+use super::resources::{Resources, MAX_RECTS_PER_DRAW};
 use super::shaders::{ProgramType, Shaders};
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+
+// Each batch starts at a byte offset in the per-vertex damage buffer.
+fn triangle_draw_batches(damage_len: usize) -> impl Iterator<Item = (usize, i32)> {
+    (0..damage_len)
+        .step_by(MAX_RECTS_PER_DRAW)
+        .map(move |start| {
+            let offset = start * 6 * 4 * std::mem::size_of::<ffi::types::GLfloat>();
+            let count = (damage_len - start).min(MAX_RECTS_PER_DRAW) * 6;
+            (offset, count as i32)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::triangle_draw_batches;
+
+    #[test]
+    fn non_instanced_draw_covers_each_damage_rect() {
+        for (rects, expected) in [
+            (1, &[(0, 6)][..]),
+            (10, &[(0, 60)][..]),
+            (11, &[(0, 60), (960, 6)][..]),
+            (20, &[(0, 60), (960, 60)][..]),
+            (21, &[(0, 60), (960, 60), (1920, 6)][..]),
+        ] {
+            assert_eq!(triangle_draw_batches(rects).collect::<Vec<_>>(), expected);
+        }
+    }
+}
 
 /// Renders a shader with optional texture input, on the primary GPU.
 #[derive(Debug, Clone)]
@@ -462,28 +491,20 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
                     ffi::STREAM_DRAW,
                 );
 
-                gl.VertexAttribPointer(
-                    program.attrib_vert_position as u32,
-                    4,
-                    ffi::FLOAT,
-                    ffi::FALSE,
-                    0,
-                    std::ptr::null(),
-                );
-
-                let damage_len = damage.len() as i32;
                 if supports_instancing {
+                    gl.VertexAttribPointer(
+                        program.attrib_vert_position as u32,
+                        4,
+                        ffi::FLOAT,
+                        ffi::FALSE,
+                        0,
+                        std::ptr::null(),
+                    );
                     gl.VertexAttribDivisor(program.attrib_vert as u32, 0);
                     gl.VertexAttribDivisor(program.attrib_vert_position as u32, 1);
-                    gl.DrawArraysInstanced(ffi::TRIANGLE_STRIP, 0, 4, damage_len);
+                    gl.DrawArraysInstanced(ffi::TRIANGLE_STRIP, 0, 4, damage.len() as i32);
                 } else {
-                    // When we have more than 10 rectangles, draw them in batches of 10.
-                    for i in 0..(damage_len - 1) / 10 {
-                        gl.DrawArrays(ffi::TRIANGLES, 0, 6);
-
-                        // Set damage pointer to the next 10 rectangles.
-                        let offset =
-                            (i + 1) as usize * 6 * 4 * std::mem::size_of::<ffi::types::GLfloat>();
+                    for (offset, count) in triangle_draw_batches(damage.len()) {
                         gl.VertexAttribPointer(
                             program.attrib_vert_position as u32,
                             4,
@@ -492,11 +513,8 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
                             0,
                             offset as *const _,
                         );
+                        gl.DrawArrays(ffi::TRIANGLES, 0, count);
                     }
-
-                    // Draw the up to 10 remaining rectangles.
-                    let count = ((damage_len - 1) % 10 + 1) * 6;
-                    gl.DrawArrays(ffi::TRIANGLES, 0, count);
                 }
 
                 gl.BindBuffer(ffi::ARRAY_BUFFER, 0);

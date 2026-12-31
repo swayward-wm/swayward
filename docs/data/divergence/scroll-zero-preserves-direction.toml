@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/input/scroll_tracker.rs"]
+what = "Ignore zero wheel samples without changing the scroll tracker state."
+why = "Events on one wheel axis must not hide a direction reversal on the other axis and cancel a pending half tick."
