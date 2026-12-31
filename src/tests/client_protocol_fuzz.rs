@@ -347,9 +347,11 @@ fn check_ops(ops: Vec<Op>) {
                 let _ = crate::command::execute(fixture.niri_state(), command);
             }
         }
-        if fixture.client(client).connection.flush().is_err() {
-            continue;
-        }
+        fixture
+            .client(client)
+            .connection
+            .flush()
+            .expect("flush requests for fuzz operation");
         fixture.dispatch();
         fixture.client(client).dispatch_unchecked();
         let error = fixture.client(client).connection.protocol_error();

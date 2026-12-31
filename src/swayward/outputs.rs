@@ -856,51 +856,23 @@ impl Swayward {
     }
 
     pub fn output_left_of(&self, current: &Output) -> Option<Output> {
-        self.output_left_of_point(current, center(self.global_space.output_geometry(current)?))
-    }
-
-    pub fn output_left_of_point(
-        &self,
-        current: &Output,
-        reference: Point<i32, Logical>,
-    ) -> Option<Output> {
-        self.output_in_direction(current, reference, Direction::Left, true)
+        let reference = center(self.global_space.output_geometry(current)?);
+        self.output_in_direction_wrapping(current, reference, Direction::Left)
     }
 
     pub fn output_right_of(&self, current: &Output) -> Option<Output> {
-        self.output_right_of_point(current, center(self.global_space.output_geometry(current)?))
-    }
-
-    pub fn output_right_of_point(
-        &self,
-        current: &Output,
-        reference: Point<i32, Logical>,
-    ) -> Option<Output> {
-        self.output_in_direction(current, reference, Direction::Right, true)
+        let reference = center(self.global_space.output_geometry(current)?);
+        self.output_in_direction_wrapping(current, reference, Direction::Right)
     }
 
     pub fn output_up_of(&self, current: &Output) -> Option<Output> {
-        self.output_up_of_point(current, center(self.global_space.output_geometry(current)?))
-    }
-
-    pub fn output_up_of_point(
-        &self,
-        current: &Output,
-        reference: Point<i32, Logical>,
-    ) -> Option<Output> {
-        self.output_in_direction(current, reference, Direction::Up, true)
+        let reference = center(self.global_space.output_geometry(current)?);
+        self.output_in_direction_wrapping(current, reference, Direction::Up)
     }
 
     pub fn output_down_of(&self, current: &Output) -> Option<Output> {
-        self.output_down_of_point(current, center(self.global_space.output_geometry(current)?))
-    }
-
-    pub fn output_down_of_point(
-        &self,
-        current: &Output,
-        reference: Point<i32, Logical>,
-    ) -> Option<Output> {
-        self.output_in_direction(current, reference, Direction::Down, true)
+        let reference = center(self.global_space.output_geometry(current)?);
+        self.output_in_direction_wrapping(current, reference, Direction::Down)
     }
 
     pub(crate) fn adjacent_output(

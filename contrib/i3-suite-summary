@@ -243,28 +243,20 @@ def render_i3_suite(oracle):
     version = oracle.reference.removeprefix("sway-")
     # One compositor per table (maintainer decision 2): sway's figures are in
     # its own block on the oracle's results page, linked below.
-    rows = [("swayward", oracle.snapshot, f"swayward `{commit}`")]
-    table, marks, size = [], [], None
-    for compositor, name, label in rows:
-        counts, total = oracle.stable_outcomes(compositor, name)
-        if size not in (None, total):
-            raise SystemExit(f"{name}: {total} assertions, swayward has {size}")
-        size = total
-        mark = oracle.mark(f"i3/results/{name}.toml")
-        marks.append(mark)
-        table.append(
-            f"| {label} | " + " | ".join(n(counts[outcome]) + mark for outcome in RAW)
-            + f" | {n(total)} |"
-        )
-    mark = marks[0]
+    counts, total = oracle.stable_outcomes("swayward", oracle.snapshot)
+    mark = oracle.mark(f"i3/results/{oracle.snapshot}.toml")
+    row = (
+        f"| swayward `{commit}` | " + " | ".join(n(counts[outcome]) + mark for outcome in RAW)
+        + f" | {n(total)} |"
+    )
     review, verified, unclassified = oracle.review()
     lines = [
         f"Oracle [`{oracle.commit[:8]}`]({ORACLE_URL}/tree/{oracle.commit}), swayward "
-        f"snapshot `{oracle.snapshot}`, stable filter over {n(size)} assertions:",
+        f"snapshot `{oracle.snapshot}`, stable filter over {n(total)} assertions:",
         "",
         "| Compositor | " + " | ".join(RAW) + " | total |",
         "|---|" + " ---: |" * (len(RAW) + 1),
-        *table,
+        row,
         "",
         f"swayward review: {n(review)}{mark} non-pass rows; "
         f"{n(verified)}{mark} verified, {n(review - verified)}{mark} "
@@ -277,7 +269,7 @@ def render_i3_suite(oracle):
             f"{version} included, has its own block on the oracle's "
             f"[results page]({ORACLE_URL}/blob/{oracle.commit}/docs/results.md).",
         ]
-    if any(marks):
+    if mark:
         lines += ["", PENDING_NOTE]
     return "\n".join(lines)
 

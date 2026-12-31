@@ -84,8 +84,6 @@ impl State {
                     .is_none()
         });
 
-        let mut batch_change_layouts: Vec<(u64, WindowLayout)> = Vec::new();
-
         // Check for window changes.
         let mut seen = HashSet::new();
         let mut focused_id = None;
@@ -196,7 +194,7 @@ impl State {
             }
             if moved || floating_changed || title_changed {
                 events.push(Event::WindowOpenedOrChanged {
-                    window: make_ipc_window(mapped, ws_id, window_layout.clone()),
+                    window: make_ipc_window(mapped, ws_id, window_layout),
                 });
             }
             if shown_from_scratchpad {
@@ -206,10 +204,6 @@ impl State {
                         container: container_value(node),
                     });
                 }
-            }
-
-            if ipc_win.layout != window_layout {
-                batch_change_layouts.push((id, window_layout));
             }
 
             if mapped.is_focused() && !ipc_win.is_focused {
@@ -259,14 +253,6 @@ impl State {
                 events.push(Event::WindowUrgencyChanged { id, urgent })
             }
         });
-
-        // Legacy-protocol bookkeeping only: no sway client receives
-        // WindowLayoutsChanged (see transport::reaches_sway_clients).
-        if !batch_change_layouts.is_empty() {
-            events.push(Event::WindowLayoutsChanged {
-                changes: batch_change_layouts,
-            });
-        }
 
         // Check for closed windows.
         let mut ipc_focused_id = None;

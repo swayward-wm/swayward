@@ -987,9 +987,6 @@ def int_in_range(sign: str, digits: str) -> int:
     return value
 
 
-U16_MAX = 65535
-
-
 def border_width(text: str) -> int | None:
     """text, ASCII digits, as a border width swayward holds, or None.
 
@@ -3434,11 +3431,10 @@ class Translator:
                         fields.add("position")
                     index += consumed
                 else:
-                    consumed = 1
                     translated.report(
                         Report(pos, "unhandled output directive", name), self.doc
                     )
-                    index += consumed
+                    index += 1
             elif name == "transform" and index + 1 < len(words):
                 value = words[index + 1]
                 valid = {
