@@ -239,15 +239,7 @@ fn reload_replaces_map_time_rules_while_windows_are_mapped() {
     let mut fixture = Fixture::new();
     fixture.add_output(1, (1920, 1080));
     let client = fixture.add_client();
-    let first = fixture.client(client).create_window();
-    first.xdg_toplevel.set_app_id("special".into());
-    first.commit();
-    let surface = first.surface.clone();
-    fixture.roundtrip(client);
-    let first = fixture.client(client).window(&surface);
-    first.attach_new_buffer();
-    first.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    map_test_window(&mut fixture, client, "special");
     let first_id = fixture.swayward().layout.focus().unwrap().id();
 
     super::i3_conformance::reload_test_config(
@@ -257,15 +249,7 @@ fn reload_replaces_map_time_rules_while_windows_are_mapped() {
     )
     .unwrap();
 
-    let second = fixture.client(client).create_window();
-    second.xdg_toplevel.set_app_id("special".into());
-    second.commit();
-    let surface = second.surface.clone();
-    fixture.roundtrip(client);
-    let second = fixture.client(client).window(&surface);
-    second.attach_new_buffer();
-    second.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    map_test_window(&mut fixture, client, "special");
     let second_id = fixture.swayward().layout.focus().unwrap().id();
 
     let marks = &fixture.swayward().marks_by_window;
@@ -289,14 +273,7 @@ fn reload_updates_runtime_for_window_execution_state() {
     );
 
     let client = fixture.add_client();
-    let window = fixture.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    windows::map_window(&mut fixture, client, windows::WindowSpec::default());
     let mapped = fixture.swayward().layout.focus().unwrap().id();
 
     let rule = ("[con_mark=trigger]".into(), "mark --add fired".into());
@@ -334,16 +311,15 @@ fn title_format_updates_get_tree_and_titlebar_after_client_title_change() {
     let (mut fixture, socket) = ipc_fixture();
     fixture.add_output(1, (800, 600));
     let client = fixture.add_client();
-    let window = fixture.client(client).create_window();
-    window.xdg_toplevel.set_app_id("format-app".into());
-    window.set_title("before");
-    window.commit();
-    let surface = window.surface.clone();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    let surface = windows::map_window(
+        &mut fixture,
+        client,
+        windows::WindowSpec {
+            app_id: Some("format-app"),
+            title: Some("before"),
+            ..Default::default()
+        },
+    );
 
     assert!(crate::command::execute(fixture.niri_state(), "border normal")[0].success);
     let mut subscriber = UnixStream::connect(&socket).unwrap();
@@ -411,16 +387,15 @@ fn title_format_updates_a_split_container_representation() {
     fixture.add_output(1, (800, 600));
     let client = fixture.add_client();
     for title in ["one", "two", "three"] {
-        let window = fixture.client(client).create_window();
-        window.xdg_toplevel.set_app_id(format!("app-{title}"));
-        window.set_title(title);
-        window.commit();
-        let surface = window.surface.clone();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
+        windows::map_window(
+            &mut fixture,
+            client,
+            windows::WindowSpec {
+                app_id: Some(&format!("app-{title}")),
+                title: Some(title),
+                ..Default::default()
+            },
+        );
     }
     fixture.swayward().layout.nest_or_unnest_window_left(None);
     assert!(crate::command::execute(fixture.niri_state(), "focus parent")[0].success);
@@ -460,25 +435,17 @@ fn translated_for_window_nop_has_no_observable_window_effect() {
             super::i3_conformance::reload_test_config(&mut fixture, "", config).unwrap();
         }
         let client = fixture.add_client();
-        let window = fixture.client(client).create_window();
-        window.xdg_toplevel.set_app_id("nop-target".into());
-        window.set_title("unchanged");
-        let surface = window.surface.clone();
-        window.commit();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
+        windows::map_window(
+            &mut fixture,
+            client,
+            windows::WindowSpec {
+                app_id: Some("nop-target"),
+                title: Some("unchanged"),
+                ..Default::default()
+            },
+        );
 
-        let swayward = fixture.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(&mut fixture);
         let mut leaf = find_json_node(&tree, "con", true).unwrap().clone();
         let leaf = leaf.as_object_mut().unwrap();
         leaf.remove("id");

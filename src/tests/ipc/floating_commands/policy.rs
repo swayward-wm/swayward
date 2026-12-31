@@ -16,14 +16,7 @@ fn opacity_updates_focused_and_criteria_targeted_windows() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    let first = f.client(client).create_window();
-    first.commit();
-    let first_surface = first.surface.clone();
-    f.roundtrip(client);
-    let first = f.client(client).window(&first_surface);
-    first.attach_new_buffer();
-    first.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let first_id = f.swayward().layout.focus().unwrap().id();
     assert!(crate::command::execute(f.niri_state(), "opacity 0.5")[0].success);
@@ -37,15 +30,7 @@ fn opacity_updates_focused_and_criteria_targeted_windows() {
     );
     assert_eq!(f.swayward().layout.focus().unwrap().command_opacity(), 0.75);
 
-    let second = f.client(client).create_window();
-    second.xdg_toplevel.set_app_id("opacity-target".into());
-    second.commit();
-    let second_surface = second.surface.clone();
-    f.roundtrip(client);
-    let second = f.client(client).window(&second_surface);
-    second.attach_new_buffer();
-    second.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "opacity-target");
 
     let second_id = f.swayward().layout.focus().unwrap().id();
     let outcome = crate::command::execute(
@@ -68,14 +53,7 @@ fn shortcuts_inhibitor_disable_sets_future_policy_and_deactivates_current() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    let surface = windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let current = f.client(client).inhibit_shortcuts(&surface);
     f.double_roundtrip(client);
@@ -119,14 +97,7 @@ fn per_view_render_commands_store_their_value_on_the_view() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     fn find_view(node: &Value) -> Option<&Value> {
         if node["type"] == "con" && node["pid"].is_number() {
@@ -258,14 +229,7 @@ fn view_commands_check_for_a_view_before_their_value() {
     // `focus parent` from a lone window focuses the workspace, which is no
     // container in sway's handler context.
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "focus parent")[0].success);
     check(&mut f, "workspace focused");
 
@@ -299,14 +263,7 @@ fn chained_commands_check_the_focus_left_by_earlier_commands() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let refusal = |error: &str, parse_error| swayward_ipc::CommandOutcome {
         success: false,
@@ -440,25 +397,10 @@ fn urgent_command_updates_a_hidden_scratchpad_window() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("hidden-urgent".into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "hidden-urgent");
 
     assert!(crate::command::execute(f.niri_state(), "move scratchpad")[0].success);
-    let other = f.client(client).create_window();
-    other.commit();
-    let other_surface = other.surface.clone();
-    f.roundtrip(client);
-    let other = f.client(client).window(&other_surface);
-    other.attach_new_buffer();
-    other.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     let outcome = crate::command::execute(f.niri_state(), "[app_id=hidden-urgent] urgent enable");
     assert!(outcome[0].success, "{outcome:?}");
     assert!(test_window_is_urgent(&mut f, "hidden-urgent"));
@@ -471,15 +413,7 @@ fn urgent_command_changes_only_an_unfocused_selected_window() {
     let client = f.add_client();
 
     for app_id in ["target", "focused"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
 
     let urgent = |f: &mut Fixture| {
@@ -518,15 +452,7 @@ fn urgent_command_marks_the_focused_view_when_its_parent_is_focused() {
     let client = f.add_client();
 
     for app_id in ["first", "second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
 
     let outcome = crate::command::execute(f.niri_state(), "[app_id=second] urgent enable");
@@ -540,6 +466,37 @@ fn urgent_command_marks_the_focused_view_when_its_parent_is_focused() {
     assert!(test_window_is_urgent(&mut f, "second"));
 }
 
+/// The rendered widths of the two views in the `group-first`/`group-second`
+/// split, in that order.
+fn group_widths(f: &mut Fixture) -> [i64; 2] {
+    f.niri_state().ipc_refresh_layout();
+    let tree = tree_json(f);
+    ["group-first", "group-second"].map(|app_id| {
+        find_json_node_with_app_id(&tree, app_id).unwrap()["rect"]["width"]
+            .as_i64()
+            .unwrap()
+    })
+}
+
+/// A seat focus change back onto the view that kept keyboard focus clears the
+/// urgency `urgent enable` set while the workspace held seat focus. `restore`
+/// is the command that moves seat focus back.
+fn workspace_focus_clears_urgency(restore: &str) {
+    let mut f = Fixture::new();
+    f.add_output(1, (1280, 720));
+    let client = f.add_client();
+    map_test_window(&mut f, client, "only");
+
+    let outcome =
+        crate::command::execute(f.niri_state(), "focus parent; [app_id=only] urgent enable");
+    assert!(outcome.iter().all(|o| o.success), "{outcome:?}");
+    assert!(test_window_is_urgent(&mut f, "only"));
+
+    let outcome = crate::command::execute(f.niri_state(), restore);
+    assert!(outcome[0].success, "{outcome:?}");
+    assert!(!test_window_is_urgent(&mut f, "only"));
+}
+
 /// After `focus parent` reaches the workspace, the view still holds keyboard
 /// focus, but sway's seat focus is the workspace. A criteria `focus` back to
 /// the view is a seat focus change, and it clears the urgency that
@@ -547,27 +504,7 @@ fn urgent_command_marks_the_focused_view_when_its_parent_is_focused() {
 /// sway/sway/input/seat.c:1223-1240). Differential seed 30488 (random-v3).
 #[test]
 fn criteria_focus_from_a_focused_workspace_clears_the_views_urgency() {
-    let mut f = Fixture::new();
-    f.add_output(1, (1280, 720));
-    let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("only".into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
-
-    let outcome =
-        crate::command::execute(f.niri_state(), "focus parent; [app_id=only] urgent enable");
-    assert!(outcome.iter().all(|o| o.success), "{outcome:?}");
-    assert!(test_window_is_urgent(&mut f, "only"));
-
-    let outcome = crate::command::execute(f.niri_state(), "[urgent=latest] focus");
-    assert!(outcome[0].success, "{outcome:?}");
-    assert!(!test_window_is_urgent(&mut f, "only"));
+    workspace_focus_clears_urgency("[urgent=latest] focus");
 }
 
 /// `workspace N` naming the workspace already focused runs sway's
@@ -577,27 +514,7 @@ fn criteria_focus_from_a_focused_workspace_clears_the_views_urgency() {
 /// Differential seed 31428 (random-v3).
 #[test]
 fn switching_to_the_focused_workspace_clears_the_views_urgency() {
-    let mut f = Fixture::new();
-    f.add_output(1, (1280, 720));
-    let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("only".into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
-
-    let outcome =
-        crate::command::execute(f.niri_state(), "focus parent; [app_id=only] urgent enable");
-    assert!(outcome.iter().all(|o| o.success), "{outcome:?}");
-    assert!(test_window_is_urgent(&mut f, "only"));
-
-    let outcome = crate::command::execute(f.niri_state(), "workspace --no-auto-back-and-forth 1");
-    assert!(outcome[0].success, "{outcome:?}");
-    assert!(!test_window_is_urgent(&mut f, "only"));
+    workspace_focus_clears_urgency("workspace --no-auto-back-and-forth 1");
 }
 
 /// `focus tiling` from a focused workspace also lands seat focus on the
@@ -605,27 +522,7 @@ fn switching_to_the_focused_workspace_clears_the_views_urgency() {
 /// 31339 (random-v3).
 #[test]
 fn focus_tiling_from_a_focused_workspace_clears_the_views_urgency() {
-    let mut f = Fixture::new();
-    f.add_output(1, (1280, 720));
-    let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("only".into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
-
-    let outcome =
-        crate::command::execute(f.niri_state(), "focus parent; [app_id=only] urgent enable");
-    assert!(outcome.iter().all(|o| o.success), "{outcome:?}");
-    assert!(test_window_is_urgent(&mut f, "only"));
-
-    let outcome = crate::command::execute(f.niri_state(), "focus tiling");
-    assert!(outcome[0].success, "{outcome:?}");
-    assert!(!test_window_is_urgent(&mut f, "only"));
+    workspace_focus_clears_urgency("focus tiling");
 }
 
 #[test]
@@ -642,24 +539,10 @@ fn scratchpad_show_remaps_floating_center_between_asymmetric_outputs() {
     assert!(crate::command::execute(f.niri_state(), "workspace left")[0].success);
 
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    let surface = windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let rect = |f: &mut Fixture| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
+        let tree = bare_tree_json(f);
         find_json_node(&tree, "floating_con", true).unwrap()["rect"].clone()
     };
 
@@ -734,14 +617,7 @@ fn initially_floating_window_uses_and_clamps_client_size() {
         window.ack_last_and_commit();
         f.double_roundtrip(client);
 
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &Default::default(),
-            &Default::default(),
-        ))
-        .unwrap();
+        let tree = bare_tree_json(&mut f);
         find_json_node(&tree, "floating_con", false)
             .unwrap()
             .clone()
@@ -771,15 +647,7 @@ fn focused_split_rejects_border_and_resizes_as_one_container() {
     f.add_output(1, (1200, 800));
     let client = f.add_client();
     for app_id in ["outside", "upper", "lower"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     f.swayward().layout.nest_or_unnest_window_left(None);
     assert!(crate::command::execute(f.niri_state(), "move down")[0].success);
@@ -794,14 +662,7 @@ fn focused_split_rejects_border_and_resizes_as_one_container() {
 
     let widths = |f: &mut Fixture| {
         f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(f);
         ["outside", "upper", "lower"].map(|app_id| {
             find_json_node_with_app_id(&tree, app_id).unwrap()["rect"]["width"]
                 .as_i64()
@@ -831,14 +692,7 @@ fn tiled_axis_resize_without_parallel_siblings_reports_failure() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 800));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     for command in ["resize grow width 10 px", "resize shrink height 10 px"] {
         let outcome = crate::command::execute(f.niri_state(), command);
@@ -866,14 +720,7 @@ fn tiled_resize_beside_a_view_mapped_under_fullscreen_reports_failure() {
         if index == 1 {
             assert!(crate::command::execute(f.niri_state(), "fullscreen toggle")[0].success);
         }
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
     }
 
     let outcome = crate::command::execute(f.niri_state(), "resize grow width 10 px");
@@ -927,14 +774,7 @@ fn tiled_axis_resize_with_workspace_focus_reports_no_target() {
     f.add_output(1, (1280, 800));
     let client = f.add_client();
     for _ in 0..2 {
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
     }
     assert!(crate::command::execute(f.niri_state(), "focus parent")[0].success);
     assert!(crate::command::execute(f.niri_state(), "layout tabbed")[0].success);
@@ -958,14 +798,7 @@ fn resize_set_with_workspace_focus_reports_no_target() {
     f.add_output(1, (1280, 800));
     let client = f.add_client();
     for _ in 0..2 {
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
     }
     assert!(crate::command::execute(f.niri_state(), "focus parent")[0].success);
     let before = get_tree(&mut f);
@@ -990,14 +823,7 @@ fn tiled_resize_that_only_changes_an_ancestor_reports_failure() {
     let client = f.add_client();
     assert!(crate::command::execute(f.niri_state(), "split v")[0].success);
     for _ in 0..2 {
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
     }
     assert!(crate::command::execute(f.niri_state(), "split h")[0].success);
 
@@ -1017,14 +843,7 @@ fn tiled_grow_at_workspace_edge_reports_failure() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 800));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let outcome = crate::command::execute(f.niri_state(), "resize grow right 10 px");
 
@@ -1051,15 +870,7 @@ fn resize_of_a_floating_group_root_resizes_the_group() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["group-first", "group-second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     for command in ["focus parent", "floating enable"] {
         let outcome = crate::command::execute(f.niri_state(), command);
@@ -1124,15 +935,7 @@ fn ppt_resize_of_a_floating_group_child_resizes_inside_the_group() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["group-first", "group-second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     for command in [
         "focus parent",
@@ -1144,14 +947,7 @@ fn ppt_resize_of_a_floating_group_child_resizes_inside_the_group() {
         assert!(outcome[0].success, "{command}: {outcome:?}");
     }
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let width = |app_id| {
         find_json_node_with_app_id(&tree, app_id).unwrap()["rect"]["width"]
             .as_i64()
@@ -1170,14 +966,7 @@ fn floating_nodes_list_groups_and_windows_in_one_stacking_order() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     let map = |f: &mut Fixture| {
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(f, client, windows::WindowSpec::default());
     };
     map(&mut f);
     for command in ["focus parent", "floating toggle"] {
@@ -1316,14 +1105,7 @@ fn mapping_with_a_floating_group_child_focused_joins_the_group() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     let map = |f: &mut Fixture| {
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(f, client, windows::WindowSpec::default());
     };
     let group_sizes = |f: &mut Fixture| {
         let tree: swayward_ipc::Node = serde_json::from_value(get_tree(f)).unwrap();
@@ -1367,15 +1149,7 @@ fn directional_move_of_a_floating_group_child_reorders_inside_the_group() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["group-first", "group-second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     for command in ["focus parent", "floating enable", "focus child"] {
         let reply = crate::command::execute(f.niri_state(), command);
@@ -1412,15 +1186,7 @@ fn fullscreen_floating_group_child_hides_its_siblings() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["group-first", "group-second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     for command in [
         "focus parent",
@@ -1451,14 +1217,7 @@ fn moving_a_sticky_floating_container_on_its_output_is_refused() {
     let (mut f, _) = ipc_fixture();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     for command in ["floating toggle", "sticky toggle"] {
         let reply = crate::command::execute(f.niri_state(), command);
         assert!(reply[0].success, "{command}: {reply:?}");
@@ -1494,14 +1253,7 @@ fn moving_a_sticky_fullscreen_floating_view_on_its_output_is_refused() {
     let (mut f, _) = ipc_fixture();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     for command in ["floating enable", "sticky enable", "fullscreen enable"] {
         let reply = crate::command::execute(f.niri_state(), command);
         assert!(reply[0].success, "{command}: {reply:?}");
@@ -1536,15 +1288,7 @@ fn resizing_a_split_nested_in_a_floating_group_resizes_inside_the_group() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["group-first", "group-second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     // The group holds `group-first` and a V split wrapping `group-second`.
     for command in [
@@ -1558,34 +1302,18 @@ fn resizing_a_split_nested_in_a_floating_group_resizes_inside_the_group() {
         assert!(outcome[0].success, "{command}: {outcome:?}");
     }
 
-    let widths = |f: &mut Fixture| {
-        f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
-        ["group-first", "group-second"].map(|app_id| {
-            find_json_node_with_app_id(&tree, app_id).unwrap()["rect"]["width"]
-                .as_i64()
-                .unwrap()
-        })
-    };
-    let before = widths(&mut f);
+    let before = group_widths(&mut f);
 
     let grow = crate::command::execute(f.niri_state(), "resize grow left 100 px");
     assert!(grow[0].success, "{grow:?}");
-    let grown = widths(&mut f);
+    let grown = group_widths(&mut f);
     assert!(grown[0] < before[0], "before={before:?} after={grown:?}");
     assert!(grown[1] > before[1], "before={before:?} after={grown:?}");
 
     // `resize set` reaches the same split, in ppt of the group.
     let set = crate::command::execute(f.niri_state(), "resize set width 25 ppt");
     assert!(set[0].success, "{set:?}");
-    let after = widths(&mut f);
+    let after = group_widths(&mut f);
     assert!(after[1] < grown[1], "grown={grown:?} after={after:?}");
     assert!(after[0] > grown[0], "grown={grown:?} after={after:?}");
 }
@@ -1602,15 +1330,7 @@ fn directional_resize_of_a_floating_group_child_resizes_inside_the_group() {
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["group-first", "group-second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     for command in ["focus parent", "floating enable", "focus child"] {
         let outcome = crate::command::execute(f.niri_state(), command);
@@ -1619,23 +1339,7 @@ fn directional_resize_of_a_floating_group_child_resizes_inside_the_group() {
     let focus = crate::command::execute(f.niri_state(), r#"[app_id="^group-first$"] focus"#);
     assert!(focus[0].success, "{focus:?}");
 
-    let widths = |f: &mut Fixture| {
-        f.niri_state().ipc_refresh_layout();
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
-        ["group-first", "group-second"].map(|app_id| {
-            find_json_node_with_app_id(&tree, app_id).unwrap()["rect"]["width"]
-                .as_i64()
-                .unwrap()
-        })
-    };
-    let before = widths(&mut f);
+    let before = group_widths(&mut f);
 
     for command in [
         "resize grow left 10 px",
@@ -1653,11 +1357,11 @@ fn directional_resize_of_a_floating_group_child_resizes_inside_the_group() {
             "{command}"
         );
     }
-    assert_eq!(widths(&mut f), before);
+    assert_eq!(group_widths(&mut f), before);
 
     let grow = crate::command::execute(f.niri_state(), "resize grow right 10 px");
     assert!(grow[0].success, "{grow:?}");
-    let after = widths(&mut f);
+    let after = group_widths(&mut f);
     assert!(after[0] > before[0], "before={before:?} after={after:?}");
     assert!(after[1] < before[1], "before={before:?} after={after:?}");
 
@@ -1665,7 +1369,7 @@ fn directional_resize_of_a_floating_group_child_resizes_inside_the_group() {
     assert!(focus[0].success, "{focus:?}");
     let grow = crate::command::execute(f.niri_state(), "resize grow left 10 px");
     assert!(grow[0].success, "{grow:?}");
-    let left = widths(&mut f);
+    let left = group_widths(&mut f);
     assert!(left[1] > after[1], "after={after:?} left={left:?}");
     assert!(left[0] < after[0], "after={after:?} left={left:?}");
     f.swayward().layout.verify_invariants();
@@ -1676,15 +1380,7 @@ fn floating_group_with_focused_child(f: &mut Fixture) {
     let client = f.add_client();
     assert!(crate::command::execute(f.niri_state(), "splith")[0].success);
     for app_id in ["group-first", "group-second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     }
     for command in ["focus parent", "floating enable", "focus child"] {
         let outcome = crate::command::execute(f.niri_state(), command);
@@ -1694,14 +1390,7 @@ fn floating_group_with_focused_child(f: &mut Fixture) {
 
 fn workspace_shapes(f: &mut Fixture) -> Vec<(String, Vec<String>, Vec<String>)> {
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(f);
     fn shape(node: &serde_json::Value) -> String {
         match node["app_id"].as_str() {
             Some(app_id) => app_id.to_owned(),
@@ -2138,14 +1827,7 @@ fn moving_a_floated_wrapper_child_to_its_own_workspace_without_tiling_keeps_it()
 
 fn focused_app_id(f: &mut Fixture) -> Option<String> {
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(f);
     fn focused(node: &serde_json::Value) -> Option<String> {
         if node["focused"] == true {
             return Some(node["app_id"].as_str().unwrap_or("<container>").to_owned());
@@ -2215,14 +1897,7 @@ fn moving_a_focused_floating_group_child_to_its_own_workspace_refocuses_the_grou
 
 fn workspace_focus_order(f: &mut Fixture) -> Vec<String> {
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     let children = ["nodes", "floating_nodes"]
         .iter()
@@ -2258,15 +1933,7 @@ fn criteria_floating_enable_with_fullscreen_keeps_match_order() {
     f.add_output(1, (1280, 720));
     let client = f.add_client();
     let open = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
     open(&mut f, "two");
     assert!(crate::command::execute(f.niri_state(), "fullscreen enable")[0].success);
@@ -2278,14 +1945,7 @@ fn criteria_floating_enable_with_fullscreen_keeps_match_order() {
     assert!(outcome[0].success, "{outcome:?}");
 
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(crate::ipc::tree::describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+    let tree = bare_tree_json(&mut f);
     let floating = tree["nodes"][1]["nodes"][0]["floating_nodes"]
         .as_array()
         .unwrap()
@@ -2320,15 +1980,7 @@ fn urgent_command_marks_a_view_in_a_hidden_scratchpad_split() {
         f.add_output(1, (1280, 720));
         let client = f.add_client();
         let add = |f: &mut Fixture, app_id: &str| {
-            let window = f.client(client).create_window();
-            window.xdg_toplevel.set_app_id(app_id.into());
-            window.commit();
-            let surface = window.surface.clone();
-            f.roundtrip(client);
-            let window = f.client(client).window(&surface);
-            window.attach_new_buffer();
-            window.ack_last_and_commit();
-            f.double_roundtrip(client);
+            map_test_window(f, client, app_id);
         };
         add(&mut f, "only");
         for command in setup {
@@ -2359,17 +2011,16 @@ fn a_tiled_fixed_size_view_moves_to_a_workspace_tiled() {
     let (mut f, _) = ipc_fixture();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("fixed".into());
-    window.set_min_size(400, 300);
-    window.set_max_size(400, 300);
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(
+        &mut f,
+        client,
+        windows::WindowSpec {
+            app_id: Some("fixed"),
+            min_size: Some((400, 300)),
+            max_size: Some((400, 300)),
+            ..Default::default()
+        },
+    );
 
     for command in ["floating disable", "move container to workspace 2"] {
         let outcome = crate::command::execute(f.niri_state(), command);

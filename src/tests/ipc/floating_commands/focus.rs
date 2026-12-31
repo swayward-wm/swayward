@@ -1,3 +1,24 @@
+/// The workspace's focus list resolved to app IDs, looking the ids up among
+/// its tiling children first and its floating children after, with `con`
+/// standing in for a container.
+fn workspace_focus_app_ids(workspace: &Value) -> Vec<String> {
+    let children = workspace["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(workspace["floating_nodes"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    workspace["focus"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let child = children.iter().find(|child| child["id"] == *id).unwrap();
+            child["app_id"].as_str().unwrap_or("con").to_owned()
+        })
+        .collect::<Vec<_>>()
+}
+
 #[test]
 fn live_ipc_rectangle_roles_match_sway_relationships() {
     let expected = nested_fixture_tree();
@@ -53,24 +74,10 @@ fn border_none_zeroes_deco_and_uses_the_whole_rect_for_window() {
     let mut f = Fixture::new();
     f.add_output(1, (800, 600));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "border none")[0].success);
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+    let tree = bare_tree_json(&mut f);
     let window = &tree["nodes"][1]["nodes"][0]["nodes"][0];
     assert_eq!(
         window["deco_rect"],
@@ -109,14 +116,7 @@ fn root_focus_lists_outputs_once_in_global_mru_order() {
     let client = f.add_client();
     for output in [1, 2, 3] {
         f.niri_focus_output(output);
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
     }
 
     let root_focus = |f: &mut Fixture| {
@@ -162,14 +162,7 @@ fn criteria_focus_output_ignores_hidden_scratchpad_match_and_uses_seat_output() 
     f.add_named_output_at("left-head".into(), (800, 600), Some((0, 0)));
     f.add_named_output_at("right-head".into(), (800, 600), Some((800, 0)));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     let hidden = crate::ipc::tree::window_id(f.swayward().layout.focus().unwrap().id());
     assert!(crate::command::execute(f.niri_state(), "move scratchpad")[0].success);
 
@@ -200,14 +193,7 @@ fn criteria_focus_output_succeeds_without_an_output_and_keeps_scratchpad_hidden(
     let mut f = Fixture::new();
     f.add_output(1, (800, 600));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     let hidden = crate::ipc::tree::window_id(f.swayward().layout.focus().unwrap().id());
     assert!(crate::command::execute(f.niri_state(), "move scratchpad")[0].success);
     let output = f.swayward().layout.active_output().unwrap().clone();
@@ -246,30 +232,14 @@ fn focus_output_uses_nearest_geometry_then_wraps_to_farthest_opposite() {
         assert!(
             crate::command::execute(f.niri_state(), &format!("focus output {output}"))[0].success
         );
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(format!("{output}-window"));
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, &format!("{output}-window"));
         f.niri_state().update_keyboard_focus();
         ids.insert(output, f.swayward().layout.focus().unwrap().id());
     }
 
     assert!(crate::command::execute(f.niri_state(), "focus output east")[0].success);
     assert_eq!(f.swayward().layout.focus().unwrap().id(), ids["east"]);
-    let latest = f.client(client).create_window();
-    latest.xdg_toplevel.set_app_id("east-latest".into());
-    latest.commit();
-    let latest_surface = latest.surface.clone();
-    f.roundtrip(client);
-    let latest = f.client(client).window(&latest_surface);
-    latest.attach_new_buffer();
-    latest.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "east-latest");
     f.niri_state().update_keyboard_focus();
     ids.insert("east", f.swayward().layout.focus().unwrap().id());
     assert!(crate::command::execute(f.niri_state(), "focus output center")[0].success);
@@ -335,14 +305,7 @@ fn directional_focus_prefers_an_adjacent_output_over_local_wrapping() {
                 crate::command::execute(f.niri_state(), &format!("focus output {output}"))[0]
                     .success
             );
-            let window = f.client(client).create_window();
-            window.commit();
-            let surface = window.surface.clone();
-            f.roundtrip(client);
-            let window = f.client(client).window(&surface);
-            window.attach_new_buffer();
-            window.ack_last_and_commit();
-            f.double_roundtrip(client);
+            windows::map_window(&mut f, client, windows::WindowSpec::default());
         }
         assert!(crate::command::execute(f.niri_state(), layout)[0].success);
 
@@ -381,14 +344,7 @@ fn workspace_wrapping_uses_local_wrap_instead_of_an_adjacent_output() {
 
     assert!(crate::command::execute(f.niri_state(), "focus output source")[0].success);
     for _ in 0..2 {
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
         ids.push(f.swayward().layout.focus().unwrap().id());
     }
 
@@ -410,14 +366,7 @@ fn workspace_wrapping_allows_output_focus_from_a_focused_workspace_node() {
     let client = f.add_client();
 
     assert!(crate::command::execute(f.niri_state(), "focus output source")[0].success);
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "focus parent")[0].success);
     assert!(f
         .swayward()
@@ -450,14 +399,7 @@ fn global_fullscreen_blocks_directional_output_focus_but_workspace_fullscreen_do
             crate::command::execute(f.niri_state(), &format!("focus output {source}"))[0].success
         );
         let client = f.add_client();
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
         let mode = if global { " global" } else { "" };
         assert!(
             crate::command::execute(f.niri_state(), &format!("fullscreen enable{mode}"))[0].success
@@ -503,14 +445,7 @@ fn move_output_reports_the_missing_target() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     assert_eq!(
         crate::command::execute(f.niri_state(), "move output missing")[0]
@@ -527,14 +462,7 @@ fn move_output_accepts_direction_name_and_workspace_forms() {
     f.add_output(2, (1280, 720));
     let outputs = [f.niri_output(1).name(), f.niri_output(2).name()];
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     let focused = f.swayward().layout.focus().unwrap().id();
 
     assert!(crate::command::execute(f.niri_state(), "move output right")[0].success);
@@ -570,14 +498,7 @@ fn unfloating_a_shown_scratchpad_window_removes_it_from_the_scratchpad() {
         let mut f = Fixture::new();
         f.add_output(1, (1280, 720));
         let client = f.add_client();
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
         let id = f.swayward().layout.focus().unwrap().window.clone();
 
         assert!(crate::command::execute(f.niri_state(), "move scratchpad")[0].success);
@@ -636,14 +557,7 @@ fn an_unfocused_floating_group_does_not_report_itself_focused() {
         },
     );
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let mut focused = Vec::new();
     fn collect(node: &serde_json::Value, focused: &mut Vec<String>) {
         if node["focused"] == true {
@@ -1075,14 +989,7 @@ fn split_of_a_floated_workspace_wrapper_wraps_it_and_keeps_focus_on_it() {
         assert!(outcome.iter().all(|o| o.success), "{command}: {outcome:?}");
     }
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let floating = tree["nodes"][1]["nodes"][0]["floating_nodes"]
         .as_array()
         .unwrap();
@@ -1098,7 +1005,7 @@ fn split_of_a_floated_workspace_wrapper_wraps_it_and_keeps_focus_on_it() {
     assert_eq!(group["focused"], true);
     assert_eq!(group["nodes"][0]["app_id"], "two");
     assert_eq!(wrapper["rect"], group["rect"]);
-    swayward.layout.verify_invariants();
+    f.swayward().layout.verify_invariants();
 }
 
 #[test]
@@ -1128,14 +1035,7 @@ fn unfloating_a_split_floated_group_keeps_focus_on_the_inner_group() {
         assert!(outcome.iter().all(|o| o.success), "{command}: {outcome:?}");
     }
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     assert_eq!(workspace["floating_nodes"], serde_json::json!([]));
     let wrapper = &workspace["nodes"][0];
@@ -1146,7 +1046,7 @@ fn unfloating_a_split_floated_group_keeps_focus_on_the_inner_group() {
     assert_eq!(group["focused"], true);
     assert_eq!(group["nodes"][0]["app_id"], "three");
     assert_eq!(group["nodes"][0]["focused"], false);
-    swayward.layout.verify_invariants();
+    f.swayward().layout.verify_invariants();
 }
 
 /// Differential seeds 30869 30982 31027 31038 31081 31141 31237 31247 31381
@@ -1180,14 +1080,7 @@ fn map_after_floating_from_a_split_joins_the_split() {
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
     map(&mut f, "c");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     let shape = |node: &serde_json::Value| -> String {
         fn go(node: &serde_json::Value) -> String {
@@ -1216,14 +1109,7 @@ fn map_after_floating_from_a_split_joins_the_split() {
     // surviving parent, `a`, not the more recently focused floating view
     // (`seat_get_focus_inactive(parent)`, sway/tree/root.c:128-140).
     assert!(crate::command::execute(f.niri_state(), "move scratchpad")[0].success);
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     assert_eq!(workspace["nodes"][0]["nodes"][0]["focused"], true);
     assert_eq!(workspace["floating_nodes"][0]["focused"], false);
@@ -1458,21 +1344,7 @@ fn workspace_focus_order_matches_sway() {
         }
         let tree = get_tree(&mut f);
         let workspace = &tree["nodes"][1]["nodes"][0];
-        let children = workspace["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .chain(workspace["floating_nodes"].as_array().unwrap())
-            .collect::<Vec<_>>();
-        let focus = workspace["focus"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|id| {
-                let child = children.iter().find(|child| child["id"] == *id).unwrap();
-                child["app_id"].as_str().unwrap_or("con").to_owned()
-            })
-            .collect::<Vec<_>>();
+        let focus = workspace_focus_app_ids(workspace);
         assert_eq!(focus, *expected, "{seed}: {workspace:#}");
     }
 }
@@ -1499,16 +1371,15 @@ fn focus_parent_from_a_mapped_dialog_keeps_it_first_in_workspace_focus() {
     parent.ack_last_and_commit();
     f.double_roundtrip(client);
 
-    let child = f.client(client).create_window();
-    child.xdg_toplevel.set_app_id("dialog".into());
-    child.set_parent(Some(&parent_toplevel));
-    let child_surface = child.surface.clone();
-    child.commit();
-    f.roundtrip(client);
-    let child = f.client(client).window(&child_surface);
-    child.attach_new_buffer();
-    child.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(
+        &mut f,
+        client,
+        windows::WindowSpec {
+            app_id: Some("dialog"),
+            parent: Some(&parent_toplevel),
+            ..Default::default()
+        },
+    );
 
     for outcome in crate::command::execute(f.niri_state(), "focus parent") {
         assert!(outcome.success, "{outcome:?}");
@@ -1558,14 +1429,7 @@ fn criteria_float_from_a_focused_split_keeps_focus_on_the_split() {
         assert!(outcome.iter().all(|o| o.success), "{command}: {outcome:?}");
     }
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     let split = &workspace["nodes"][0];
     assert_eq!(split["type"], "con");
@@ -1579,7 +1443,7 @@ fn criteria_float_from_a_focused_split_keeps_focus_on_the_split() {
         workspace["focus"],
         serde_json::json!([split["id"], floater["id"]])
     );
-    swayward.layout.verify_invariants();
+    f.swayward().layout.verify_invariants();
 }
 
 /// Differential seeds 33491 33531 (diff-fam-v3-floating-toggle-fullscreen-split-chain).
@@ -1610,14 +1474,7 @@ fn floating_toggle_of_a_fullscreen_view_in_a_floating_split_tiles_the_group() {
         f.double_roundtrip(client);
     }
     f.niri_state().ipc_refresh_layout();
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     assert_eq!(workspace["floating_nodes"].as_array().unwrap().len(), 0);
     let split = &workspace["nodes"][0];
@@ -1627,7 +1484,7 @@ fn floating_toggle_of_a_fullscreen_view_in_a_floating_split_tiles_the_group() {
     assert_eq!(view["app_id"], "fixture-diff-5");
     assert_eq!(view["fullscreen_mode"], 1);
     assert_eq!(view["focused"], true);
-    swayward.layout.verify_invariants();
+    f.swayward().layout.verify_invariants();
 }
 
 /// Differential seed 33298 (diff-fam-v3-floating-fullscreen-split-focus-parent).
@@ -1902,28 +1759,9 @@ fn moved_container_focus_order_matches_sway() {
             f.double_roundtrip(client);
         }
         let tree = get_tree(&mut f);
-        let workspace = tree["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|output| output["nodes"].as_array().unwrap())
-            .find(|workspace| workspace["name"] == *workspace_name)
+        let workspace = workspace_named(&tree, workspace_name)
             .unwrap_or_else(|| panic!("{seed}: no workspace {workspace_name}: {tree:#}"));
-        let children = workspace["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .chain(workspace["floating_nodes"].as_array().unwrap())
-            .collect::<Vec<_>>();
-        let focus = workspace["focus"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|id| {
-                let child = children.iter().find(|child| child["id"] == *id).unwrap();
-                child["app_id"].as_str().unwrap_or("con").to_owned()
-            })
-            .collect::<Vec<_>>();
+        let focus = workspace_focus_app_ids(workspace);
         assert_eq!(focus, *expected, "{seed}: {workspace:#}");
         f.swayward().layout.verify_invariants();
     }
@@ -2036,17 +1874,16 @@ fn unfloating_a_fullscreen_floater_lands_after_the_tiled_view_mapped_under_it() 
     let (mut f, _) = ipc_fixture();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("fixed".into());
-    window.set_min_size(300, 200);
-    window.set_max_size(300, 200);
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(
+        &mut f,
+        client,
+        windows::WindowSpec {
+            app_id: Some("fixed"),
+            min_size: Some((300, 200)),
+            max_size: Some((300, 200)),
+            ..Default::default()
+        },
+    );
 
     assert!(crate::command::execute(f.niri_state(), "fullscreen enable")[0].success);
     f.double_roundtrip(client);

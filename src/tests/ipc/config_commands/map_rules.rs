@@ -11,24 +11,9 @@ fn translated_map_time_sticky_command_executes_for_the_mapped_window() {
     let mut fixture = Fixture::with_config(config);
     fixture.add_output(1, (800, 600));
     let client = fixture.add_client();
-    let window = fixture.client(client).create_window();
-    window.xdg_toplevel.set_app_id("sticky-map".into());
-    let surface = window.surface.clone();
-    window.commit();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    map_test_window(&mut fixture, client, "sticky-map");
 
-    let swayward = fixture.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut fixture);
     let floating = &tree["nodes"][1]["nodes"][0]["floating_nodes"][0];
     assert_eq!(floating["app_id"], "sticky-map");
     assert_eq!(floating["sticky"], true);
@@ -48,22 +33,9 @@ fn runtime_assign_applies_only_to_windows_mapped_after_registration() {
     assert!(outcome[0].success, "{outcome:?}");
     map_test_window(&mut f, client, "assigned-future");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace_for = |app_id: &str| {
-        tree["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|output| output["nodes"].as_array().unwrap())
-            .find(|workspace| find_json_node_with_app_id(workspace, app_id).is_some())
-            .unwrap()["name"]
+        workspace_with_app_id(&tree, app_id).unwrap()["name"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -86,21 +58,8 @@ fn runtime_assign_uses_the_first_matching_rule() {
     }
     map_test_window(&mut f, client, "assigned");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
-    let workspace = tree["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|output| output["nodes"].as_array().unwrap())
-        .find(|workspace| find_json_node_with_app_id(workspace, "assigned").is_some())
-        .unwrap();
+    let tree = tree_json(&mut f);
+    let workspace = workspace_with_app_id(&tree, "assigned").unwrap();
     assert_eq!(workspace["name"], "first");
 }
 
@@ -126,21 +85,8 @@ fn file_config_assignment_precedes_a_runtime_assignment() {
     );
     map_test_window(&mut f, client, "assigned");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
-    let workspace = tree["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|output| output["nodes"].as_array().unwrap())
-        .find(|workspace| find_json_node_with_app_id(workspace, "assigned").is_some())
-        .unwrap();
+    let tree = tree_json(&mut f);
+    let workspace = workspace_with_app_id(&tree, "assigned").unwrap();
     assert_eq!(workspace["name"], "configured");
 }
 
@@ -199,13 +145,7 @@ fn runtime_assign_number_matches_an_existing_workspace_by_its_digits() {
         &swayward.marks_by_container,
     ))
     .unwrap();
-    let holder = tree["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|output| output["nodes"].as_array().unwrap())
-        .find(|workspace| find_json_node_with_app_id(workspace, "assigned").is_some())
-        .unwrap();
+    let holder = workspace_with_app_id(&tree, "assigned").unwrap();
     assert_eq!(holder["name"], "3: web");
 }
 
@@ -223,21 +163,8 @@ fn runtime_assign_skips_a_missing_output_and_uses_the_next_match() {
     }
     map_test_window(&mut f, client, "assigned");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
-    let workspace = tree["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|output| output["nodes"].as_array().unwrap())
-        .find(|workspace| find_json_node_with_app_id(workspace, "assigned").is_some())
-        .unwrap();
+    let tree = tree_json(&mut f);
+    let workspace = workspace_with_app_id(&tree, "assigned").unwrap();
     assert_eq!(workspace["name"], "fallback");
 }
 
@@ -258,14 +185,7 @@ fn runtime_assign_supports_outputs() {
     );
     map_test_window(&mut f, client, "output");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let output = tree["nodes"]
         .as_array()
         .unwrap()
@@ -305,14 +225,7 @@ fn runtime_no_focus_does_not_leave_the_first_window_unfocused() {
     assert!(crate::command::execute(f.niri_state(), r#"no_focus [app_id="^first$"]"#)[0].success);
     map_test_window(&mut f, client, "first");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     assert_eq!(
         find_json_node(&tree, "con", true).unwrap()["app_id"],
         "first"
@@ -329,14 +242,7 @@ fn runtime_no_focus_applies_only_to_windows_mapped_after_registration() {
         map_test_window(&mut f, client, app_id);
     }
     let focused_app_id = |f: &mut Fixture| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(f);
         find_json_node(&tree, "con", true).unwrap()["app_id"]
             .as_str()
             .unwrap()
@@ -365,21 +271,8 @@ fn runtime_no_focus_applies_only_to_windows_mapped_after_registration() {
 }
 
 fn workspace_focus(f: &mut Fixture, name: &str) -> Vec<Value> {
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
-    let workspace = tree["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|output| output["nodes"].as_array().unwrap())
-        .find(|workspace| workspace["name"] == name)
-        .unwrap();
+    let tree = tree_json(f);
+    let workspace = workspace_named(&tree, name).unwrap();
     workspace["focus"].as_array().unwrap().clone()
 }
 
@@ -459,21 +352,8 @@ fn no_focus_view_maps_into_the_focused_floating_split() {
     map_test_window(&mut f, client, "second");
     f.niri_state().update_keyboard_focus();
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
-    let workspace = tree["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|output| output["nodes"].as_array().unwrap())
-        .find(|workspace| workspace["name"] == "1")
-        .unwrap();
+    let tree = tree_json(&mut f);
+    let workspace = workspace_named(&tree, "1").unwrap();
     assert_eq!(workspace["nodes"].as_array().unwrap().len(), 0);
     let split = &workspace["floating_nodes"][0];
     let app_ids: Vec<_> = split["nodes"]
@@ -510,15 +390,7 @@ fn for_window_opacity_applies_when_window_maps() {
     );
 
     let id = fixture.add_client();
-    let window = fixture.client(id).create_window();
-    window.xdg_toplevel.set_app_id("transparent".into());
-    let surface = window.surface.clone();
-    window.commit();
-    fixture.roundtrip(id);
-    let window = fixture.client(id).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(id);
+    map_test_window(&mut fixture, id, "transparent");
 
     assert_eq!(
         fixture.swayward().layout.focus().unwrap().command_opacity(),
@@ -547,25 +419,17 @@ fn for_window_applies_matching_command_when_window_maps() {
     );
 
     let id = fixture.add_client();
-    let window = fixture.client(id).create_window();
-    window.xdg_toplevel.set_app_id("dialog".into());
-    window.set_title("Dialog");
-    let surface = window.surface.clone();
-    window.commit();
-    fixture.roundtrip(id);
-    let window = fixture.client(id).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(id);
+    windows::map_window(
+        &mut fixture,
+        id,
+        windows::WindowSpec {
+            app_id: Some("dialog"),
+            title: Some("Dialog"),
+            ..Default::default()
+        },
+    );
 
-    let swayward = fixture.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut fixture);
     assert_eq!(
         find_json_node(&tree, "floating_con", false).unwrap()["app_id"],
         "dialog"
@@ -585,26 +449,11 @@ fn marking_a_mapped_window_runs_each_newly_matching_for_window_rule_once() {
     );
 
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("first".into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "first");
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
     let mapped = f.swayward().layout.focus().unwrap().id();
     let sticky = |f: &mut Fixture, app_id: &str| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(f);
         find_json_node_with_app_id(&tree, app_id).unwrap()["sticky"] == true
     };
     assert!(!sticky(&mut f, "first"));
@@ -615,15 +464,7 @@ fn marking_a_mapped_window_runs_each_newly_matching_for_window_rule_once() {
         "the mark-dependent action must run"
     );
 
-    let second = f.client(client).create_window();
-    second.xdg_toplevel.set_app_id("second".into());
-    second.commit();
-    let surface = second.surface.clone();
-    f.roundtrip(client);
-    let second = f.client(client).window(&surface);
-    second.attach_new_buffer();
-    second.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "second");
     assert!(crate::command::execute(f.niri_state(), "floating enable")[0].success);
     assert!(crate::command::execute(f.niri_state(), "mark trigger")[0].success);
     assert!(sticky(&mut f, "second"));
@@ -639,27 +480,8 @@ fn marking_a_mapped_window_runs_each_newly_matching_for_window_rule_once() {
     );
 }
 
-fn map_rule_window(fixture: &mut Fixture, client: super::client::ClientId, app_id: &str) {
-    let window = fixture.client(client).create_window();
-    window.xdg_toplevel.set_app_id(app_id.into());
-    let surface = window.surface.clone();
-    window.commit();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
-}
-
 fn rule_window_node(fixture: &mut Fixture, app_id: &str) -> Value {
-    let swayward = fixture.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(fixture);
     find_json_node_with_app_id(&tree, app_id).unwrap().clone()
 }
 
@@ -685,7 +507,7 @@ fn map_time_floating_rule_does_not_recurse() {
         let mut fixture = Fixture::with_config(config);
         fixture.add_output(1, (800, 600));
         let client = fixture.add_client();
-        map_rule_window(&mut fixture, client, "flip");
+        map_test_window(&mut fixture, client, "flip");
 
         let node = rule_window_node(&mut fixture, "flip");
         assert_eq!(
@@ -711,7 +533,7 @@ fn targeted_floating_toggle_does_not_rerun_map_time_rules() {
     let mut fixture = Fixture::with_config(config);
     fixture.add_output(1, (800, 600));
     let client = fixture.add_client();
-    map_rule_window(&mut fixture, client, "rerun");
+    map_test_window(&mut fixture, client, "rerun");
     let con_id = rule_window_node(&mut fixture, "rerun")["id"].clone();
     assert_eq!(
         rule_window_node(&mut fixture, "rerun")["marks"],
@@ -784,14 +606,7 @@ fn for_window_layout_wraps_the_workspace_children_instead_of_changing_the_worksp
     let client = f.add_client();
     map_test_window(&mut f, client, "tab");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     assert_eq!(workspace["layout"], "splith");
     assert_eq!(workspace["representation"], "H[T[tab]]");
@@ -820,14 +635,7 @@ fn for_window_layout_wrapper_is_raised_with_the_mapped_view() {
     );
     map_test_window(&mut f, client, "tab");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     let wrapper = &workspace["nodes"][0];
     assert_eq!(wrapper["layout"], "tabbed");
@@ -860,22 +668,10 @@ fn moving_a_for_window_split_view_away_refocuses_the_tabbed_container() {
     map_test_window(&mut f, client, "fwst-2");
     assert!(crate::command::execute(f.niri_state(), "move container to workspace next")[0].success);
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let first = find_json_node_with_app_id(&tree, "fwst-1").unwrap();
     assert_eq!(first["focused"], false);
-    let tabbed = tree["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|output| output["nodes"].as_array().unwrap())
-        .find(|workspace| find_json_node_with_app_id(workspace, "fwst-1").is_some())
+    let tabbed = workspace_with_app_id(&tree, "fwst-1")
         .map(|workspace| &workspace["nodes"][0])
         .unwrap();
     assert_eq!(tabbed["layout"], "tabbed");
@@ -902,14 +698,7 @@ fn moving_a_floated_fullscreen_view_away_refocuses_the_tabbed_container() {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
     }
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     assert_eq!(workspace["representation"], "H[T[ffm-2]]");
     assert_eq!(workspace["nodes"][0]["focused"], true);
@@ -939,14 +728,7 @@ fn for_window_layout_changes_the_floating_split_a_view_maps_into() {
     map_test_window(&mut f, client, "second");
     f.niri_state().update_keyboard_focus();
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     let split = &workspace["floating_nodes"][0];
     assert_eq!(split["layout"], "tabbed");

@@ -188,7 +188,6 @@
               "tests::ipc::mark_event_matches_captured_sway_schema"
               "tests::ipc::marks_round_trip_through_commands_get_marks_and_tree"
               "tests::ipc::normalized_fixture_comparison_rejects_every_retained_value"
-              "tests::ipc::oracle_fixture_contents_are_owned"
               "tests::ipc::reload_rereads_config_and_emits_the_sway_workspace_event"
               "tests::ipc::reloaded_gap_defaults_do_not_change_an_existing_workspace"
               "tests::ipc::tree_fixture_comparators_reject_a_missing_or_extra_child"

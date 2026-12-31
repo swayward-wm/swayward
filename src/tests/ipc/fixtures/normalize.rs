@@ -3,12 +3,6 @@ fn oracle_fixture(path: &str) -> String {
     oracle_fixture_at(&cache, path).unwrap_or_else(|error| panic!("{error}"))
 }
 
-#[test]
-fn oracle_fixture_contents_are_owned() {
-    fn assert_owned(_: String) {}
-    assert_owned(oracle_fixture("one_window.tree.json"));
-}
-
 fn oracle_fixture_at(cache: &std::path::Path, path: &str) -> Result<String, String> {
     let expected = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle.toml"))
         .lines()

@@ -12,15 +12,8 @@ fn add_two_tiled_windows(fixture: &mut Fixture) {
     }
 }
 
-fn tiled_window_rects(fixture: &mut Fixture) -> Vec<Value> {
-    let swayward = fixture.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+/// Every view rect below `root`, left to right. Ties keep tree order.
+fn tiled_rects_under(root: &Value) -> Vec<Value> {
     fn collect(value: &Value, rects: &mut Vec<Value>) {
         if value["type"] == "con" && value["app_id"].is_string() {
             rects.push(value["rect"].clone());
@@ -34,9 +27,14 @@ fn tiled_window_rects(fixture: &mut Fixture) -> Vec<Value> {
         }
     }
     let mut rects = Vec::new();
-    collect(&tree, &mut rects);
+    collect(root, &mut rects);
     rects.sort_by_key(|rect| rect["x"].as_i64().unwrap());
     rects
+}
+
+fn tiled_window_rects(fixture: &mut Fixture) -> Vec<Value> {
+    let tree = bare_tree_json(fixture);
+    tiled_rects_under(&tree)
 }
 
 /// Tiled window rects on one named workspace.
@@ -44,26 +42,7 @@ fn tiled_window_rects(fixture: &mut Fixture) -> Vec<Value> {
 /// [`tiled_window_rects`] flattens every workspace, so a test that creates a
 /// second workspace cannot use it: the two sets interleave under the sort.
 fn tiled_window_rects_on(fixture: &mut Fixture, workspace: &str) -> Vec<Value> {
-    let swayward = fixture.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
-    fn collect(value: &Value, rects: &mut Vec<Value>) {
-        if value["type"] == "con" && value["app_id"].is_string() {
-            rects.push(value["rect"].clone());
-        }
-        for key in ["nodes", "floating_nodes"] {
-            if let Some(children) = value[key].as_array() {
-                for child in children {
-                    collect(child, rects);
-                }
-            }
-        }
-    }
+    let tree = bare_tree_json(fixture);
     fn find_ws<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
         if value["type"] == "workspace" && value["name"] == name {
             return Some(value);
@@ -80,10 +59,7 @@ fn tiled_window_rects_on(fixture: &mut Fixture, workspace: &str) -> Vec<Value> {
         None
     }
     let ws = find_ws(&tree, workspace).expect("workspace not in tree");
-    let mut rects = Vec::new();
-    collect(ws, &mut rects);
-    rects.sort_by_key(|rect| rect["x"].as_i64().unwrap());
-    rects
+    tiled_rects_under(ws)
 }
 
 #[test]
@@ -350,14 +326,7 @@ fn workspace_gaps_are_per_exact_name_and_clamp_outer_to_inner() {
 }
 
 fn workspace_rect_named(fixture: &mut Fixture, name: &str) -> Value {
-    let swayward = fixture.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+    let tree = bare_tree_json(fixture);
     fn find(value: &Value, name: &str) -> Option<Value> {
         if value["type"] == "workspace" && value["name"] == name {
             return Some(value["rect"].clone());
@@ -436,14 +405,7 @@ fn fullscreen_percent_is_measured_against_the_gapped_workspace() {
     assert!(crate::command::execute(fixture.niri_state(), "fullscreen enable")[0].success);
     assert!(crate::command::execute(fixture.niri_state(), "gaps inner current set 10")[0].success);
 
-    let swayward = fixture.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+    let tree = bare_tree_json(&mut fixture);
     let view = &tree["nodes"][1]["nodes"][0]["nodes"][0];
     assert_eq!(view["fullscreen_mode"], 1);
     assert_eq!(
@@ -551,14 +513,7 @@ fn gaps_rearrange_a_global_fullscreen_view_into_its_slot() {
             .success
     );
 
-    let swayward = fixture.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &Default::default(),
-        &Default::default(),
-    ))
-    .unwrap();
+    let tree = bare_tree_json(&mut fixture);
     let view = &tree["nodes"][1]["nodes"][0]["nodes"][0];
     assert_eq!(view["fullscreen_mode"], 2);
     assert_eq!(
