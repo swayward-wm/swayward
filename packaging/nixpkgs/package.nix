@@ -80,10 +80,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
     seatd
     wayland
   ]
+  # Cargo features `systemd` and `xdp-gnome-screencast` both imply `dbus`
   ++ lib.optional (withDbus || withScreencastSupport || withSystemd) dbus
   ++ lib.optional withScreencastSupport pipewire
-  ++ lib.optional withSystemd systemdLibs
-  ++ lib.optional (!withSystemd) eudev;
+  ++ [ (if withSystemd then systemdLibs else eudev) ];
 
   buildFeatures =
     lib.optional withDbus "dbus"
