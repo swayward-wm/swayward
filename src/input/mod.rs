@@ -203,11 +203,9 @@ impl State {
             self.swayward.reset_pointer_inactivity_timer();
         }
 
-        let hide_hotkey_overlay =
-            self.swayward.hotkey_overlay.is_open() && should_hide_hotkey_overlay(&event);
-
-        let hide_exit_confirm_dialog =
-            self.swayward.exit_confirm_dialog.is_open() && should_hide_exit_confirm_dialog(&event);
+        let dismisses_ui = dismisses_transient_ui(&event);
+        let hide_hotkey_overlay = self.swayward.hotkey_overlay.is_open() && dismisses_ui;
+        let hide_exit_confirm_dialog = self.swayward.exit_confirm_dialog.is_open() && dismisses_ui;
 
         let mut consumed_by_a11y = false;
         use InputEvent::*;

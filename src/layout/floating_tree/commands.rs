@@ -32,6 +32,45 @@ impl Axis {
     }
 }
 
+/// The preset a width or height toggle should land on.
+///
+/// `remembered` is the index an earlier toggle stored on the tile, which simply
+/// advances by one. Without it, the nearest preset strictly larger (or, going
+/// backwards, strictly smaller) than the tile's current size wins, with a pixel
+/// of allowance for fractional scaling, and the search wraps to the end it came
+/// from. `presets` is never empty: config merging always leaves a default list.
+fn next_preset_idx(
+    presets: &[PresetSize],
+    available_size: f64,
+    remembered: Option<usize>,
+    current_tile: f64,
+    current_window: f64,
+    forwards: bool,
+) -> usize {
+    let len = presets.len();
+    if let Some(idx) = remembered {
+        return (idx + if forwards { 1 } else { len - 1 }) % len;
+    }
+
+    let mut it = presets
+        .iter()
+        .map(|preset| resolve_preset_size(*preset, available_size));
+
+    if forwards {
+        it.position(|resolved| match resolved {
+            ResolvedSize::Tile(resolved) => current_tile + 1. < resolved,
+            ResolvedSize::Window(resolved) => current_window + 1. < resolved,
+        })
+        .unwrap_or(0)
+    } else {
+        it.rposition(|resolved| match resolved {
+            ResolvedSize::Tile(resolved) => resolved + 1. < current_tile,
+            ResolvedSize::Window(resolved) => resolved + 1. < current_window,
+        })
+        .unwrap_or(len - 1)
+    }
+}
+
 impl<W: LayoutElement> FloatingLayout<W> {
     pub fn add_tile(&mut self, mut tile: Tile<W>, activate: bool) {
         tile.update_config(self.view_size, self.scale, self.options.clone());
@@ -349,43 +388,15 @@ impl<W: LayoutElement> FloatingLayout<W> {
             return;
         };
 
-        let available_size = self.working_area.size.w;
-
-        let len = self.options.layout.preset_column_widths.len();
         let tile = &self.standalone(idx).tile;
-        let preset_idx = if let Some(idx) = tile.layers.floating_preset_width_idx {
-            (idx + if forwards { 1 } else { len - 1 }) % len
-        } else {
-            let current_window = tile.window_expected_or_current_size().w;
-            let current_tile = tile.tile_expected_or_current_size().w;
-
-            let mut it = self
-                .options
-                .layout
-                .preset_column_widths
-                .iter()
-                .map(|preset| resolve_preset_size(*preset, available_size));
-
-            if forwards {
-                it.position(|resolved| {
-                    match resolved {
-                        // Some allowance for fractional scaling purposes.
-                        ResolvedSize::Tile(resolved) => current_tile + 1. < resolved,
-                        ResolvedSize::Window(resolved) => current_window + 1. < resolved,
-                    }
-                })
-                .unwrap_or(0)
-            } else {
-                it.rposition(|resolved| {
-                    match resolved {
-                        // Some allowance for fractional scaling purposes.
-                        ResolvedSize::Tile(resolved) => resolved + 1. < current_tile,
-                        ResolvedSize::Window(resolved) => resolved + 1. < current_window,
-                    }
-                })
-                .unwrap_or(len - 1)
-            }
-        };
+        let preset_idx = next_preset_idx(
+            &self.options.layout.preset_column_widths,
+            self.working_area.size.w,
+            tile.layers.floating_preset_width_idx,
+            tile.tile_expected_or_current_size().w,
+            tile.window_expected_or_current_size().w,
+            forwards,
+        );
 
         let preset = self.options.layout.preset_column_widths[preset_idx];
         self.set_window_width(
@@ -420,43 +431,15 @@ impl<W: LayoutElement> FloatingLayout<W> {
             return;
         };
 
-        let available_size = self.working_area.size.h;
-
-        let len = self.options.layout.preset_window_heights.len();
         let tile = &self.standalone(idx).tile;
-        let preset_idx = if let Some(idx) = tile.layers.floating_preset_height_idx {
-            (idx + if forwards { 1 } else { len - 1 }) % len
-        } else {
-            let current_window = tile.window_expected_or_current_size().h;
-            let current_tile = tile.tile_expected_or_current_size().h;
-
-            let mut it = self
-                .options
-                .layout
-                .preset_window_heights
-                .iter()
-                .map(|preset| resolve_preset_size(*preset, available_size));
-
-            if forwards {
-                it.position(|resolved| {
-                    match resolved {
-                        // Some allowance for fractional scaling purposes.
-                        ResolvedSize::Tile(resolved) => current_tile + 1. < resolved,
-                        ResolvedSize::Window(resolved) => current_window + 1. < resolved,
-                    }
-                })
-                .unwrap_or(0)
-            } else {
-                it.rposition(|resolved| {
-                    match resolved {
-                        // Some allowance for fractional scaling purposes.
-                        ResolvedSize::Tile(resolved) => resolved + 1. < current_tile,
-                        ResolvedSize::Window(resolved) => resolved + 1. < current_window,
-                    }
-                })
-                .unwrap_or(len - 1)
-            }
-        };
+        let preset_idx = next_preset_idx(
+            &self.options.layout.preset_window_heights,
+            self.working_area.size.h,
+            tile.layers.floating_preset_height_idx,
+            tile.tile_expected_or_current_size().h,
+            tile.window_expected_or_current_size().h,
+            forwards,
+        );
 
         let preset = self.options.layout.preset_window_heights[preset_idx];
         self.set_window_height(

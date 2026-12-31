@@ -114,67 +114,32 @@ impl State {
                 self.swayward.queue_redraw_all();
             }
             Action::FocusMonitorLeft => {
-                if let Some(output) = self.swayward.output_left() {
-                    self.swayward.layout.focus_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                    self.swayward.layer_shell_on_demand_focus = None;
-                }
+                let output = self.swayward.output_left();
+                self.focus_monitor(output);
             }
             Action::FocusMonitorRight => {
-                if let Some(output) = self.swayward.output_right() {
-                    self.swayward.layout.focus_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                    self.swayward.layer_shell_on_demand_focus = None;
-                }
+                let output = self.swayward.output_right();
+                self.focus_monitor(output);
             }
             Action::FocusMonitorDown => {
-                if let Some(output) = self.swayward.output_down() {
-                    self.swayward.layout.focus_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                    self.swayward.layer_shell_on_demand_focus = None;
-                }
+                let output = self.swayward.output_down();
+                self.focus_monitor(output);
             }
             Action::FocusMonitorUp => {
-                if let Some(output) = self.swayward.output_up() {
-                    self.swayward.layout.focus_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                    self.swayward.layer_shell_on_demand_focus = None;
-                }
+                let output = self.swayward.output_up();
+                self.focus_monitor(output);
             }
             Action::FocusMonitorPrevious => {
-                if let Some(output) = self.swayward.output_previous() {
-                    self.swayward.layout.focus_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                    self.swayward.layer_shell_on_demand_focus = None;
-                }
+                let output = self.swayward.output_previous();
+                self.focus_monitor(output);
             }
             Action::FocusMonitorNext => {
-                if let Some(output) = self.swayward.output_next() {
-                    self.swayward.layout.focus_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                    self.swayward.layer_shell_on_demand_focus = None;
-                }
+                let output = self.swayward.output_next();
+                self.focus_monitor(output);
             }
             Action::FocusMonitor(output) => {
-                if let Some(output) = self.swayward.output_by_name_match(&output).cloned() {
-                    self.swayward.layout.focus_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                    self.swayward.layer_shell_on_demand_focus = None;
-                }
+                let output = self.swayward.output_by_name_match(&output).cloned();
+                self.focus_monitor(output);
             }
             Action::MoveWindowToMonitorLeft => {
                 if let Some(current_output) = self.swayward.screenshot_ui.selection_output() {
@@ -404,52 +369,28 @@ impl State {
                 }
             }
             Action::MoveWorkspaceToMonitorLeft => {
-                if let Some(output) = self.swayward.output_left() {
-                    self.swayward.layout.move_workspace_to_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                }
+                let output = self.swayward.output_left();
+                self.move_workspace_to_monitor(output);
             }
             Action::MoveWorkspaceToMonitorRight => {
-                if let Some(output) = self.swayward.output_right() {
-                    self.swayward.layout.move_workspace_to_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                }
+                let output = self.swayward.output_right();
+                self.move_workspace_to_monitor(output);
             }
             Action::MoveWorkspaceToMonitorDown => {
-                if let Some(output) = self.swayward.output_down() {
-                    self.swayward.layout.move_workspace_to_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                }
+                let output = self.swayward.output_down();
+                self.move_workspace_to_monitor(output);
             }
             Action::MoveWorkspaceToMonitorUp => {
-                if let Some(output) = self.swayward.output_up() {
-                    self.swayward.layout.move_workspace_to_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                }
+                let output = self.swayward.output_up();
+                self.move_workspace_to_monitor(output);
             }
             Action::MoveWorkspaceToMonitorPrevious => {
-                if let Some(output) = self.swayward.output_previous() {
-                    self.swayward.layout.move_workspace_to_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                }
+                let output = self.swayward.output_previous();
+                self.move_workspace_to_monitor(output);
             }
             Action::MoveWorkspaceToMonitorNext => {
-                if let Some(output) = self.swayward.output_next() {
-                    self.swayward.layout.move_workspace_to_output(&output);
-                    if !self.maybe_warp_cursor_to_focus_centered() {
-                        self.move_cursor_to_output(&output);
-                    }
-                }
+                let output = self.swayward.output_next();
+                self.move_workspace_to_monitor(output);
             }
             Action::MoveWorkspaceToMonitor(new_output) => {
                 if let Some(new_output) = self.swayward.output_by_name_match(&new_output).cloned() {
@@ -461,6 +402,37 @@ impl State {
                 }
             }
             _ => error!(?action, "misrouted action"),
+        }
+    }
+
+    /// Focus `output`, warp the cursor onto it when focusing did not already
+    /// move the cursor there, and drop any on-demand layer focus.
+    ///
+    /// `None` means the action named no existing monitor, in which case nothing
+    /// happens at all - in particular the layer focus survives.
+    fn focus_monitor(&mut self, output: Option<Output>) {
+        let Some(output) = output else {
+            return;
+        };
+        self.swayward.layout.focus_output(&output);
+        if !self.maybe_warp_cursor_to_focus_centered() {
+            self.move_cursor_to_output(&output);
+        }
+        self.swayward.layer_shell_on_demand_focus = None;
+    }
+
+    /// Move the active workspace to `output` and follow it with the cursor.
+    ///
+    /// The directional and cycling variants warp whether or not the move
+    /// happened; `MoveWorkspaceToMonitor(name)` gates the warp on success and so
+    /// does not use this.
+    fn move_workspace_to_monitor(&mut self, output: Option<Output>) {
+        let Some(output) = output else {
+            return;
+        };
+        self.swayward.layout.move_workspace_to_output(&output);
+        if !self.maybe_warp_cursor_to_focus_centered() {
+            self.move_cursor_to_output(&output);
         }
     }
 }
