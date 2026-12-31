@@ -412,14 +412,6 @@ impl<W: LayoutElement> Monitor<W> {
         })
     }
 
-    pub fn find_named_workspace_index(&self, workspace_name: &str) -> Option<usize> {
-        self.workspaces.iter().position(|ws| {
-            ws.name
-                .as_ref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(workspace_name))
-        })
-    }
-
     pub fn active_workspace(&mut self) -> &mut Workspace<W> {
         &mut self.workspaces[self.active_workspace_idx]
     }
@@ -611,10 +603,6 @@ impl<W: LayoutElement> Monitor<W> {
                 .retain(|candidate| *candidate != id);
             self.workspace_focus_history.insert(0, id);
         }
-    }
-
-    pub fn add_workspace_top(&mut self) {
-        self.add_workspace_at(0);
     }
 
     pub fn add_workspace_bottom(&mut self) {
@@ -965,8 +953,9 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn insert_workspace(&mut self, ws: Workspace<W>, idx: usize, activate: bool) {
+        // `attach_workspace` already clears the switch and runs the destruction
+        // sweep, and nothing here can make another workspace eligible.
         self.attach_workspace(ws, idx, activate);
-        self.clean_up_workspaces();
     }
 
     /// Destroy empty workspaces that focus has left, then re-sort.
