@@ -42,16 +42,16 @@
 
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "swayward";
-  version = "26.12.1";
+  version = "26.12.2";
 
   src = fetchFromGitHub {
     owner = "swayward-wm";
     repo = "swayward";
     tag = "swayward-v${finalAttrs.version}";
-    hash = "sha256-KM11WiSatYZkAadvSAby44pItfyQpuQNqE3GAElzd/w=";
+    hash = "sha256-yHpplc9KigosnPsLNxTLVvzzeeH9M4H2bNjjXS5SraA=";
   };
 
-  cargoHash = "sha256-RbhXUuK6d7EKAprbSSKp7kqcE/KmKX20EZZgqZezT1Y=";
+  cargoHash = "sha256-mFokMlTeO6qZCd67D/2pwIoMrVF9A2d/zssY05878tA=";
 
   __structuredAttrs = true;
   strictDeps = true;
