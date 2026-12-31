@@ -70,7 +70,9 @@ pub(super) fn query_reply(state: &State, msg_type: MessageType) -> Option<Vec<u8
             to_reply(&all_marks)
         }
         MessageType::GetBindingModes => binding_modes(&swayward.config.borrow()).into_bytes(),
-        MessageType::GetBindingState => binding_state(&swayward.binding_mode).into_bytes(),
+        MessageType::GetBindingState => serde_json::json!({"name": &swayward.binding_mode})
+            .to_string()
+            .into_bytes(),
         MessageType::GetInputs => {
             serde_json::to_vec(&describe_inputs(swayward)).unwrap_or_else(|_| b"[]".to_vec())
         }
@@ -99,10 +101,6 @@ pub(super) fn binding_modes(config: &swayward_config::Config) -> String {
         .chain(config.binding_modes.iter().map(|mode| mode.name.as_str()))
         .collect::<Vec<_>>();
     serde_json::to_string(&modes).unwrap_or_else(|_| "[]".into())
-}
-
-pub(super) fn binding_state(mode: &str) -> String {
-    serde_json::json!({"name": mode}).to_string()
 }
 
 pub(crate) fn keyboard_layouts(state: &mut State) -> Option<KeyboardLayouts> {

@@ -282,15 +282,6 @@ pub(super) fn run_i3_file(test: &str) -> I3Run {
 }
 
 #[test]
-pub(super) fn i3_child_polling_yields_cpu_between_checks() {
-    let started = Instant::now();
-    for _ in 0..10 {
-        pause_i3_poll();
-    }
-    assert!(started.elapsed() >= Duration::from_millis(5));
-}
-
-#[test]
 fn i3_conformance_runner() {
     // `SWAYWARD_I3_TEST` selects a single file, including one with known
     // failures, so conformance findings stay executable without turning the

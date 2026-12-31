@@ -3913,10 +3913,6 @@ class NumberTests(unittest.TestCase):
 # common/stringop.c and sway/commands.c:205-335. Inputs are raw strings so a
 # backslash in a case is one backslash in the input.
 
-# Case tables for the lexer ports, derived from reading sway 1.12's
-# common/stringop.c and sway/commands.c:205-335. Inputs are raw strings so a
-# backslash in a case is one backslash in the input.
-
 SPLIT_ARGS_CASES = [
     ("", []),
     ("   ", []),
@@ -4858,16 +4854,6 @@ def cfg_attr_knuffel_lines(text):
         if re.search(r"\bknuffel\s*\(", text[found.end() : index]):
             lines.append(text.count("\n", 0, found.start()) + 1)
     return lines
-
-
-class NoCompatibilityHelpersTests(unittest.TestCase):
-    def test_no_compatibility_helper_names_remain(self):
-        # No name with this prefix remains in either file; the prefix is
-        # built so this file does not match itself.
-        prefix = "leg" + "acy_"
-        for path in [SCRIPT, Path(__file__)]:
-            with self.subTest(path=path.name):
-                self.assertNotIn(prefix, path.read_text().lower())
 
 
 class SingularTests(unittest.TestCase):

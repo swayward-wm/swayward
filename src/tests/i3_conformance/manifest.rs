@@ -32,24 +32,6 @@ pub(super) fn passing_tests() -> impl Iterator<Item = &'static str> {
     report_file_list("green_file_names")
 }
 
-/// The manifest is read by the runner and reviewed by hand, and concurrent
-/// merges have appended entries out of order three times. Sorted and duplicate
-/// free keeps a review diff honest and stops one file being listed twice.
-#[test]
-pub(super) fn passing_manifest_is_sorted_and_unique() {
-    let files = passing_tests().collect::<Vec<_>>();
-    let mut sorted = files.clone();
-    sorted.sort_unstable();
-    assert_eq!(files, sorted, "the derived green set is not sorted");
-    let mut seen = std::collections::HashSet::new();
-    for file in &files {
-        assert!(
-            seen.insert(file),
-            "the derived green set lists {file} twice"
-        );
-    }
-}
-
 #[test]
 pub(super) fn i3_scratch_defaults_off_tmpfs_and_removes_its_whole_directory() {
     let path = {

@@ -187,12 +187,15 @@ def main():
         raise RuntimeError("the backend did not create a second output")
     hotplug_output = outputs[-1]["name"]
 
+    command_cases = 0
+    wire_cases = 0
     if not args.skip_fuzz:
         print("command fuzz: seeds 10000..10199", flush=True)
         for seed in range(10_000, 10_200):
             for command in command_fuzz_cases(seed):
                 ipc(sock_path, "command", command)
                 healthy(sock_path, f"command seed={seed}")
+                command_cases += 1
         print("wire fuzz: seeds 20000..20199", flush=True)
         cases = wire_fuzz_cases()
         for seed in range(20_000, 20_200):
@@ -201,6 +204,7 @@ def main():
             for case in shuffled:
                 exercise_wire(sock_path, case)
                 healthy(sock_path, f"wire seed={seed}")
+                wire_cases += 1
 
     expected_apps = tuple(f"soak-{number}" for number in range(1, 6))
     for app_id in expected_apps:
@@ -276,8 +280,8 @@ def main():
 
     healthy(sock_path, "final")
     print(
-        f"SOAK_OK command_cases={0 if args.skip_fuzz else 9600} "
-        f"wire_cases={0 if args.skip_fuzz else 3200} random_commands={args.commands} "
+        f"SOAK_OK command_cases={command_cases} "
+        f"wire_cases={wire_cases} random_commands={args.commands} "
         f"hotplug_commands={hotplug_commands} outputs={len(outputs)}",
         flush=True,
     )

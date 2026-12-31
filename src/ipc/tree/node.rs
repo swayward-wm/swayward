@@ -278,7 +278,7 @@ fn leaf_frame(context: LeafFrameContext) -> ViewFrame {
         ViewFrame {
             rect: offset_rect(rect, workspace_rect),
             border: ipc_border(border.0),
-            border_width: ipc_border_width(border),
+            border_width: i32::from(border.1),
             has_titlebar,
             edges: border_edges,
         }
@@ -396,10 +396,6 @@ pub(super) fn empty_tiling_node(rect: Rect) -> Node {
         focused: false,
         properties: NodeProperties::None {},
     })
-}
-
-pub(super) fn ipc_border_width(border: (swayward_ipc::command::BorderStyle, u16)) -> i32 {
-    i32::from(border.1)
 }
 
 pub(super) fn ipc_border(style: swayward_ipc::command::BorderStyle) -> NodeBorder {
