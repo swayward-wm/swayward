@@ -214,7 +214,7 @@ enum Op {
     Last,
     SetScope(#[proptest(strategy = "arbitrary_scope()")] MruScope),
     SetFilter(#[proptest(strategy = "arbitrary_filter()")] MruFilter),
-    Remove(#[proptest(strategy = "1..10usize")] usize),
+    Remove(#[proptest(strategy = "0..10usize")] usize),
 }
 
 impl Op {

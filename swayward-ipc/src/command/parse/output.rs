@@ -66,7 +66,7 @@ pub(super) fn parse_output_command(args: &[&str]) -> Result<Command, ParseError>
             .iter()
             .find(|(names, _)| names.contains(&lowercase.as_str()))
         else {
-            return Err(output_subcommand(name));
+            return Err(output_subcommand(name, rest));
         };
         let (action, consumed) = parse(target, rest)?;
         action.validate()?;
@@ -82,7 +82,7 @@ pub(super) fn parse_output_command(args: &[&str]) -> Result<Command, ParseError>
         }
         args = rest
             .get(consumed..)
-            .ok_or_else(|| output_subcommand(name))?;
+            .ok_or_else(|| output_subcommand(name, rest))?;
     }
 
     Ok(Command::Output {

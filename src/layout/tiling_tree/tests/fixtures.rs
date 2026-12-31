@@ -1,4 +1,7 @@
+use std::cell::{OnceCell, RefCell};
+
 use super::*;
+use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::utils::transaction::Transaction;
 use crate::window::ResolvedWindowRules;
 
@@ -16,6 +19,8 @@ pub(super) struct TestWindowInner {
     pub(super) bounds: Cell<Option<Size<i32, Logical>>>,
     pub(super) rules: ResolvedWindowRules,
     pub(super) urgent: Cell<bool>,
+    pub(super) sizing_mode: Cell<SizingMode>,
+    pub(super) animation_snapshot: RefCell<Option<LayoutElementRenderSnapshot>>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,7 +45,26 @@ impl TestWindow {
             bounds: Cell::new(None),
             rules,
             urgent: Cell::new(false),
+            sizing_mode: Cell::new(SizingMode::Normal),
+            animation_snapshot: RefCell::new(None),
         }))
+    }
+
+    /// Commits `size` in `mode`, leaving behind the animation snapshot a real client's commit
+    /// would, so that the next `Tile::update_window()` starts a resize animation.
+    pub(super) fn commit_animated(&self, size: Size<i32, Logical>, mode: SizingMode) {
+        self.0.animation_snapshot.replace(Some(RenderSnapshot {
+            contents: Vec::new(),
+            contents_with_blocked_out_bg: None,
+            blocked_out_contents: Vec::new(),
+            block_out_from: None,
+            size: self.0.size.get().to_f64(),
+            texture: OnceCell::new(),
+            texture_with_blocked_out_bg: Default::default(),
+            blocked_out_texture: OnceCell::new(),
+        }));
+        self.0.size.set(size);
+        self.0.sizing_mode.set(mode);
     }
 }
 
@@ -168,7 +192,7 @@ impl LayoutElement for TestWindow {
     fn set_active_in_column(&mut self, _: bool) {}
     fn set_floating(&mut self, _: bool) {}
     fn sizing_mode(&self) -> SizingMode {
-        SizingMode::Normal
+        self.0.sizing_mode.get()
     }
     fn pending_sizing_mode(&self) -> SizingMode {
         self.0.requested_mode.get()
@@ -184,7 +208,7 @@ impl LayoutElement for TestWindow {
         &self.0.rules
     }
     fn take_animation_snapshot(&mut self) -> Option<LayoutElementRenderSnapshot> {
-        None
+        self.0.animation_snapshot.take()
     }
     fn set_interactive_resize(&mut self, data: Option<InteractiveResizeData>) {
         self.0.interactive_resize.set(data);

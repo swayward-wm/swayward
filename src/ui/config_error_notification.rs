@@ -186,10 +186,7 @@ fn render(
     let mut text = error_text(true);
     let mut border_color = (1., 0.3, 0.3);
     if let Some(path) = created_path {
-        text = format!(
-            "Created a default config file at \
-             <span face='monospace' bgcolor='#000000'>{path:?}</span>",
-        );
+        text = created_text(path);
         border_color = (0.5, 1., 0.5);
     };
 
@@ -255,4 +252,33 @@ pub fn error_text(markup: bool) -> String {
     };
 
     format!("Failed to parse the config file. Please run {command} to see the errors.")
+}
+
+/// The notification markup announcing a freshly created config file.
+fn created_text(path: &Path) -> String {
+    // Path's Debug impl escapes quotes and non-printables, but not the markup-significant `&`,
+    // `<` and `>`, all of which are legal in a path. Pango would then refuse to parse the markup
+    // and leave the layout empty.
+    let path = pangocairo::glib::markup_escape_text(&format!("{path:?}"));
+    format!(
+        "Created a default config file at \
+         <span face='monospace' bgcolor='#000000'>{path}</span>",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn created_text_is_valid_markup_for_a_path_with_markup_characters() {
+        let path = Path::new("/home/a&b/<c>/config.kdl");
+        let text = created_text(path);
+        assert!(
+            text.contains("/home/a&amp;b/&lt;c&gt;/config.kdl"),
+            "{text}"
+        );
+        let (_attrs, plain, _accel) = pangocairo::pango::parse_markup(&text, '\0').unwrap();
+        assert!(plain.contains("/home/a&b/<c>/config.kdl"), "{plain}");
+    }
 }

@@ -95,13 +95,37 @@ pub(super) fn parse_gaps_kind(kind: &str) -> Option<(bool, Sides)> {
     })
 }
 
+/// Everything C's `strtol(raw, &end, 10)` leaves for its caller to test.
+///
+/// Sway's settings read the value and `end`; the two that check their input
+/// closely also test `errno` for `ERANGE` and compare `end` with the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Strtol<'a> {
+    /// The converted value, saturated at the `long` range as strtol does.
+    pub value: i64,
+    /// The input from `end` on: what the conversion did not consume.
+    pub rest: &'a str,
+    /// `end == raw`: no digits were consumed, and `value` is 0.
+    pub no_digits: bool,
+    /// `errno == ERANGE`: the number is outside the `long` range and `value`
+    /// is the limit it saturated at.
+    pub out_of_range: bool,
+}
+
 /// C's `strtol(raw, &end, 10)`: optional leading whitespace and sign, then
 /// as many decimal digits as follow, saturating at the `long` range as
-/// strtol does. Returns the value and the unparsed rest; with no digits the
-/// value is 0 and the rest is the whole input, as strtol leaves `end` at the
-/// start.
-pub fn strtol(raw: &str) -> (i64, &str) {
-    let trimmed = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+/// strtol does. With no digits the value is 0 and the rest is the whole
+/// input, as strtol leaves `end` at the start.
+pub fn strtol_full(raw: &str) -> Strtol<'_> {
+    let no_digits = Strtol {
+        value: 0,
+        rest: raw,
+        no_digits: true,
+        out_of_range: false,
+    };
+    // Match C's `isspace`, which includes vertical tab (`\x0b`) alongside
+    // Rust's `is_ascii_whitespace()`.
+    let trimmed = raw.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
     let (negative, unsigned) = match (trimmed.strip_prefix('-'), trimmed.strip_prefix('+')) {
         (Some(digits), _) => (true, digits),
         (None, Some(digits)) => (false, digits),
@@ -109,19 +133,31 @@ pub fn strtol(raw: &str) -> (i64, &str) {
     };
     let digit_len = unsigned.bytes().take_while(u8::is_ascii_digit).count();
     let Some((digits, rest)) = unsigned.split_at_checked(digit_len) else {
-        return (0, raw);
+        return no_digits;
     };
     if digits.is_empty() {
-        return (0, raw);
+        return no_digits;
     }
+    // Stop one past the magnitude of LONG_MIN, so that a number too large in
+    // either direction stays out of the `long` range after the sign.
+    let limit = i128::from(i64::MAX) + 2;
     let value = digits.bytes().fold(0i128, |value, digit| {
-        (value * 10 + i128::from(digit - b'0')).min(i128::from(i64::MAX) + 1)
+        (value * 10 + i128::from(digit - b'0')).min(limit)
     });
     let value = if negative { -value } else { value };
-    (
-        value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+    Strtol {
+        value: value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
         rest,
-    )
+        no_digits: false,
+        out_of_range: value < i128::from(i64::MIN) || value > i128::from(i64::MAX),
+    }
+}
+
+/// The value and unparsed rest of [`strtol_full`], for the callers that read
+/// strtol as sway's own helpers do and ignore `errno`.
+pub fn strtol(raw: &str) -> (i64, &str) {
+    let parsed = strtol_full(raw);
+    (parsed.value, parsed.rest)
 }
 
 /// C's `(int)strtol(raw, &end, 10)` with `*end == '\0'` required, as sway's
@@ -345,11 +381,14 @@ pub(super) fn force_display_urgency_hint(rest: &[&str]) -> Result<Command, Parse
     let [value, rest @ ..] = rest else {
         return Err(USAGE.into());
     };
-    let value = value
-        .strip_suffix("ms")
-        .unwrap_or(value)
-        .parse::<i64>()
-        .map_err(|_| "timeout integer invalid".to_owned())? as i32;
+    // Unlike the settings that go through strtol_int, this one checks `errno` and `end` itself:
+    // leading whitespace is skipped and the long is cast to int, but an out-of-range number
+    // (ERANGE) and an argument with no digits at all, such as a bare "ms", are both rejected.
+    let parsed = strtol_full(value.strip_suffix("ms").unwrap_or(value));
+    if parsed.no_digits || parsed.out_of_range || !parsed.rest.is_empty() {
+        return Err("timeout integer invalid".into());
+    }
+    let value = parsed.value as i32;
     if rest.first().is_some_and(|unit| *unit != "ms") {
         return Err(USAGE.into());
     }

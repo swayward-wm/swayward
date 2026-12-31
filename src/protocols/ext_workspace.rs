@@ -316,23 +316,14 @@ fn refresh_workspace(
                 state_changed = true;
             }
 
-            // Recreate means name got changed or unset (meaning data.name is back to ws_idx).
-            let check = recreate
-                || if data.id.is_some() {
-                    // True means workspace got named, going from ws_idx to name.
-                    id_set
-                } else {
-                    // The workspace is unnamed, check if ws_idx changed.
-                    coordinates_changed
-                };
+            // Recompute the display name unconditionally. An unnamed workspace derives its
+            // display name from its sway number, which can be assigned (or change) while the id,
+            // the index and the coordinates all stay the same.
             let mut name_changed = false;
-            if check {
-                let new_name = ws.sway_display_name(ws_idx);
-                // This will likely be true, except if the workspace got named its index.
-                if data.name != new_name {
-                    data.name = new_name;
-                    name_changed = true;
-                }
+            let new_name = ws.sway_display_name(ws_idx);
+            if data.name != new_name {
+                data.name = new_name;
+                name_changed = true;
             }
 
             let mut output_changed = false;

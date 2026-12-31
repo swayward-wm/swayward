@@ -78,6 +78,17 @@ pub struct Tile<W: LayoutElement> {
     titlebar_owned_by_parent: bool,
     decorated_corners: DecoratedCorners,
 
+    /// The decoration insets the tile was last drawn with, remembered before a change takes
+    /// effect.
+    ///
+    /// A tile's insets depend on state that changes before the client commits the new size:
+    /// the tiling tree applies the new edge flags and tab-strip ownership at configure time
+    /// (`apply_tile_decorations`), and `sizing_mode` follows the window at commit. An animated
+    /// resize starts from the previous content size, so it needs the insets that content was
+    /// drawn with, not the ones that only the next frame will use. Consumed by
+    /// [`Tile::update_window`].
+    prev_decoration_insets: Option<(f64, f64, f64, f64)>,
+
     /// The focus ring around the window.
     focus_ring: FocusRing,
 
@@ -340,6 +351,7 @@ impl<W: LayoutElement> Tile<W> {
             titlebar_attached: false,
             titlebar_owned_by_parent: false,
             decorated_corners: DecoratedCorners::ALL,
+            prev_decoration_insets: None,
             focus_ring: FocusRing::new(focus_ring_config),
             shadow: Shadow::new(shadow_config),
             sizing_mode,
@@ -436,6 +448,14 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn update_window(&mut self) {
         let prev_sizing_mode = self.sizing_mode;
+        // Before the sizing mode changes: the insets depend on it (a fullscreen or maximized
+        // tile has no titlebar). A fresh resize starts from the pre-change insets; an interrupted
+        // resize was already interpolating toward the currently-shown insets.
+        let shown_decoration_insets = self.decoration_insets();
+        let prev_decoration_insets = self
+            .prev_decoration_insets
+            .take()
+            .unwrap_or(shown_decoration_insets);
         self.sizing_mode = self.window.sizing_mode();
         if self
             .floating_content
@@ -458,7 +478,12 @@ impl<W: LayoutElement> Tile<W> {
                 prev_content_size.h = f64::max(prev_content_size.h, frame.h);
             }
 
+            // Unlike niri, swayward's decorations are not a uniform border on all four edges: the
+            // top is a titlebar for `normal` borders and individual edges can be omitted. Use the
+            // same insets tile_size() uses so the animation starts from the box that was actually
+            // on screen.
             let params = if let Some(resize) = self.resize_animation.take() {
+                let (dec_left, dec_right, dec_top, dec_bottom) = shown_decoration_insets;
                 // Compute like in animated_window_size(), but using the snapshot geometry (since
                 // the current one is already overwritten).
                 let mut size = animate_from.size;
@@ -474,10 +499,9 @@ impl<W: LayoutElement> Tile<W> {
                 if prev_sizing_mode.is_fullscreen() {
                     tile_size.w = f64::max(tile_size.w, self.view_size.w);
                     tile_size.h = f64::max(tile_size.h, self.view_size.h);
-                } else if prev_sizing_mode.is_normal() && !self.border.is_off() {
-                    let width = self.border.width();
-                    tile_size.w += width * 2.;
-                    tile_size.h += width * 2.;
+                } else if prev_sizing_mode.is_normal() {
+                    tile_size.w += dec_left + dec_right;
+                    tile_size.h += dec_top + dec_bottom;
                 }
 
                 tile_size.w = tile_size_from.w + (tile_size.w - tile_size_from.w) * val;
@@ -506,6 +530,7 @@ impl<W: LayoutElement> Tile<W> {
                     resize.offscreen,
                 )
             } else {
+                let (dec_left, dec_right, dec_top, dec_bottom) = prev_decoration_insets;
                 let size = animate_from.size;
 
                 // Compute like in tile_size().
@@ -513,10 +538,9 @@ impl<W: LayoutElement> Tile<W> {
                 if prev_sizing_mode.is_fullscreen() {
                     tile_size.w = f64::max(tile_size.w, self.view_size.w);
                     tile_size.h = f64::max(tile_size.h, self.view_size.h);
-                } else if prev_sizing_mode.is_normal() && !self.border.is_off() {
-                    let width = self.border.width();
-                    tile_size.w += width * 2.;
-                    tile_size.h += width * 2.;
+                } else if prev_sizing_mode.is_normal() {
+                    tile_size.w += dec_left + dec_right;
+                    tile_size.h += dec_top + dec_bottom;
                 }
 
                 let fullscreen_from = if prev_sizing_mode.is_fullscreen() {
@@ -983,6 +1007,9 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn set_border_edges(&mut self, edges: ResizeEdge) {
+        if edges != self.border_edges {
+            self.remember_decoration_insets();
+        }
         self.border_edges = edges;
     }
 
@@ -1001,6 +1028,9 @@ impl<W: LayoutElement> Tile<W> {
         attached: bool,
         owned_by_parent: bool,
     ) {
+        if owned_by_parent != self.titlebar_owned_by_parent {
+            self.remember_decoration_insets();
+        }
         self.decorated_corners = corners;
         self.titlebar_attached = attached;
         self.titlebar_owned_by_parent = owned_by_parent;
@@ -1059,6 +1089,17 @@ impl<W: LayoutElement> Tile<W> {
         inset(&mut radius.bottom_right, ResizeEdge::BOTTOM_RIGHT);
         inset(&mut radius.bottom_left, ResizeEdge::BOTTOM_LEFT);
         radius
+    }
+
+    /// Remembers the insets in effect now, for the animation the next commit may start.
+    ///
+    /// Only the first change since the last [`Tile::update_window`] is remembered: the insets
+    /// wanted are the ones the content on screen was drawn with, which is the state before the
+    /// first of a run of changes.
+    fn remember_decoration_insets(&mut self) {
+        if self.prev_decoration_insets.is_none() {
+            self.prev_decoration_insets = Some(self.decoration_insets());
+        }
     }
 
     fn decoration_insets(&self) -> (f64, f64, f64, f64) {
@@ -2260,6 +2301,14 @@ impl<W: LayoutElement> Tile<W> {
     #[cfg(test)]
     pub fn window_clip_radius_for_test(&self) -> CornerRadius {
         self.window_clip_radius()
+    }
+
+    /// The tile box a running resize animation starts from, if one is running.
+    #[cfg(test)]
+    pub(crate) fn resize_animation_tile_size_from(&self) -> Option<Size<f64, Logical>> {
+        self.resize_animation
+            .as_ref()
+            .map(|resize| resize.tile_size_from)
     }
 
     #[cfg(test)]

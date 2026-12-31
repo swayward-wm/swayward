@@ -282,12 +282,15 @@ impl TestCase for Layout {
 
     fn advance_animations(&mut self, _current_time: Duration) {
         let now_unadjusted = self.clock.now_unadjusted();
-        let run = self
+        let mut run = self
             .steps
             .keys()
             .copied()
             .filter(|delay| self.start_time + *delay <= now_unadjusted)
             .collect::<Vec<_>>();
+        // `steps` is a HashMap, so several deadlines falling due in one frame would otherwise run
+        // in random order and move the clock backwards between them.
+        run.sort_unstable();
         for delay in &run {
             let now = self.start_time + *delay;
             self.clock.set_unadjusted(now);
