@@ -11,7 +11,7 @@ use swayward_config::{
     FloatOrInt, OutputName, Struts, TabIndicatorLength, TabIndicatorPosition, WorkspaceReference,
 };
 
-use super::tiling_tree::IpcNode;
+use super::tiling_tree::{IpcNode, TreeNode};
 use super::*;
 
 mod floating_group;
@@ -892,17 +892,59 @@ fn operations_from_starting_state_dont_panic() {
         Op::ToggleFocusedTabbedDisplay,
     ];
 
+    let seeded = || {
+        let mut layout = Layout::default();
+        for op in &setup_ops {
+            op.clone().apply(&mut layout);
+        }
+        layout
+    };
+
+    // Pin the starting state. The sweep below used to shadow the populated
+    // layout with a fresh `Layout::default()` right before `first.apply`, so it
+    // silently re-ran `operations_dont_panic`'s empty sweep instead.
+    {
+        let layout = seeded();
+        layout.verify_invariants();
+        assert_eq!(layout.windows().count(), 5, "five seeded windows");
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &layout.monitor_set
+        else {
+            unreachable!("the starting state has outputs")
+        };
+        assert_eq!(monitors.len(), 2, "two seeded outputs");
+        assert_eq!(*active_monitor_idx, 0, "FocusOutput(1) is the active one");
+        assert!(
+            monitors[1].workspaces.iter().any(Workspace::has_windows),
+            "window 5 was moved to the second output"
+        );
+        let nested = monitors[0]
+            .workspaces
+            .iter()
+            .map(|workspace| {
+                workspace
+                    .tiling()
+                    .iter_depth_first()
+                    .filter(|(_, node)| matches!(node, TreeNode::Split { .. }))
+                    .count()
+            })
+            .max()
+            .unwrap();
+        assert!(
+            nested >= 2,
+            "NestFocusedWindow leaves a split nested under the workspace root, got {nested}"
+        );
+    }
+
     for third in &every_op {
         for second in &every_op {
             for first in &every_op {
                 // eprintln!("{first:?}, {second:?}, {third:?}");
 
-                let mut layout = Layout::default();
-                for op in &setup_ops {
-                    op.clone().apply(&mut layout);
-                }
-
-                let mut layout = Layout::default();
+                let mut layout = seeded();
                 first.clone().apply(&mut layout);
                 layout.verify_invariants();
                 second.clone().apply(&mut layout);

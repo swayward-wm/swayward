@@ -232,8 +232,10 @@ fn move_output_direction_uses_the_windows_output_and_stops_at_the_edge() {
     );
 }
 
-#[test]
-fn move_split_container_to_output_preserves_the_subtree() {
+/// Two side-by-side outputs, three windows on the left one with the second and
+/// third wrapped in a vertical split, that split focused; then `command`, which
+/// must move the whole subtree to the right output.
+fn expect_command_moves_the_focused_split_to_the_right_output(command: &str) {
     let mut f = Fixture::new();
     f.add_named_output_at("left".into(), (800, 600), Some((0, 0)));
     f.add_named_output_at("right".into(), (800, 600), Some((800, 0)));
@@ -255,8 +257,8 @@ fn move_split_container_to_output_preserves_the_subtree() {
     }
     assert!(crate::command::execute(f.niri_state(), "focus parent")[0].success);
 
-    let outcome = crate::command::execute(f.niri_state(), "move container to output right");
-    assert!(outcome[0].success, "{outcome:?}");
+    let outcome = crate::command::execute(f.niri_state(), command);
+    assert!(outcome[0].success, "{command}: {outcome:?}");
     let counts = f.swayward().layout.windows().fold(
         std::collections::HashMap::<_, usize>::new(),
         |mut counts, (monitor, _)| {
@@ -266,8 +268,13 @@ fn move_split_container_to_output_preserves_the_subtree() {
             counts
         },
     );
-    assert_eq!(counts.get("right"), Some(&2));
-    assert_eq!(counts.get("left"), Some(&1));
+    assert_eq!(counts.get("right"), Some(&2), "{command}");
+    assert_eq!(counts.get("left"), Some(&1), "{command}");
+}
+
+#[test]
+fn move_split_container_to_output_preserves_the_subtree() {
+    expect_command_moves_the_focused_split_to_the_right_output("move container to output right");
 }
 
 #[test]
@@ -297,40 +304,7 @@ fn moving_a_workspace_fails_like_sway() {
 
 #[test]
 fn move_split_container_direction_crosses_output_as_a_subtree() {
-    let mut f = Fixture::new();
-    f.add_named_output_at("left".into(), (800, 600), Some((0, 0)));
-    f.add_named_output_at("right".into(), (800, 600), Some((800, 0)));
-    assert!(crate::command::execute(f.niri_state(), "focus output left")[0].success);
-    let client = f.add_client();
-    for app_id in ["first", "second", "third"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
-        if app_id == "second" {
-            assert!(crate::command::execute(f.niri_state(), "split vertical")[0].success);
-        }
-    }
-    assert!(crate::command::execute(f.niri_state(), "focus parent")[0].success);
-
-    let outcome = crate::command::execute(f.niri_state(), "move right");
-    assert!(outcome[0].success, "{outcome:?}");
-    let counts = f.swayward().layout.windows().fold(
-        std::collections::HashMap::<_, usize>::new(),
-        |mut counts, (monitor, _)| {
-            *counts
-                .entry(monitor.unwrap().output_name().clone())
-                .or_default() += 1;
-            counts
-        },
-    );
-    assert_eq!(counts.get("right"), Some(&2));
-    assert_eq!(counts.get("left"), Some(&1));
+    expect_command_moves_the_focused_split_to_the_right_output("move right");
 }
 
 #[test]

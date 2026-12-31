@@ -61,6 +61,12 @@ pub enum ShortcutsInhibitPolicy {
 
 const SUSPENDED_STATE_SINCE: u32 = 6;
 
+/// How long a window stays out of sight before it is sent the suspended state.
+///
+/// Matches Mutter.
+/// <https://gitlab.gnome.org/GNOME/mutter/-/blob/fda760cace8a8bbca4ee9e0b267d406f8a7184fe/src/core/window.c#L110>
+pub const SUSPEND_DELAY: Duration = Duration::from_secs(3);
+
 /// Suspended XDG toplevel state machine.
 #[derive(Debug, Default)]
 enum Suspend {

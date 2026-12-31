@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Deep fuzzing once a week. Every other trigger runs the same randomized
+    # tests at a PR-sized case count; see the randomized-tests job.
+    - cron: "0 4 * * 1"
 
 permissions:
   contents: read
@@ -56,10 +60,11 @@ jobs:
     env:
       RUST_BACKTRACE: 1
       RUN_SLOW_TESTS: 1
-      PROPTEST_CASES: 200000
-      PROPTEST_MAX_LOCAL_REJECTS: 200000
-      PROPTEST_MAX_GLOBAL_REJECTS: 200000
-      PROPTEST_MAX_SHRINK_ITERS: 200000
+      # Deep fuzzing stays on the weekly schedule and on manual runs. Pushes and
+      # pull requests get a case count that still shrinks real counterexamples
+      # without making every review wait an hour: this job was 66.5m median
+      # (85.1m p90) at 200000 and caused every CI failure in the last 30 days.
+      DEEP: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -69,11 +74,41 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: stable-${{ hashFiles('flake.lock') }}
+      - name: Set the proptest budget
+        run: |
+          cases=4096
+          if [ "$DEEP" = true ]; then cases=200000; fi
+          echo "proptest budget: $cases cases"
+          {
+            echo "PROPTEST_CASES=$cases"
+            echo "PROPTEST_MAX_LOCAL_REJECTS=$cases"
+            echo "PROPTEST_MAX_GLOBAL_REJECTS=$cases"
+            echo "PROPTEST_MAX_SHRINK_ITERS=$cases"
+          } >> "$GITHUB_ENV"
+      # Only the randomized and RUN_SLOW_TESTS-gated tests run here. The `test`
+      # job already runs the ~2000 deterministic ones; re-running all of them in
+      # --release bought nothing and dominated this job's wall time.
+      #
+      # The filter list must cover every `proptest!` block and every
+      # `RUN_SLOW_TESTS` gate in the workspace:
+      #   grep -rn 'RUN_SLOW_TESTS\|proptest!' src/ swayward-config/ swayward-ipc/
       - run: |
           nix develop -c bash -euc '
             ./contrib/fetch-oracle
             cargo test --no-run --all --exclude swayward-visual-tests --release
-            cargo test --all --exclude swayward-visual-tests --release
+            cargo test --release -p swayward --lib -- --exact --nocapture \
+              layout::tests::operations_dont_panic \
+              layout::tests::operations_from_starting_state_dont_panic \
+              layout::tests::random_operations_dont_panic \
+              layout::tests::floating_group_lifecycle_operations_preserve_reachability \
+              layout::tiling_tree::tests::properties::random_operations_preserve_invariants \
+              layout::tiling_tree::tests::properties::random_resident_tree_operations_preserve_invariants \
+              tests::client_protocol_fuzz::dead_session_lock_client_never_unlocks_during_output_hotplug \
+              tests::client_protocol_fuzz::random_wayland_client_lifecycles_never_panic_or_break_tree_invariants \
+              tests::i3_conformance::docs_checks::i3_conformance_non_green_passes_do_not_drop \
+              tests::ipc::property::random_commands_preserve_compositor_and_ipc_invariants \
+              ui::mru::tests::random_operations_dont_panic \
+              utils::region::tests::non_overlapping_output
           '
       - name: Upload proptest failure seeds
         if: failure()

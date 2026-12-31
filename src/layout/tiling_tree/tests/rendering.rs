@@ -706,12 +706,11 @@ fn rendered_elements(
     t: &TilingTree<TestWindow>,
     layer: RenderLayer,
 ) -> Vec<(&'static str, Option<usize>, Rectangle<i32, Physical>)> {
-    use smithay::backend::egl::native::EGLSurfacelessDisplay;
-    use smithay::backend::egl::{EGLContext, EGLDisplay};
+    use smithay::backend::egl::EGLContext;
     use smithay::backend::renderer::element::Element;
 
+    let display = crate::render_helpers::test_egl::surfaceless_display().expect("EGL display");
     let mut renderer = unsafe {
-        let display = EGLDisplay::new(EGLSurfacelessDisplay).expect("EGL display");
         let context = EGLContext::new(&display).expect("EGL context");
         GlesRenderer::new(context).expect("renderer")
     };

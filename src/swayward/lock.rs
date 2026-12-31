@@ -33,6 +33,18 @@ impl Swayward {
         self.lock_deadline = deadline;
     }
 
+    /// Shortens the real out-of-sight suspend timer so tests can observe both
+    /// sides of its expiry without sleeping for seconds.
+    #[cfg(test)]
+    pub(crate) fn set_test_suspend_delay(&mut self, delay: Duration) {
+        self.suspend_delay = delay;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_suspend_delay(&self) -> Duration {
+        self.suspend_delay
+    }
+
     pub fn is_locked(&self) -> bool {
         match self.lock_state {
             LockState::Unlocked | LockState::WaitingForSurfaces { .. } => false,

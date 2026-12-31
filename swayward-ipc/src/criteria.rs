@@ -863,8 +863,13 @@ mod tests {
     }
 
     #[test]
-    fn absent_sandbox_metadata_does_not_match_an_empty_regex() {
-        for name in ["sandbox_engine", "sandbox_app_id", "sandbox_instance_id"] {
+    fn absent_optional_metadata_does_not_match_an_empty_regex() {
+        for name in [
+            "sandbox_engine",
+            "sandbox_app_id",
+            "sandbox_instance_id",
+            "tag",
+        ] {
             let criteria = Criteria::parse(&format!(r#"[{name}="^$"]"#)).unwrap();
             assert!(
                 !criteria.matches(&WindowInfo::default(), &Focus::default()),
@@ -885,12 +890,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn absent_tag_does_not_match_an_empty_regex() {
-        let criteria = Criteria::parse(r#"[tag="^$"]"#).unwrap();
-        assert!(!criteria.matches(&WindowInfo::default(), &Focus::default()));
-    }
-
+    // `absent_tag_does_not_match_an_empty_regex` is the `tag` row of
+    // `absent_optional_metadata_does_not_match_an_empty_regex` above.
+    // `focused_tag_is_case_sensitive` below is a different contract and stays
+    // on its own.
     #[test]
     fn focused_tag_is_case_sensitive() {
         let criteria = Criteria::parse(r#"[tag="__focused__"]"#).unwrap();

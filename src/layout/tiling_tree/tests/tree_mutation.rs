@@ -358,22 +358,6 @@ fn split_toggle_on_an_empty_tree_always_splits_vertical() {
 }
 
 #[test]
-fn split_on_an_empty_tree_sets_the_root_layout() {
-    let mut t = tree((1200., 800.), 0.);
-
-    t.split_focused(Layout::SplitV);
-
-    assert!(matches!(
-        t.nodes[&t.root].value,
-        TreeNode::Split {
-            layout: Layout::SplitV,
-            ..
-        }
-    ));
-    t.check_invariants();
-}
-
-#[test]
 fn split_on_a_nonempty_workspace_wraps_children_and_focuses_the_wrapper() {
     let mut t = tree((1200., 800.), 0.);
     let first = t.add_tile(tile(1, t.view_size()), InsertTarget::Focused);

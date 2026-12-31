@@ -394,6 +394,35 @@ fn invalid_utf8_command_reply_is_byte_identical_to_sway() {
     );
 }
 
+/// Sends one frame on a fresh connection and waits for the server to drop it
+/// without replying, within a second.
+fn expect_frame_disconnects(
+    fixture: &mut Fixture,
+    socket: &std::path::Path,
+    name: &str,
+    frame: &[u8],
+) {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.write_all(frame).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        fixture.dispatch();
+        let mut byte = [0; 1];
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Ok(_) => panic!("{name} unexpectedly received a reply"),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("error reading {name} response: {error}"),
+        }
+        assert!(Instant::now() < deadline, "{name} left the client hanging");
+    }
+}
+
 #[test]
 fn malformed_frames_do_not_hang_or_wedge_the_server() {
     // "It never hangs" is the half of the wire invariant most likely to fail,
@@ -419,25 +448,7 @@ fn malformed_frames_do_not_hang_or_wedge_the_server() {
     ];
 
     for (name, frame) in cases {
-        let mut stream = UnixStream::connect(&socket).unwrap();
-        stream.write_all(&frame).unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
-        stream.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            fixture.dispatch();
-            let mut byte = [0; 1];
-            match stream.read(&mut byte) {
-                Ok(0) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
-                Ok(_) => panic!("{name} unexpectedly received a reply"),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(error) => panic!("error reading {name} response: {error}"),
-            }
-            assert!(Instant::now() < deadline, "{name} left the client hanging");
-        }
+        expect_frame_disconnects(&mut fixture, &socket, name, &frame);
 
         let mut healthy = UnixStream::connect(&socket).unwrap();
         let version = query_ipc(&mut fixture, &mut healthy, MessageType::GetVersion);
@@ -466,8 +477,10 @@ fn oracle_malformed_frames_disconnect_or_fail_as_declared() {
         frame.extend_from_slice(&msg_type.to_ne_bytes());
         frame
     };
-    let disconnects: [(&str, Vec<u8>); 3] = [
-        ("truncated-header", b"i3-ipc\x00\x00".to_vec()),
+    // The oracle's truncated-header frame is byte-identical to the one in
+    // `malformed_frames_do_not_hang_or_wedge_the_server`, which also checks the
+    // server is still healthy afterwards; it is covered there.
+    let disconnects: [(&str, Vec<u8>); 2] = [
         (
             "truncated-payload",
             [header(10, 0), b"nop".to_vec()].concat(),
@@ -475,25 +488,7 @@ fn oracle_malformed_frames_disconnect_or_fail_as_declared() {
         ("oversized-length", header(u32::MAX, 0)),
     ];
     for (name, frame) in disconnects {
-        let mut stream = UnixStream::connect(&socket).unwrap();
-        stream.write_all(&frame).unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
-        stream.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            fixture.dispatch();
-            let mut byte = [0; 1];
-            match stream.read(&mut byte) {
-                Ok(0) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
-                Ok(_) => panic!("{name} unexpectedly received a reply"),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(error) => panic!("error reading {name} response: {error}"),
-            }
-            assert!(Instant::now() < deadline, "{name} left the client hanging");
-        }
+        expect_frame_disconnects(&mut fixture, &socket, name, &frame);
     }
 
     for (name, msg_type) in [

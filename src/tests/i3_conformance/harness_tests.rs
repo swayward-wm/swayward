@@ -115,17 +115,21 @@ pub(super) fn harness_skips_only_i3_invalid_criteria_wording() {
 
 #[test]
 pub(super) fn conformance_run_reports_every_failed_file() {
-    let mut visited = Vec::new();
+    let visited = std::sync::Mutex::new(Vec::new());
     let failures = collect_test_failures(
         [("first.t", true), ("good.t", true), ("last.t", true)],
         |test, _| {
-            visited.push(test.to_owned());
+            visited.lock().unwrap().push(test.to_owned());
             if test != "good.t" {
                 panic!("failure in {test}");
             }
         },
     );
 
+    // Files are handed to workers, so only the set is pinned here. The failure
+    // list below is the ordering contract: input order, not completion order.
+    let mut visited = visited.into_inner().unwrap();
+    visited.sort();
     assert_eq!(visited, ["first.t", "good.t", "last.t"]);
     assert_eq!(
         failures,
@@ -134,6 +138,33 @@ pub(super) fn conformance_run_reports_every_failed_file() {
             ("last.t".to_owned(), "failure in last.t".to_owned()),
         ]
     );
+}
+
+/// The green gate runs files on a worker pool, so failures arrive in whatever
+/// order the workers finish. The report must still read in file order.
+#[test]
+pub(super) fn conformance_run_reports_failures_in_file_order_not_finish_order() {
+    let files = ["a.t", "b.t", "c.t", "d.t"];
+    let failures = collect_test_failures(files.map(|test| (test, true)), |test, _| {
+        // Finish in reverse: "d.t" panics first, "a.t" last.
+        let rank = files.iter().position(|file| *file == test).unwrap();
+        thread::sleep(Duration::from_millis(20 * (files.len() - rank) as u64));
+        panic!("failure in {test}");
+    });
+    assert_eq!(
+        failures,
+        files.map(|test| (test.to_owned(), format!("failure in {test}")))
+    );
+}
+
+/// Workers are bounded and never zero, including for an empty file list.
+#[test]
+pub(super) fn conformance_worker_count_is_bounded_by_the_file_count() {
+    assert_eq!(file_workers(0), 1);
+    assert_eq!(file_workers(1), 1);
+    assert!(file_workers(95) <= 8);
+    assert!(file_workers(95) >= 1);
+    assert_eq!(file_workers(2), 2.min(file_workers(95)));
 }
 
 #[test]

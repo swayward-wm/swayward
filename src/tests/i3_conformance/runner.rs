@@ -50,17 +50,57 @@ pub(super) fn run_i3_test_with_context(test: &str, is_green: bool) {
     });
 }
 
+/// How many i3 files to run at once.
+///
+/// Each file is an independent `Fixture` plus one perl child with its own
+/// scratch directory and IPC socket, so workers only contend for CPU. Capped
+/// because the whole lib test binary is already running other tests in
+/// parallel around this one.
+pub(super) fn file_workers(files: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(8)
+        .min(files)
+        .max(1)
+}
+
+/// Runs every `(file, is_green)` pair on a bounded worker pool and returns the
+/// ones that panicked.
+///
+/// Reporting stays deterministic: failures come back in the order the files
+/// were given, whatever order the workers happened to finish in.
 pub(super) fn collect_test_failures<'a>(
     tests: impl IntoIterator<Item = (&'a str, bool)>,
-    mut run: impl FnMut(&str, bool),
+    run: impl Fn(&str, bool) + Sync,
 ) -> Vec<(String, String)> {
-    tests
+    let tests = tests.into_iter().collect::<Vec<_>>();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..file_workers(tests.len()) {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(test, is_green)) = tests.get(index) else {
+                    break;
+                };
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(test, is_green)))
+                {
+                    failures.lock().unwrap().push((
+                        index,
+                        test.to_owned(),
+                        panic_message(payload.as_ref()).to_owned(),
+                    ));
+                }
+            });
+        }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort_unstable_by_key(|(index, _, _)| *index);
+    failures
         .into_iter()
-        .filter_map(|(test, is_green)| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(test, is_green)))
-                .err()
-                .map(|payload| (test.to_owned(), panic_message(payload.as_ref()).to_owned()))
-        })
+        .map(|(_, test, message)| (test, message))
         .collect()
 }
 
@@ -253,10 +293,16 @@ pub(super) fn run_i3_file(test: &str) -> I3Run {
             child.disarm();
             let (stdout, stderr) = child_output.finish();
             let stdout = String::from_utf8_lossy(&stdout).into_owned();
-            eprint!("{stdout}");
             let stderr = String::from_utf8_lossy(&stderr).into_owned();
-            if !stderr.is_empty() {
-                eprint!("{stderr}");
+            {
+                // Files run concurrently, so keep each one's TAP stream
+                // contiguous instead of interleaving it with its neighbours.
+                static ECHO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _echo = ECHO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                eprint!("{stdout}");
+                if !stderr.is_empty() {
+                    eprint!("{stderr}");
+                }
             }
             return I3Run {
                 success: status.success(),
@@ -296,10 +342,10 @@ fn i3_conformance_runner() {
         !tests.is_empty(),
         "no fully green files derive from tests/i3/coverage.toml"
     );
-    let failures = collect_test_failures(
-        tests.iter().map(|test| (*test, true)),
-        run_i3_test_with_context,
-    );
+    let failures =
+        collect_test_failures(tests.iter().map(|test| (*test, true)), |test, is_green| {
+            run_i3_test_with_context(test, is_green)
+        });
     assert!(
         failures.is_empty(),
         "{} of {} green i3 files failed:\n{}",

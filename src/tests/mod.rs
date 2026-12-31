@@ -6,6 +6,7 @@ pub(crate) mod fixture;
 mod server;
 
 mod border_resize;
+mod ci_workflow;
 mod ext_workspace;
 mod floating;
 mod floating_sway;

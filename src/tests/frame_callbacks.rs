@@ -17,7 +17,37 @@ use super::Fixture;
 
 /// Opens one window with a compositor that knows no surface is visible until told otherwise.
 fn set_up(config: &str) -> (Fixture, ClientId, WlSurface) {
+    set_up_with_suspend_delay(config, None)
+}
+
+/// How long the fixture waits before suspending an out-of-sight window.
+///
+/// The production default is `window::mapped::SUSPEND_DELAY` (3 s). Tests that only need to
+/// straddle the expiry arm the *same* real calloop timer on this budget
+/// instead, which keeps the hidden configure, the token cancellation and the
+/// id/version checks intact while costing milliseconds. Long enough that a
+/// `double_roundtrip` before expiry cannot overrun it on a loaded machine.
+const TEST_SUSPEND_DELAY: Duration = Duration::from_millis(300);
+
+/// Same as [`set_up`], but optionally shortens the real suspend timer.
+fn set_up_with_suspend_delay(
+    config: &str,
+    suspend_delay: Option<Duration>,
+) -> (Fixture, ClientId, WlSurface) {
     let mut f = Fixture::with_config(Config::parse_mem(config).unwrap());
+    assert_eq!(
+        f.swayward().test_suspend_delay(),
+        // The literal, not `window::mapped::SUSPEND_DELAY`: comparing the
+        // default against the same constant it is read from would stay green
+        // if the shipped delay were ever shortened to suit a test.
+        Duration::from_secs(3),
+        "shipped builds must keep the 3 s out-of-sight suspend delay"
+    );
+    if let Some(delay) = suspend_delay {
+        // Set before the first dispatch, so the window is never armed with the
+        // production delay first.
+        f.swayward().set_test_suspend_delay(delay);
+    }
     f.niri_state().backend.headless().set_tracks_visibility();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
@@ -69,6 +99,18 @@ fn present_window(f: &mut Fixture, output: &Output) {
         },
     );
     swayward.update_primary_scanout_output(output, &states);
+}
+
+/// Recomputes visibility without pumping the event loop, the way a render pass
+/// would, and reports whether the only window's suspend timer is now armed.
+///
+/// Doing this synchronously is what makes the "hidden but not yet suspended"
+/// phase observable: a `dispatch` in between could let the timer fire first.
+fn refresh_visibility_and_await_suspension(f: &mut Fixture) -> bool {
+    let state = f.niri_state();
+    state.swayward.refresh_window_states(&state.backend);
+    let (_, mapped) = state.swayward.layout.windows().next().unwrap();
+    mapped.is_awaiting_suspension()
 }
 
 fn is_suspended(f: &mut Fixture, client: ClientId, surface: &WlSurface) -> bool {
@@ -183,21 +225,34 @@ fn visible_window_gets_frame_callbacks_only_on_a_powered_output() {
     assert!(!is_done(&mut f, client, &callback));
 }
 
+/// A visible window survives past the deadline; a hidden one is suspended only
+/// once the real timer expires, and is unsuspended again on show and render.
+///
+/// Runs on the shortened fixture delay. `set_up_with_suspend_delay` pins the
+/// shipped 3 s default on the way in, so this cannot drift into testing a
+/// weakened production timer.
 #[test]
 fn window_is_suspended_after_three_seconds_out_of_sight() {
-    let (mut f, client, surface) = set_up("");
+    let (mut f, client, surface) = set_up_with_suspend_delay("", Some(TEST_SUSPEND_DELAY));
     let output = f.niri_output(1);
     present_window(&mut f, &output);
 
     // Hiding in the scratchpad leaves the last scanout output set.
-    dispatch_for(&mut f, Duration::from_millis(3500));
+    dispatch_for(&mut f, TEST_SUSPEND_DELAY + Duration::from_millis(100));
     assert!(!is_suspended(&mut f, client, &surface));
     assert!(crate::command::execute(f.niri_state(), "move scratchpad")[0].success);
     let hidden_at = Instant::now();
+    // Hidden, so the timer is armed; not suspended, because it has not expired
+    // yet. Checked synchronously, before anything pumps the event loop, so a
+    // scheduler pause cannot turn this into a flake.
+    assert!(
+        refresh_visibility_and_await_suspension(&mut f),
+        "hiding the window must arm the suspend timer without firing it"
+    );
     wait_for(&mut f, "the hidden window to be suspended", |f| {
         is_suspended(f, client, &surface)
     });
-    assert!(hidden_at.elapsed() > Duration::from_millis(2500));
+    assert!(hidden_at.elapsed() >= TEST_SUSPEND_DELAY);
 
     assert!(crate::command::execute(f.niri_state(), "scratchpad show")[0].success);
     f.dispatch();
@@ -207,7 +262,7 @@ fn window_is_suspended_after_three_seconds_out_of_sight() {
 
 #[test]
 fn suspending_does_not_ask_for_a_new_frame() {
-    let (mut f, client, surface) = set_up("");
+    let (mut f, client, surface) = set_up_with_suspend_delay("", Some(TEST_SUSPEND_DELAY));
     let callback = request_frame(&mut f, client, &surface);
     wait_for(&mut f, "the invisible window to be suspended", |f| {
         is_suspended(f, client, &surface)

@@ -473,8 +473,7 @@ fn rounded_titlebar_path(
 
 #[cfg(test)]
 mod tests {
-    use smithay::backend::egl::native::EGLSurfacelessDisplay;
-    use smithay::backend::egl::{EGLContext, EGLDisplay};
+    use smithay::backend::egl::EGLContext;
     use smithay::backend::renderer::element::{Element, Id};
     use smithay::backend::renderer::gles::GlesRenderer;
     use swayward_config::{BlockOutKind, BlockOutTarget};
@@ -487,8 +486,8 @@ mod tests {
     };
 
     fn renderer() -> GlesRenderer {
+        let display = crate::render_helpers::test_egl::surfaceless_display().unwrap();
         unsafe {
-            let display = EGLDisplay::new(EGLSurfacelessDisplay).unwrap();
             let context = EGLContext::new(&display).unwrap();
             GlesRenderer::new(context).unwrap()
         }

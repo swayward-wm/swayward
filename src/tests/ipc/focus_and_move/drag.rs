@@ -356,18 +356,24 @@ fn tiling_drag_disabled_does_not_start_a_modifier_drag() {
     assert_eq!(move_grab_state(&mut f), None);
 }
 
+/// Presses the titlebar, drags exactly `threshold` pixels (still no move), then
+/// one pixel further (the move arms).
+fn expect_titlebar_move_arms_one_pixel_past(f: &mut Fixture, threshold: f64) {
+    let start = tiled_titlebar_point(f);
+    pointer_motion_absolute(f, start.x, start.y);
+    pointer_button(f, 0x110, true);
+    pointer_motion_absolute(f, start.x + threshold, start.y);
+    assert_eq!(move_grab_state(f), Some(false));
+
+    pointer_motion_absolute(f, start.x + threshold + 1., start.y);
+    assert_eq!(move_grab_state(f), Some(true));
+}
+
 #[test]
 fn tiling_drag_threshold_delays_a_titlebar_move() {
     let mut f = tiled_drag_fixture();
     assert!(crate::command::execute(f.niri_state(), "tiling_drag_threshold 100")[0].success);
-    let start = tiled_titlebar_point(&mut f);
-    pointer_motion_absolute(&mut f, start.x, start.y);
-    pointer_button(&mut f, 0x110, true);
-    pointer_motion_absolute(&mut f, start.x + 100., start.y);
-    assert_eq!(move_grab_state(&mut f), Some(false));
-
-    pointer_motion_absolute(&mut f, start.x + 101., start.y);
-    assert_eq!(move_grab_state(&mut f), Some(true));
+    expect_titlebar_move_arms_one_pixel_past(&mut f, 100.);
 }
 
 #[test]
@@ -376,14 +382,9 @@ fn tiling_drag_defaults_remain_enabled_with_a_nine_pixel_threshold() {
     assert!(config.input.tiling_drag);
     assert_eq!(config.input.tiling_drag_threshold, 9);
 
+    // No runtime setter: the fixture is unchanged, so this is the default.
     let mut f = tiled_drag_fixture();
-    let start = tiled_titlebar_point(&mut f);
-    pointer_motion_absolute(&mut f, start.x, start.y);
-    pointer_button(&mut f, 0x110, true);
-    pointer_motion_absolute(&mut f, start.x + 9., start.y);
-    assert_eq!(move_grab_state(&mut f), Some(false));
-    pointer_motion_absolute(&mut f, start.x + 10., start.y);
-    assert_eq!(move_grab_state(&mut f), Some(true));
+    expect_titlebar_move_arms_one_pixel_past(&mut f, 9.);
 }
 
 #[test]

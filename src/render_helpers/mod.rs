@@ -48,6 +48,8 @@ pub mod shadow;
 pub mod snapshot;
 pub mod solid_color;
 pub mod surface;
+#[cfg(test)]
+pub mod test_egl;
 pub mod texture;
 pub mod xray;
 

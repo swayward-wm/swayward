@@ -2072,38 +2072,45 @@ fn px_grow_of_a_fullscreen_floater_succeeds_beside_a_second_output() {
 /// ro3a_fs_group_shrink_then_x.
 #[test]
 fn swapping_workspace_level_views_resets_a_shrunk_fullscreen_floating_container() {
+    expect_command_resets_a_shrunk_fullscreen_floating_container(
+        "[app_id=\"^fixture-t2$\"] mark m; \
+         [app_id=\"^fixture-t1$\"] swap container with mark m",
+    );
+}
+
+/// A 1000x800 output with a floated `fixture-g` group plus tiled `fixture-t1`
+/// and `fixture-t2`, the group fullscreened and shrunk 20 px from the left
+/// (child x=20); then `command`, after which the arrange must have put the
+/// child back at x=0, width=1000.
+fn expect_command_resets_a_shrunk_fullscreen_floating_container(command: &str) {
     let mut f = Fixture::new();
     f.add_output(1, (1000, 800));
     let client = f.add_client();
     map_app(&mut f, client, "fixture-g");
-    assert!(
-        crate::command::execute(f.niri_state(), "focus parent; floating toggle")
-            .iter()
-            .all(|reply| reply.success)
-    );
+    for reply in crate::command::execute(f.niri_state(), "focus parent; floating toggle") {
+        assert!(reply.success, "{command}: floating toggle: {reply:?}");
+    }
     map_app(&mut f, client, "fixture-t1");
     map_app(&mut f, client, "fixture-t2");
-    for command in [
+    for setup in [
         "[app_id=\"^fixture-g$\"] focus",
         "focus parent",
         "fullscreen toggle",
         "resize shrink left 20 px",
     ] {
-        for reply in crate::command::execute(f.niri_state(), command) {
-            assert!(reply.success, "{command}: {reply:?}");
+        for reply in crate::command::execute(f.niri_state(), setup) {
+            assert!(reply.success, "{command}: {setup}: {reply:?}");
         }
     }
     let child = floating_con_json(&mut f)["nodes"][0].clone();
-    assert_eq!(child["rect"]["x"], 20, "{child}");
+    assert_eq!(child["rect"]["x"], 20, "{command}: {child}");
 
-    let command = "[app_id=\"^fixture-t2$\"] mark m; \
-                   [app_id=\"^fixture-t1$\"] swap container with mark m";
     for reply in crate::command::execute(f.niri_state(), command) {
         assert!(reply.success, "{command}: {reply:?}");
     }
     let child = floating_con_json(&mut f)["nodes"][0].clone();
-    assert_eq!(child["rect"]["x"], 0, "{child}");
-    assert_eq!(child["rect"]["width"], 1000, "{child}");
+    assert_eq!(child["rect"]["x"], 0, "{command}: {child}");
+    assert_eq!(child["rect"]["width"], 1000, "{command}: {child}");
     f.swayward().layout.verify_invariants();
 }
 
@@ -2155,29 +2162,6 @@ fn workspace_arranging_commands_reset_a_shrunk_fullscreen_floating_container() {
         "[app_id=\"^fixture-t1$\"] move right",
         "[app_id=\"^fixture-t1$\"] resize grow width 10 px",
     ] {
-        let mut f = Fixture::new();
-        f.add_output(1, (1000, 800));
-        let client = f.add_client();
-        map_app(&mut f, client, "fixture-g");
-        crate::command::execute(f.niri_state(), "focus parent; floating toggle");
-        map_app(&mut f, client, "fixture-t1");
-        map_app(&mut f, client, "fixture-t2");
-        for setup in [
-            "[app_id=\"^fixture-g$\"] focus",
-            "focus parent",
-            "fullscreen toggle",
-            "resize shrink left 20 px",
-        ] {
-            for reply in crate::command::execute(f.niri_state(), setup) {
-                assert!(reply.success, "{setup}: {reply:?}");
-            }
-        }
-        for reply in crate::command::execute(f.niri_state(), command) {
-            assert!(reply.success, "{command}: {reply:?}");
-        }
-        let child = floating_con_json(&mut f)["nodes"][0].clone();
-        assert_eq!(child["rect"]["x"], 0, "{command}: {child}");
-        assert_eq!(child["rect"]["width"], 1000, "{command}: {child}");
-        f.swayward().layout.verify_invariants();
+        expect_command_resets_a_shrunk_fullscreen_floating_container(command);
     }
 }
