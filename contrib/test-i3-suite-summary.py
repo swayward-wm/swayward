@@ -224,9 +224,16 @@ class CoverageDocTest(unittest.TestCase):
 
     def test_hand_edit_to_the_census_fails(self):
         text = WIKI.read_text()
+        # Derive the published count instead of hard-coding it: a stale literal
+        # makes the edit a silent no-op, and the test then blames the checker
+        # for returning 0 on a document it was never given an edit to.
+        row = re.search(r"^\| Files \| (\d+) \|$", text, re.MULTILINE)
+        self.assertIsNotNone(row, "no `| Files | <n> |` row in the published census")
+        edited = f"{text[:row.start()]}| Files | {int(row.group(1)) + 1} |{text[row.end():]}"
+        self.assertNotEqual(edited, text)
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp) / WIKI.name
-            copy.write_text(text.replace("| Files | 242 |", "| Files | 243 |", 1))
+            copy.write_text(edited)
             result = run(COVERAGE, "--check-doc", copy)
             self.assertEqual(result.returncode, 1)
             self.assertIn("differs from the census", result.stdout)

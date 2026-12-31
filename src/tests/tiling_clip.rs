@@ -22,6 +22,7 @@ fn config() -> Config {
     Config::parse_mem(
         r#"
         animations { off; }
+        hotkey-overlay { skip-at-startup; }
         layout {
             gaps 0
             default-border "none"

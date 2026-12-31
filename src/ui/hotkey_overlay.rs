@@ -340,6 +340,18 @@ fn format_keys(keys: &[Key], mod_key: ModKey) -> String {
     let mut common = names[0].split(" + ").collect::<Vec<_>>();
     common.pop();
     let prefix = common.join(" + ");
+
+    // Collapsing to a shared prefix is only truthful when every key in the group really carries
+    // it. A group bound to Super+H and Ctrl+L must not be shown as "Super + H / L".
+    let prefixes_agree = names.iter().all(|name| {
+        let mut modifiers = name.split(" + ").collect::<Vec<_>>();
+        modifiers.pop();
+        modifiers.join(" + ") == prefix
+    });
+    if !prefixes_agree {
+        return names.join(" / ");
+    }
+
     let suffixes = names
         .iter()
         .map(|name| name.rsplit(" + ").next().unwrap_or(name))
@@ -382,6 +394,19 @@ fn render(
         })
         .collect::<Vec<_>>();
 
+    // Parse the action markup once, so that measuring and drawing agree even when the
+    // user-controlled action text is not valid markup.
+    let actions = strings
+        .iter()
+        .map(|(key, action)| match pango::parse_markup(action, '\0') {
+            Ok((attrs, text, _accel)) => (Some(attrs), String::from(text)),
+            Err(err) => {
+                warn!("error parsing markup for key {key}: {err}");
+                (None, action.clone())
+            }
+        })
+        .collect::<Vec<_>>();
+
     let mut font = FontDescription::from_string(FONT);
     font.set_absolute_size(to_physical_precise_round(scale, font.size()));
 
@@ -410,11 +435,11 @@ fn render(
         })
         .collect::<Vec<_>>();
 
-    layout.set_attributes(None);
-    let action_sizes = strings
+    let action_sizes = actions
         .iter()
-        .map(|(_, action)| {
-            layout.set_markup(action);
+        .map(|(action_attrs, action_text)| {
+            layout.set_attributes(action_attrs.as_ref());
+            layout.set_text(action_text);
             layout.pixel_size()
         })
         .collect::<Vec<_>>();
@@ -432,6 +457,10 @@ fn render(
 
     width += padding * 2;
     height += padding * 2;
+
+    // The title is drawn centered, so the panel must be wide enough to hold it; otherwise it is
+    // placed at a negative x and clipped.
+    width = max(width, title_size.0 + padding * 2);
 
     let surface = ImageSurface::create(cairo::Format::ARgb32, width, height)?;
     let cr = cairo::Context::new(&surface)?;
@@ -452,23 +481,17 @@ fn render(
 
     cr.move_to(padding.into(), (padding + title_size.1 + padding).into());
 
-    for ((key, action), ((_, key_h), (_, act_h))) in zip(&strings, zip(&key_sizes, &action_sizes)) {
+    for (((key, _), (action_attrs, action_text)), ((_, key_h), (_, act_h))) in
+        zip(zip(&strings, &actions), zip(&key_sizes, &action_sizes))
+    {
         layout.set_attributes(Some(&attrs));
         layout.set_text(key);
         pangocairo::functions::show_layout(&cr, &layout);
 
         cr.rel_move_to((key_width + padding).into(), 0.);
 
-        let (attrs, text) = match pango::parse_markup(action, '\0') {
-            Ok((attrs, text, _accel)) => (Some(attrs), text),
-            Err(err) => {
-                warn!("error parsing markup for key {key}: {err}");
-                (None, action.into())
-            }
-        };
-
-        layout.set_attributes(attrs.as_ref());
-        layout.set_text(&text);
+        layout.set_attributes(action_attrs.as_ref());
+        layout.set_text(action_text);
         pangocairo::functions::show_layout(&cr, &layout);
 
         cr.rel_move_to(
@@ -737,6 +760,23 @@ mod tests {
     #[test]
     fn empty_config_does_not_advertise_unbound_hotkeys() {
         assert!(collect_entries(&Config::parse_mem("").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn format_keys_factors_out_only_a_shared_modifier_prefix() {
+        let keys = |keys: &[&str]| {
+            let keys = keys
+                .iter()
+                .map(|key| key.parse().unwrap())
+                .collect::<Vec<_>>();
+            format_keys(&keys, ModKey::Super)
+        };
+
+        assert_eq!(keys(&["Mod+h", "Mod+l"]), "Super + H / L");
+        // A group bound inhomogeneously must not advertise chords that are not
+        // bound, such as "Super + L" here.
+        assert_eq!(keys(&["Mod+h", "Ctrl+l"]), "Super + H / Ctrl + L");
+        assert_eq!(keys(&["h", "l"]), "H / L");
     }
 
     #[test]

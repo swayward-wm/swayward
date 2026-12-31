@@ -27,8 +27,13 @@ pub fn expand_variables(input: &str, variables: &[(String, String)]) -> String {
             continue;
         }
         // An escaped `$` keeps its backslash; sway leaves both in place here
-        // and strips the escape later with the quotes.
-        if bytes.get(i.wrapping_sub(1)) == Some(&b'\\') {
+        // and strips the escape later with the quotes. Only a *single* preceding backslash
+        // escapes: after two backslashes the `$` is expanded, like
+        // `do_var_replacement`'s `find == str + 1 || find[-2] != '\\'`
+        // (`sway/sway/config.c:893-897`), and like `references_variable` below.
+        let escaped = bytes.get(i.wrapping_sub(1)) == Some(&b'\\')
+            && (i == 1 || bytes.get(i.wrapping_sub(2)) != Some(&b'\\'));
+        if escaped {
             out.push('$');
             i += 1;
             continue;
@@ -106,4 +111,40 @@ pub fn set_variable(variables: &mut Vec<(String, String)>, name: String, value: 
         None => variables.push((name, value)),
     }
     variables.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn variables() -> Vec<(String, String)> {
+        let mut variables = Vec::new();
+        set_variable(&mut variables, "$mod".to_owned(), "Mod4".to_owned());
+        variables
+    }
+
+    #[test]
+    fn single_backslash_escapes_the_dollar() {
+        assert_eq!(expand_variables(r"\$mod", &variables()), r"\$mod");
+    }
+
+    /// `do_var_replacement` only skips a `$` preceded by *one* backslash
+    /// (`sway/sway/config.c:893-897`), which is also what
+    /// [`references_variable`] implements.
+    #[test]
+    fn double_backslash_does_not_escape_the_dollar() {
+        assert_eq!(expand_variables(r"\\$mod", &variables()), r"\\Mod4");
+    }
+
+    #[test]
+    fn expansion_agrees_with_reference_detection() {
+        for command in [r"exec echo \$mod", r"exec echo \\$mod", "exec echo $mod"] {
+            let expanded = expand_variables(command, &variables());
+            assert_eq!(
+                references_variable(command),
+                expanded != command,
+                "{command}"
+            );
+        }
+    }
 }

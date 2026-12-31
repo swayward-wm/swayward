@@ -8,10 +8,32 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INCLUDE = re.compile(r'^\s*include!\("([^"]+\.rs)"\);\s*$', re.MULTILINE)
+# Build artefacts, not sources: target/ holds generated .rs files (build-script
+# OUT_DIR output and vendored crates) whose include!()s point outside the repo.
+SKIPPED_DIRS = {".git", "target"}
+
+
+def repo_sources() -> list[Path]:
+    """Every Rust file tracked in the repo, skipping build artefacts."""
+    sources = []
+    pending = [ROOT]
+    while pending:
+        directory = pending.pop()
+        for entry in sorted(directory.iterdir()):
+            # Never follow a symlinked directory: a Nix build leaves a `result`
+            # symlink into the store beside the sources, and a link back into
+            # the tree would make this walk loop. Symlinked `.rs` files are
+            # still valid sources and are seeded as `rglob("*.rs")` did.
+            if entry.is_dir():
+                if not entry.is_symlink() and entry.name not in SKIPPED_DIRS:
+                    pending.append(entry)
+            elif entry.suffix == ".rs":
+                sources.append(entry)
+    return sources
 
 
 def included_files() -> list[Path]:
-    pending = list(ROOT.rglob("*.rs"))
+    pending = repo_sources()
     found = set()
     while pending:
         source = pending.pop()

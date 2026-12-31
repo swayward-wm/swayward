@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -26,7 +26,7 @@ pub static CHILD_DISPLAY: RwLock<Option<String>> = RwLock::new(None);
 static ORIGINAL_NOFILE_RLIMIT_CUR: Atomic<rlim_t> = Atomic::new(0);
 static ORIGINAL_NOFILE_RLIMIT_MAX: Atomic<rlim_t> = Atomic::new(0);
 
-type Message = (Vec<String>, Option<XdgActivationToken>, bool);
+type Message = (Vec<OsString>, Option<XdgActivationToken>, bool);
 pub struct Spawner(async_channel::Sender<Message>);
 
 impl Spawner {
@@ -60,13 +60,13 @@ impl Spawner {
     }
 
     /// Spawns the command to run independently of the compositor.
-    pub fn spawn(&self, command: Vec<String>, token: Option<XdgActivationToken>) {
+    pub fn spawn(&self, command: Vec<OsString>, token: Option<XdgActivationToken>) {
         self.spawn_with_startup_id(command, token, true);
     }
 
     fn spawn_with_startup_id(
         &self,
-        command: Vec<String>,
+        command: Vec<OsString>,
         token: Option<XdgActivationToken>,
         set_startup_id: bool,
     ) {
@@ -88,26 +88,33 @@ impl Spawner {
     /// - https://github.com/swaywm/sway/blob/b3dcde8d69c3f1304b076968a7a64f54d0c958be/sway/commands/exec_always.c#L64
     /// - https://github.com/hyprwm/Hyprland/blob/1ac1ff457ab8ef1ae6a8f2ab17ee7965adfa729f/src/managers/KeybindManager.cpp#L987
     pub fn spawn_sh(&self, command: String, token: Option<XdgActivationToken>) {
-        self.spawn(vec![String::from("sh"), String::from("-c"), command], token);
+        self.spawn(sh_argv(command), token);
     }
 
     pub fn spawn_sh_without_startup_id(&self, command: String, token: Option<XdgActivationToken>) {
-        self.spawn_with_startup_id(
-            vec![String::from("sh"), String::from("-c"), command],
-            token,
-            false,
-        );
+        self.spawn_with_startup_id(sh_argv(command), token, false);
     }
 }
 
 static SPAWNER: std::sync::OnceLock<Spawner> = std::sync::OnceLock::new();
 
-pub fn spawn<T: AsRef<OsStr>>(command: Vec<T>, token: Option<XdgActivationToken>) {
-    let command = command
+fn sh_argv(command: String) -> Vec<OsString> {
+    vec![OsString::from("sh"), OsString::from("-c"), command.into()]
+}
+
+/// Keeps the arguments as OS strings: a non-UTF-8 path passed on the command line must reach the
+/// child unchanged, and nothing downstream needs a `String`.
+fn to_argv<T: AsRef<OsStr>>(command: Vec<T>) -> Vec<OsString> {
+    command
         .into_iter()
-        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
-        .collect();
-    SPAWNER.get_or_init(Spawner::new).spawn(command, token);
+        .map(|arg| arg.as_ref().to_owned())
+        .collect()
+}
+
+pub fn spawn<T: AsRef<OsStr>>(command: Vec<T>, token: Option<XdgActivationToken>) {
+    SPAWNER
+        .get_or_init(Spawner::new)
+        .spawn(to_argv(command), token);
 }
 
 pub fn spawn_sh(command: String, token: Option<XdgActivationToken>) {
@@ -511,15 +518,23 @@ mod systemd {
         trace!("waiting for JobRemoved");
         while let Some(message) = signals.next().await {
             let body = message.body();
-            let body: (u32, OwnedObjectPath, &str, &str) =
+            let (_id, job_path, _unit, result): (u32, OwnedObjectPath, &str, &str) =
                 body.deserialize().context("error parsing signal")?;
-            if body.1 == job {
-                // Our transient unit had started...
-                break;
+            if job_path != job {
+                continue;
             }
+
+            // The job is gone; it only actually started the scope when it finished with "done".
+            // The other results ("failed", "canceled", "timeout", "dependency", "skipped") mean
+            // the pid is not in its own scope.
+            if result != "done" {
+                bail!("transient scope job finished with result {result:?}");
+            }
+
+            return Ok(());
         }
 
-        Ok(())
+        bail!("signal stream ended before JobRemoved for the transient scope job")
     }
 
     pub(super) async fn scope_self(name: Option<&OsStr>) -> anyhow::Result<()> {
@@ -540,5 +555,37 @@ mod systemd {
             .context("could not start a scope")?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    use super::*;
+
+    /// `swayward -- /path/with-invalid-utf8` reaches `spawn()` as a
+    /// `Vec<OsString>` (`src/cli.rs`, `src/main.rs`), and the bytes must
+    /// survive to the child.
+    #[test]
+    fn to_argv_preserves_non_utf8_arguments() {
+        let invalid = OsString::from_vec(b"/tmp/\xff\xfe".to_vec());
+        assert!(invalid.to_str().is_none());
+
+        let argv = to_argv(vec![OsString::from("cat"), invalid.clone()]);
+        assert_eq!(argv, vec![OsString::from("cat"), invalid]);
+        assert_eq!(argv[1].as_bytes(), b"/tmp/\xff\xfe");
+    }
+
+    #[test]
+    fn sh_argv_wraps_the_command_in_sh_c() {
+        assert_eq!(
+            sh_argv(String::from("foot -e true")),
+            vec![
+                OsString::from("sh"),
+                OsString::from("-c"),
+                OsString::from("foot -e true"),
+            ]
+        );
     }
 }

@@ -1409,3 +1409,50 @@ fn floating_modifier_takes_sways_modifier_names_only() {
         );
     }
 }
+
+/// `force_display_urgency_hint` reads its timeout with strtol, which skips
+/// leading whitespace, before sway casts the long to int; but unlike the
+/// settings that only test `end`, this one also rejects `errno` and an
+/// argument that consumed no digits
+/// (`sway/sway/commands/force_display_urgency_hint.c:12-23`).
+#[test]
+fn urgency_hint_timeout_is_read_with_strtol() {
+    for (input, expected) in [
+        ("force_display_urgency_hint 500", 500),
+        ("force_display_urgency_hint 500ms", 500),
+        ("force_display_urgency_hint ' 500'", 500),
+        // Negative timeouts are stored as 0.
+        ("force_display_urgency_hint -5", 0),
+        // In the long range, so no ERANGE; the low 32 bits of the cast are 0.
+        ("force_display_urgency_hint 4294967296", 0),
+        // The int cast keeps the low 32 bits, as it does on sway's platforms.
+        ("force_display_urgency_hint 4294968296", 1000),
+    ] {
+        assert_eq!(
+            command(input),
+            Command::SetLayoutOption(LayoutOption::ForceDisplayUrgencyHint(expected)),
+            "{input}"
+        );
+    }
+
+    for input in [
+        // Trailing text that is not the "ms" unit.
+        "force_display_urgency_hint 500msms",
+        // ERANGE: strtol saturates at LONG_MAX and sets errno, which sway tests.
+        "force_display_urgency_hint 99999999999999999999",
+        "force_display_urgency_hint -99999999999999999999",
+        // No digits: strtol leaves `end` at the start, which sway tests.
+        "force_display_urgency_hint ms",
+        "force_display_urgency_hint nope",
+    ] {
+        assert!(
+            parse(input)[0]
+                .as_ref()
+                .unwrap_err()
+                .error
+                .as_deref()
+                .is_some_and(|error| error == "timeout integer invalid"),
+            "{input}"
+        );
+    }
+}

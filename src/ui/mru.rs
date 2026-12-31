@@ -1364,6 +1364,11 @@ impl Inner {
     fn remove_window(&mut self, id: MappedId) -> Option<Thumbnail> {
         let idx = self.wmru.idx_of(id)?;
 
+        // idx_of() scans the unfiltered list, but the animations below work on the filtered one.
+        // Removing a thumbnail that the current scope or app id filter hides moves nothing
+        // visible, so there is nothing to animate.
+        let is_visible = self.wmru.thumbnails().any(|t| t.id == id);
+
         let last_visible = self.wmru.thumbnails().next_back();
         let removing_last_visible = last_visible.is_some_and(|t| t.id == id);
 
@@ -1371,7 +1376,7 @@ impl Inner {
         // - If it's not currently selected, then it can't cause changes to view position.
         // - If it's currently selected, then the first step in removal (focusing the next window)
         //   will wrap back to the start, and no animations should happen.
-        if !removing_last_visible {
+        if is_visible && !removing_last_visible {
             let output_size = output_size(&self.output);
             let scale = self.output.current_scale().fractional_scale();
             let round = move |logical: f64| round_logical_in_physical(scale, logical);

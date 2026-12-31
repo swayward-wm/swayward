@@ -101,18 +101,40 @@ fn subcommand_accepts(table: &[(&str, RangeInclusive<usize>)], args: &[&str]) ->
 }
 
 /// The other `output` subcommands sway has
-/// (`sway/sway/commands/output.c:9-34`).
-const OUTPUT_SUBCOMMANDS: &[&str] = &[
-    "allow_tearing",
-    "background",
-    "bg",
-    "color_profile",
-    "hdr",
-    "max_render_time",
-    "scale_filter",
-    "subpixel",
-    "unplug",
+/// (`sway/sway/commands/output.c:9-34`), with the argument counts each
+/// handler accepts (`sway/sway/commands/output/*.c`). `background` needs the
+/// scaling mode as well as the file (`background.c:33-40`), and `unplug`
+/// takes none (`unplug.c:30-44`).
+const OUTPUT_SUBCOMMANDS: &[(&str, RangeInclusive<usize>)] = &[
+    ("allow_tearing", AT_LEAST_ONE),
+    ("background", 2..=usize::MAX),
+    ("bg", 2..=usize::MAX),
+    ("color_profile", AT_LEAST_ONE),
+    ("hdr", AT_LEAST_ONE),
+    ("max_render_time", AT_LEAST_ONE),
+    ("scale_filter", AT_LEAST_ONE),
+    ("subpixel", AT_LEAST_ONE),
+    ("unplug", 0..=usize::MAX),
 ];
+
+/// Whether sway's `color_profile` handler reads `args` as a profile instead
+/// of refusing them as invalid (`sway/sway/commands/output/color_profile.c:
+/// 54-131`). The handler has no `checkarg`: it takes an optional
+/// `--device-primaries` before a `gamma22`, `srgb` or `icc` profile, each
+/// compared with `strcmp`; `icc` needs the file after it, and is the one
+/// profile `--device-primaries` cannot precede.
+fn color_profile_accepts(args: &[&str]) -> bool {
+    // The flag is only recognised when something follows it (`argc >= 2`).
+    let (device_primaries, args) = match args {
+        [first, rest @ ..] if !rest.is_empty() && *first == "--device-primaries" => (true, rest),
+        _ => (false, args),
+    };
+    match args {
+        ["gamma22", ..] | ["srgb", ..] => true,
+        ["icc", path, ..] if !path.trim().is_empty() => !device_primaries,
+        _ => false,
+    }
+}
 
 /// The other options sway's key bindings take
 /// (`sway/sway/commands/bind.c:354-377`).
@@ -152,10 +174,17 @@ pub(super) fn input_subcommand(rest: &[&str]) -> ParseError {
     ParseError::invalid(INPUT_SUBCOMMAND).unimplemented_when(accepted)
 }
 
-/// The refusal of an `output` subcommand swayward has no handler for.
-pub(super) fn output_subcommand(name: &str) -> ParseError {
-    ParseError::invalid(format!("Invalid output subcommand: {name}."))
-        .unimplemented_when(OUTPUT_SUBCOMMANDS.contains(&name.to_ascii_lowercase().as_str()))
+/// The refusal of an `output` subcommand swayward has no handler for, which
+/// sway runs when it is one of its own with an argument count it accepts.
+pub(super) fn output_subcommand(name: &str, rest: &[&str]) -> ParseError {
+    let mut args = Vec::with_capacity(rest.len() + 1);
+    args.push(name);
+    args.extend_from_slice(rest);
+    // `color_profile` reads its own arguments past the one the table counts,
+    // and refuses the rest as CMD_INVALID.
+    let accepted = subcommand_accepts(OUTPUT_SUBCOMMANDS, &args)
+        && (!name.eq_ignore_ascii_case("color_profile") || color_profile_accepts(rest));
+    ParseError::invalid(format!("Invalid output subcommand: {name}.")).unimplemented_when(accepted)
 }
 
 /// The refusal of a binding option swayward has no handler for.
@@ -211,6 +240,10 @@ mod tests {
             "input type:touchpad calibration_matrix 1 0 0 0 1 0",
             "input * XKB_Layout us",
             "output eDP-1 bg #000000 solid_color",
+            "output eDP-1 unplug",
+            "output eDP-1 color_profile srgb",
+            "output eDP-1 color_profile --device-primaries gamma22",
+            "output eDP-1 color_profile icc /nonexistent.icc",
             "output eDP-1 scale 2 Subpixel rgb",
             "output eDP-1 adaptive_sync toggle",
             "hide_edge_borders --i3 smart",
@@ -251,6 +284,19 @@ mod tests {
             "input type:touchpad tapp enabled",
             "input type:touchpad",
             "output eDP-1 backgroundd #000000 solid_color",
+            // Fewer arguments than sway's own output handler takes
+            // (`sway/sway/commands/output/background.c:33-40`).
+            "output eDP-1 bg",
+            "output eDP-1 bg #000000",
+            "output eDP-1 hdr",
+            // `icc` without its file, and the other arguments
+            // `color_profile` itself refuses
+            // (`sway/sway/commands/output/color_profile.c:84-131`).
+            "output eDP-1 color_profile icc",
+            "output eDP-1 color_profile --device-primaries icc /nonexistent.icc",
+            "output eDP-1 color_profile --device-primaries",
+            "output eDP-1 color_profile gamma",
+            "output eDP-1 color_profile",
             "output * adaptive_sync toggle",
             "hide_edge_borders --i3 sideways",
             "swap container with pid 1",
