@@ -1,53 +1,53 @@
+/// A config with a wildcard bind, an `input-device=` bind on the same trigger,
+/// and a third bind on a different trigger pinned to that same device.
+///
+/// Presses, on a fresh fixture: the exact device on the bound code (the exact
+/// bind wins), another device on the other code (the device-pinned bind must
+/// not fire), and another device on the bound code (the wildcard catches it).
+fn expect_exact_device_binding_wins_over_the_wildcard(
+    config: &str,
+    inject: impl Fn(&mut Fixture, &'static str, u32, bool),
+    (first_device, second_device): (&'static str, &'static str),
+    (bound_code, other_code): (u32, u32),
+    (exact, wrong, wildcard): (&str, &str, &str),
+) {
+    let config = swayward_config::Config::parse_mem(config).unwrap();
+    let mut fixture = Fixture::with_config(config);
+    fixture.add_output(1, (1280, 720));
+
+    for pressed in [true, false] {
+        inject(&mut fixture, first_device, bound_code, pressed);
+    }
+    assert_eq!(active_workspace_name(&mut fixture).as_deref(), Some(exact));
+
+    for pressed in [true, false] {
+        inject(&mut fixture, second_device, other_code, pressed);
+    }
+    assert_ne!(active_workspace_name(&mut fixture).as_deref(), Some(wrong));
+
+    for pressed in [true, false] {
+        inject(&mut fixture, second_device, bound_code, pressed);
+    }
+    assert_eq!(
+        active_workspace_name(&mut fixture).as_deref(),
+        Some(wildcard)
+    );
+}
+
 #[test]
 fn mouse_input_device_binding_prefers_exact_device_and_wildcard_matches_another() {
-    let config = swayward_config::Config::parse_mem(
+    expect_exact_device_binding_wins_over_the_wildcard(
         r#"binds {
             MouseLeft { command "rename workspace to wildcard-mouse"; }
             MouseLeft input-device="0:0:first_mouse" { command "rename workspace to exact-mouse"; }
             MouseRight input-device="0:0:first_mouse" { command "rename workspace to wrong-mouse"; }
         }"#,
-    )
-    .unwrap();
-    let mut fixture = Fixture::with_config(config);
-    fixture.add_output(1, (1280, 720));
-
-    for pressed in [true, false] {
-        pointer_button_from(
-            &mut fixture,
-            TestDevice::pointer("first mouse"),
-            0x110,
-            pressed,
-        );
-    }
-    assert_eq!(
-        active_workspace_name(&mut fixture).as_deref(),
-        Some("exact-mouse")
-    );
-
-    for pressed in [true, false] {
-        pointer_button_from(
-            &mut fixture,
-            TestDevice::pointer("second mouse"),
-            0x111,
-            pressed,
-        );
-    }
-    assert_ne!(
-        active_workspace_name(&mut fixture).as_deref(),
-        Some("wrong-mouse")
-    );
-
-    for pressed in [true, false] {
-        pointer_button_from(
-            &mut fixture,
-            TestDevice::pointer("second mouse"),
-            0x110,
-            pressed,
-        );
-    }
-    assert_eq!(
-        active_workspace_name(&mut fixture).as_deref(),
-        Some("wildcard-mouse")
+        |fixture, name, button, pressed| {
+            pointer_button_from(fixture, TestDevice::pointer(name), button, pressed)
+        },
+        ("first mouse", "second mouse"),
+        (0x110, 0x111),
+        ("exact-mouse", "wrong-mouse", "wildcard-mouse"),
     );
 }
 
@@ -61,54 +61,18 @@ fn device_identifier_matches_sways_libinput_format() {
 
 #[test]
 fn input_device_binding_prefers_exact_device_and_wildcard_matches_another() {
-    let config = swayward_config::Config::parse_mem(
+    expect_exact_device_binding_wins_over_the_wildcard(
         r#"binds {
             x { command "rename workspace to wildcard"; }
             x input-device="0:0:first_keyboard" { command "rename workspace to exact"; }
             z input-device="0:0:first_keyboard" { command "rename workspace to wrong"; }
         }"#,
-    )
-    .unwrap();
-    let mut fixture = Fixture::with_config(config);
-    fixture.add_output(1, (1280, 720));
-
-    for pressed in [true, false] {
-        key_event_from(
-            &mut fixture,
-            TestDevice::keyboard("first keyboard"),
-            53,
-            pressed,
-        );
-    }
-    assert_eq!(
-        active_workspace_name(&mut fixture).as_deref(),
-        Some("exact")
-    );
-
-    for pressed in [true, false] {
-        key_event_from(
-            &mut fixture,
-            TestDevice::keyboard("second keyboard"),
-            52,
-            pressed,
-        );
-    }
-    assert_ne!(
-        active_workspace_name(&mut fixture).as_deref(),
-        Some("wrong")
-    );
-
-    for pressed in [true, false] {
-        key_event_from(
-            &mut fixture,
-            TestDevice::keyboard("second keyboard"),
-            53,
-            pressed,
-        );
-    }
-    assert_eq!(
-        active_workspace_name(&mut fixture).as_deref(),
-        Some("wildcard")
+        |fixture, name, key, pressed| {
+            key_event_from(fixture, TestDevice::keyboard(name), key, pressed)
+        },
+        ("first keyboard", "second keyboard"),
+        (53, 52),
+        ("exact", "wrong", "wildcard"),
     );
 }
 

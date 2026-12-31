@@ -205,12 +205,10 @@ mod tests {
         assert_eq!(EventType::from_frame_type(EVENT_BIT | 22), None);
     }
 
-    #[test]
-    fn magic_is_six_bytes_no_nul() {
-        assert_eq!(MAGIC.len(), 6);
-        assert_eq!(MAGIC, b"i3-ipc");
-    }
-
+    // `magic_is_six_bytes_no_nul` lived here and only restated the `MAGIC`
+    // literal and its type-level length. `header_round_trips` below and
+    // `event_header_sets_high_bit_and_keeps_byte_length` are now the sole wire
+    // constant coverage, so the `b"i3-ipc"` below must stay a literal.
     #[test]
     fn header_round_trips() {
         let payload = r#"{"success":true}"#;

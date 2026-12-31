@@ -39,6 +39,59 @@ fn fixtures_with_the_same_label_do_not_collide() {
     assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
 }
 
+/// Writes one fixture per row and runs the translator on every row at once.
+///
+/// Each row still gets its own fixture file and its own `contrib/sway-to-kdl`
+/// process, so the per-row stdout and the per-run stderr summary are byte for
+/// byte what a serial loop produced; only the waiting overlaps. Outputs come
+/// back in row order. ~103 ms per spawn is nearly all script work, so the rows
+/// are the parallel unit.
+fn run_translator_rows<'a>(
+    kind: &str,
+    rows: impl IntoIterator<Item = (&'a str, String)>,
+) -> Vec<Output> {
+    let fixtures = rows
+        .into_iter()
+        .map(|(label, contents)| {
+            let label = label
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>();
+            let fixture = fixture_path(format!(
+                "swayward-{kind}-{}-{label}.conf",
+                std::process::id()
+            ));
+            std::fs::write(&fixture, contents).unwrap();
+            fixture
+        })
+        .collect::<Vec<_>>();
+
+    // Bounded: cargo already runs the tests in this file in parallel around us.
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(8)
+        .min(fixtures.len())
+        .max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let outputs = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(fixture) = fixtures.get(index) else {
+                    break;
+                };
+                let output = run_translator(fixture);
+                outputs.lock().unwrap().push((index, output));
+            });
+        }
+    });
+    let mut outputs = outputs.into_inner().unwrap();
+    outputs.sort_by_key(|(index, _)| *index);
+    outputs.into_iter().map(|(_, output)| output).collect()
+}
+
 fn run_translator(fixture: &std::path::Path) -> Output {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = root.parent().unwrap();
@@ -104,25 +157,24 @@ fn sway_inner_gap_units_translate_to_loadable_typed_geometry() {
 
 #[test]
 fn sway_xkb_numlock_translates_to_loadable_keyboard_state() {
-    for (value, enabled) in [
+    let rows = [
         ("enabled", true),
         ("disabled", false),
         ("yes", true),
         ("no", false),
         ("toggle", true),
         ("garbage", false),
-    ] {
-        let fixture = fixture_path(format!(
-            "swayward-xkb-numlock-{}-{value}.conf",
-            std::process::id()
-        ));
-        std::fs::write(
-            &fixture,
-            format!("input type:keyboard {{\n    xkb_numlock {value}\n}}\n"),
-        )
-        .unwrap();
-        let output = run_translator(&fixture);
-
+    ];
+    let outputs = run_translator_rows(
+        "xkb-numlock",
+        rows.map(|(value, _)| {
+            (
+                value,
+                format!("input type:keyboard {{\n    xkb_numlock {value}\n}}\n"),
+            )
+        }),
+    );
+    for ((value, enabled), output) in rows.into_iter().zip(outputs) {
         let translated = String::from_utf8(output.stdout).unwrap();
         assert!(
             translated.contains(&format!("// sway-to-kdl: sway xkb_numlock {value}")),
@@ -274,7 +326,7 @@ fn force_focus_wrapping_maps_to_swaywards_focus_wrapping_mode() {
 
 #[test]
 fn focus_wrapping_maps_exact_modes_and_refuses_unknown_modes() {
-    for (directive, value, expected) in [
+    let rows = [
         ("focus_wrapping", "1", Some("yes")),
         ("FoCuS_WrApPiNg", "YeS", Some("yes")),
         ("focus_wrapping", "ON", Some("yes")),
@@ -288,14 +340,13 @@ fn focus_wrapping_maps_exact_modes_and_refuses_unknown_modes() {
         ("focus_wrapping", "toggle", Some("no")),
         ("focus_wrapping", "false", Some("no")),
         ("focus_wrapping", "maybe", None),
-    ] {
-        let fixture = fixture_path(format!(
-            "swayward-modern-focus-wrapping-{}-{value}.conf",
-            std::process::id()
-        ));
-        std::fs::write(&fixture, format!("{directive} {value}\n")).unwrap();
-        let output = run_translator(&fixture);
-
+    ];
+    let outputs = run_translator_rows(
+        "modern-focus-wrapping",
+        rows.map(|(directive, value, _)| (value, format!("{directive} {value}\n"))),
+    );
+    for ((_, value, expected), output) in rows.into_iter().zip(outputs) {
+        let _ = value;
         let translated = String::from_utf8(output.stdout).unwrap();
         let summary = String::from_utf8(output.stderr).unwrap();
         if let Some(expected) = expected {
@@ -319,7 +370,7 @@ fn focus_wrapping_maps_exact_modes_and_refuses_unknown_modes() {
 
 #[test]
 fn floating_constraints_preserve_values_and_refuse_invalid_forms() {
-    for (source, minimum, maximum) in [
+    let rows = [
         (
             "floating_minimum_size 60 x 40\nfloating_maximum_size 100 x 90\n",
             Some((60, 40)),
@@ -330,15 +381,20 @@ fn floating_constraints_preserve_values_and_refuse_invalid_forms() {
             Some((-1, -1)),
             Some((0, 0)),
         ),
-    ] {
-        let fixture = fixture_path(format!(
-            "swayward-floating-constraints-{}-{}.conf",
-            std::process::id(),
-            minimum.unwrap().0
-        ));
-        std::fs::write(&fixture, source).unwrap();
-        let output = run_translator(&fixture);
-
+    ];
+    let outputs = run_translator_rows(
+        "floating-constraints",
+        rows.map(|(source, minimum, _)| {
+            (
+                match minimum.unwrap().0 {
+                    60 => "60",
+                    _ => "-1",
+                },
+                source.to_owned(),
+            )
+        }),
+    );
+    for ((_, minimum, maximum), output) in rows.into_iter().zip(outputs) {
         assert_eq!(
             String::from_utf8(output.stderr).unwrap(),
             "manual attention: none\n"
@@ -413,7 +469,7 @@ fn default_orientation_maps_all_values_to_loadable_layout() {
 
 #[test]
 fn workspace_layout_maps_sway_values_and_refuses_i3_stacked_spelling() {
-    for (value, expected) in [
+    let rows = [
         ("default", Some("default")),
         ("DeFaUlT", Some("default")),
         ("stacking", Some("stacking")),
@@ -422,14 +478,12 @@ fn workspace_layout_maps_sway_values_and_refuses_i3_stacked_spelling() {
         ("TaBbEd", Some("tabbed")),
         ("stacked", None),
         ("splitv", None),
-    ] {
-        let fixture = fixture_path(format!(
-            "swayward-workspace-layout-{}-{value}.conf",
-            std::process::id()
-        ));
-        std::fs::write(&fixture, format!("workspace_layout {value}\n")).unwrap();
-        let output = run_translator(&fixture);
-
+    ];
+    let outputs = run_translator_rows(
+        "workspace-layout",
+        rows.map(|(value, _)| (value, format!("workspace_layout {value}\n"))),
+    );
+    for ((_, expected), output) in rows.into_iter().zip(outputs) {
         let translated = String::from_utf8(output.stdout).unwrap();
         let summary = String::from_utf8(output.stderr).unwrap();
         if let Some(expected) = expected {
@@ -631,7 +685,7 @@ fn sway_default_border_aliases_translate_to_initial_window_rules() {
 
 #[test]
 fn mouse_warping_maps_every_mode_case_insensitively() {
-    for (value, expected) in [
+    let rows = [
         ("none", None),
         ("NoNe", None),
         (
@@ -642,14 +696,15 @@ fn mouse_warping_maps_every_mode_case_insensitively() {
             "CoNtAiNeR",
             Some(swayward_config::WarpMouseToFocusMode::CenterXy),
         ),
-    ] {
-        let fixture = fixture_path(format!(
-            "swayward-mouse-warping-{}-{value}.conf",
-            std::process::id()
-        ));
-        std::fs::write(&fixture, format!("mouse_warping {value}\n")).unwrap();
-        let output = run_translator(&fixture);
-
+        // The trailing output case below shares the batch; its assertions differ.
+        ("OuTpUt", None),
+    ];
+    let mut outputs = run_translator_rows(
+        "mouse-warping",
+        rows.map(|(value, _)| (value, format!("mouse_warping {value}\n"))),
+    );
+    let output_mode_output = outputs.pop().unwrap();
+    for ((_, expected), output) in rows[..4].iter().copied().zip(outputs) {
         assert_eq!(
             String::from_utf8(output.stderr).unwrap(),
             "manual attention: none\n"
@@ -669,12 +724,7 @@ fn mouse_warping_maps_every_mode_case_insensitively() {
     // output too. A comment in the translation records that. Only the KDL
     // spelling is missing: the mouse_warping IPC command keeps the two modes
     // apart.
-    let fixture = fixture_path(format!(
-        "swayward-mouse-warping-{}-output.conf",
-        std::process::id()
-    ));
-    std::fs::write(&fixture, "mouse_warping OuTpUt\n").unwrap();
-    let output = run_translator(&fixture);
+    let output = output_mode_output;
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
         "manual attention: none\n"

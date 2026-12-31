@@ -477,7 +477,18 @@ fn ipc_kill_timeout_disconnects_a_stalled_subscriber() {
     let (mut fixture, socket, mut subscriber) = stalled_tick_subscriber(Some(300));
     assert_eq!(event_stream_count(&mut fixture), 1, "dropped too early");
 
-    dispatch_for(&mut fixture, Duration::from_millis(600));
+    // Same 600 ms budget as before, but stop as soon as the subscriber is gone
+    // instead of always burning the whole window.
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while event_stream_count(&mut fixture) != 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "stalled subscriber was still connected after the kill timeout"
+        );
+        dispatch_with_timers(&mut fixture);
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
     assert_eq!(event_stream_count(&mut fixture), 0);
     // The kernel still delivers what was queued, then EOF.
     subscriber

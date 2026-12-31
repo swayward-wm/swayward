@@ -536,6 +536,9 @@ impl Swayward {
             .cloned()
             .collect();
 
+        #[cfg(test)]
+        let suspend_delay = self.suspend_delay;
+
         let config = self.config.borrow();
         self.layout.with_windows_mut(|mapped, output| {
             mapped.update_tiled_state(config.prefer_no_csd);
@@ -551,7 +554,10 @@ impl Swayward {
                 && !(output.is_some_and(|output| active_outputs.contains(output))
                     && mapped.has_scanout_output())
             {
+                #[cfg(not(test))]
                 mapped.mark_invisible(&self.event_loop);
+                #[cfg(test)]
+                mapped.mark_invisible_after_test_delay(&self.event_loop, suspend_delay);
             }
         });
         drop(config);

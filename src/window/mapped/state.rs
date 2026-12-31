@@ -465,14 +465,29 @@ impl Mapped {
 
     /// Marks the window as invisible to track the suspended XDG toplevel state.
     pub fn mark_invisible(&mut self, event_loop: &LoopHandle<'static, State>) {
+        self.mark_invisible_after(event_loop, SUSPEND_DELAY);
+    }
+
+    /// [`Self::mark_invisible`] on a shortened deadline, so tests can observe
+    /// both sides of the real timer's expiry without sleeping for seconds.
+    #[cfg(test)]
+    pub fn mark_invisible_after_test_delay(
+        &mut self,
+        event_loop: &LoopHandle<'static, State>,
+        delay: Duration,
+    ) {
+        self.mark_invisible_after(event_loop, delay);
+    }
+
+    /// `delay` is how long the window may stay out of sight before it is
+    /// suspended; it is [`SUSPEND_DELAY`] outside tests.
+    fn mark_invisible_after(&mut self, event_loop: &LoopHandle<'static, State>, delay: Duration) {
         match self.suspend {
             Suspend::Visible => (),
             Suspend::AwaitingSuspension { .. } | Suspend::Suspended => return,
         };
 
-        // A 3 second timer matches Mutter.
-        // https://gitlab.gnome.org/GNOME/mutter/-/blob/fda760cace8a8bbca4ee9e0b267d406f8a7184fe/src/core/window.c#L110
-        let timer = Timer::from_duration(Duration::from_secs(3));
+        let timer = Timer::from_duration(delay);
         let surface = self.toplevel().wl_surface().downgrade();
         let id = self.id();
         let token = event_loop
@@ -513,6 +528,12 @@ impl Mapped {
 
     pub fn is_marked_visible(&self) -> bool {
         matches!(self.suspend, Suspend::Visible)
+    }
+
+    /// Whether the suspend timer is armed but has not fired yet.
+    #[cfg(test)]
+    pub fn is_awaiting_suspension(&self) -> bool {
+        matches!(self.suspend, Suspend::AwaitingSuspension { .. })
     }
 
     /// Returns whether a window has any surface with a primary scanout output set.

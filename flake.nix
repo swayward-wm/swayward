@@ -55,6 +55,9 @@
           src = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
+              # src/tests/ci_workflow.rs include_str!s the workflow, so the
+              # debug package does not compile without it.
+              ./.github/workflows/ci.yml
               ./swayward-config
               ./swayward-ipc
               ./swayward-visual-tests

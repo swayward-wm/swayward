@@ -60,13 +60,14 @@ fn empty_workspace_commands_return_sway_failures() {
             "Failed to find a tiling container in workspace.",
         ),
         ("resize grow height 10 px", "Cannot resize nothing"),
-        ("resize grow width 10 px", "Cannot resize nothing"),
         ("resize grow width 10 px or 5 ppt", "Cannot resize nothing"),
         ("resize set 50 ppt 50 ppt", "Cannot resize nothing"),
         ("resize shrink height 10 px", "Cannot resize nothing"),
         ("resize shrink width 10 px", "Cannot resize nothing"),
         ("resize invalid", "Cannot resize nothing"),
-        ("scratchpad show", "Scratchpad is empty"),
+        // `resize grow width 10 px` and `scratchpad show` live in
+        // `empty_workspace_command_parse_errors_match_sway` below, which pins
+        // the whole `CommandOutcome` including `parse_error`.
     ] {
         let outcome = crate::command::execute(fixture.niri_state(), command);
         assert_eq!(outcome.len(), 1, "{command}: {outcome:?}");

@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context as _;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmNode;
-use smithay::backend::egl::native::EGLSurfacelessDisplay;
-use smithay::backend::egl::{EGLContext, EGLDisplay};
+use smithay::backend::egl::EGLContext;
 use smithay::backend::renderer::element::RenderElementStates;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
@@ -21,9 +20,20 @@ use smithay::wayland::presentation::Refresh;
 use swayward_config::OutputName;
 
 use super::{IpcOutputMap, OutputId, RenderResult};
+#[cfg(test)]
+use crate::render_helpers::test_egl::surfaceless_display;
 use crate::render_helpers::{resources, shaders};
 use crate::swayward::{RedrawState, Swayward};
 use crate::utils::{get_monotonic_time, logical_output};
+
+/// Opens a surfaceless EGL display. Tests use the keepalive-backed variant.
+#[cfg(not(test))]
+fn surfaceless_display() -> anyhow::Result<smithay::backend::egl::EGLDisplay> {
+    use smithay::backend::egl::native::EGLSurfacelessDisplay;
+    use smithay::backend::egl::EGLDisplay;
+
+    unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }.context("error creating EGL display")
+}
 
 pub(crate) struct HeadlessStartupOutput;
 
@@ -79,9 +89,10 @@ impl Headless {
             return Ok(());
         }
 
+        // In tests this routes through the process-wide EGL keepalive; see
+        // crate::render_helpers::test_egl.
+        let display = surfaceless_display()?;
         let mut renderer = unsafe {
-            let display =
-                EGLDisplay::new(EGLSurfacelessDisplay).context("error creating EGL display")?;
             let context = EGLContext::new(&display).context("error creating EGL context")?;
             GlesRenderer::new(context).context("error creating renderer")?
         };

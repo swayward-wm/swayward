@@ -241,16 +241,14 @@ fn workspace_rejects_ambiguous_or_empty_output_assignments() {
 }
 
 #[test]
-fn urgent_timeout_defaults_to_sway_value() {
+fn urgent_timeout_defaults_to_sway_value_and_parses_milliseconds() {
     assert_eq!(Config::parse_mem("").unwrap().urgent_timeout_ms.0, 500);
-}
-
-#[test]
-fn urgent_timeout_parses_milliseconds() {
-    let config = Config::parse(Path::new("test.kdl"), "urgent-timeout-ms 500")
+    // A non-default value: parsing 500 proved nothing, because deleting the
+    // decode entirely would still have left it green.
+    let config = Config::parse(Path::new("test.kdl"), "urgent-timeout-ms 250")
         .config
         .unwrap();
-    assert_eq!(config.urgent_timeout_ms.0, 500);
+    assert_eq!(config.urgent_timeout_ms.0, 250);
 }
 
 #[test]
@@ -387,11 +385,10 @@ fn popup_during_fullscreen_parses_all_modes_and_rejects_invalid_input() {
     }
 }
 
-#[test]
-fn can_create_default_config() {
-    let _ = Config::load_default();
-}
-
+// `can_create_default_config` lived here and only called `Config::load_default()`,
+// which can fail solely by panicking. The `default_config_*` family below calls
+// it unconditionally first, so it is now the sole proof that
+// `resources/default-config.kdl` parses: a later purge must not take all of them.
 #[test]
 fn default_config_enables_the_quiet_effect_set() {
     let config = Config::load_default();

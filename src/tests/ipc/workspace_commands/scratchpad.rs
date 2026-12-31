@@ -1338,18 +1338,25 @@ fn shown(ids: &[&str]) -> (Vec<String>, Option<String>) {
     )
 }
 
-/// Closing a shown scratchpad view takes it out of the scratchpad
-/// (`container_begin_destroy`, sway/tree/container.c:495-497), so plain
-/// `scratchpad show` then shows the next container hidden. Oracle row
-/// scratchpad_show_after_closing_shown_view.
-#[test]
-fn scratchpad_show_after_closing_a_shown_view_shows_the_next_hidden_view() {
+/// One output, one scratchpad view mapped, shown, then closed: the shared
+/// starting point for "what does `scratchpad show` do next".
+fn fixture_after_closing_a_shown_scratchpad_view() -> (Fixture, crate::tests::client::ClientId) {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     let closed = map_scratchpad_test_window(&mut f, client, "closed");
     run_scratchpad_commands(&mut f, &["move scratchpad", "scratchpad show"]);
     close_scratchpad_test_window(&mut f, client, &closed);
+    (f, client)
+}
+
+/// Closing a shown scratchpad view takes it out of the scratchpad
+/// (`container_begin_destroy`, sway/tree/container.c:495-497), so plain
+/// `scratchpad show` then shows the next container hidden. Oracle row
+/// scratchpad_show_after_closing_shown_view.
+#[test]
+fn scratchpad_show_after_closing_a_shown_view_shows_the_next_hidden_view() {
+    let (mut f, client) = fixture_after_closing_a_shown_scratchpad_view();
 
     let reply = &crate::command::execute(f.niri_state(), "scratchpad show")[0];
     assert_eq!(reply.error.as_deref(), Some("Scratchpad is empty"));
@@ -1366,12 +1373,7 @@ fn scratchpad_show_after_closing_a_shown_view_shows_the_next_hidden_view() {
 /// row scratchpad_show_group_after_closing_shown_view.
 #[test]
 fn scratchpad_show_after_closing_a_shown_view_shows_the_next_hidden_group() {
-    let mut f = Fixture::new();
-    f.add_output(1, (1920, 1080));
-    let client = f.add_client();
-    let closed = map_scratchpad_test_window(&mut f, client, "closed");
-    run_scratchpad_commands(&mut f, &["move scratchpad", "scratchpad show"]);
-    close_scratchpad_test_window(&mut f, client, &closed);
+    let (mut f, client) = fixture_after_closing_a_shown_scratchpad_view();
 
     run_scratchpad_commands(&mut f, &["splith"]);
     map_scratchpad_test_window(&mut f, client, "group-1");

@@ -277,6 +277,12 @@ pub struct Swayward {
     pub shutdown_requested: bool,
     #[cfg(test)]
     lock_deadline: Duration,
+    /// How long an out-of-sight window waits before it is suspended.
+    ///
+    /// Shipped builds always use [`crate::window::mapped::SUSPEND_DELAY`]; only
+    /// tests shorten it so the real timer still fires, just sooner.
+    #[cfg(test)]
+    suspend_delay: Duration,
     pub display_handle: DisplayHandle,
 
     /// Whether swayward was run with `--session`
@@ -1382,6 +1388,8 @@ impl Swayward {
             shutdown_requested: false,
             #[cfg(test)]
             lock_deadline: Duration::from_millis(1000),
+            #[cfg(test)]
+            suspend_delay: crate::window::mapped::SUSPEND_DELAY,
             socket_name,
             display_handle,
             is_session_instance: options.is_session_instance,

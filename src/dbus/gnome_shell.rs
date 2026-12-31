@@ -631,42 +631,26 @@ mod tests {
 
     #[test]
     fn converts_with_gnome_modifiers() {
-        assert_eq!(
-            convert_gnome_modifiers("<Control>KP_Multiply"),
-            Ok(Cow::Owned("Ctrl+KP_Multiply".into()))
-        );
-        assert_eq!(
-            convert_gnome_modifiers("<shift>KP_Multiply"),
-            Ok(Cow::Owned("Shift+KP_Multiply".into()))
-        );
-        assert_eq!(
-            convert_gnome_modifiers("<ALT>KP_Multiply"),
-            Ok(Cow::Owned("Alt+KP_Multiply".into()))
-        );
-        assert_eq!(
-            convert_gnome_modifiers("<SuPeR>KP_Multiply"),
-            Ok(Cow::Owned("Super+KP_Multiply".into()))
-        );
-        assert_eq!(
-            convert_gnome_modifiers("<Control><Control>KP_Multiply"),
-            Ok(Cow::Owned("Ctrl+Ctrl+KP_Multiply".into()))
-        );
-    }
-
-    #[test]
-    fn converts_many_gnome_modifiers() {
-        assert_eq!(
-            convert_gnome_modifiers("<Control><ALT><shift>KP_Multiply"),
-            Ok(Cow::Owned("Ctrl+Alt+Shift+KP_Multiply".into()))
-        );
-    }
-
-    #[test]
-    fn converts_only_gnome_modifiers() {
-        assert_eq!(
-            convert_gnome_modifiers("<Control><ALT><shift>"),
-            Ok(Cow::Owned("Ctrl+Alt+Shift".into()))
-        );
+        for (input, expected) in [
+            ("<Control>KP_Multiply", "Ctrl+KP_Multiply"),
+            ("<shift>KP_Multiply", "Shift+KP_Multiply"),
+            ("<ALT>KP_Multiply", "Alt+KP_Multiply"),
+            ("<SuPeR>KP_Multiply", "Super+KP_Multiply"),
+            ("<Control><Control>KP_Multiply", "Ctrl+Ctrl+KP_Multiply"),
+            (
+                "<Control><ALT><shift>KP_Multiply",
+                "Ctrl+Alt+Shift+KP_Multiply",
+            ),
+            // No keysym at all: modifiers only. Keep this row; it is the one
+            // edge where the trailing segment is empty.
+            ("<Control><ALT><shift>", "Ctrl+Alt+Shift"),
+        ] {
+            assert_eq!(
+                convert_gnome_modifiers(input),
+                Ok(Cow::Owned(expected.into())),
+                "{input}"
+            );
+        }
     }
 
     #[test]
