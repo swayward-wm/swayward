@@ -8,7 +8,7 @@ use git_version::git_version;
 
 /// Swayward's human release name: the Cargo version, except that a prerelease is named by its
 /// suffix alone (`26.12.0-rc.1` is `rc1`). `contrib/check-release-consistency` checks it.
-pub const SWAYWARD_VERSION: &str = "26.12.1";
+pub const SWAYWARD_VERSION: &str = "26.12.2";
 
 /// The release name followed by the commit this binary was built from.
 ///

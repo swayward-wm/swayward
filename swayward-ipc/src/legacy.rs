@@ -12,7 +12,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! swayward-ipc = { git = "https://github.com/swayward-wm/swayward", tag = "swayward-v26.12.1" }
+//! swayward-ipc = { git = "https://github.com/swayward-wm/swayward", tag = "swayward-v26.12.2" }
 //! ```
 //!
 //! ## Features
