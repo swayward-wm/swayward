@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/render_helpers/shader_element.rs", "src/render_helpers/resources.rs"]
+what = "Draw every rectangle in the non-instanced shader path using batches sized to the triangle vertex buffer."
+why = "The inherited loop drew and advanced by only one rectangle per full batch, dropping damage on renderers without instancing."

@@ -159,21 +159,18 @@ impl OutputManagementManagerState {
                     }
                 }
 
+                // Mode resources have already been updated, including additions and removals.
                 match (old.current_mode, conf.current_mode) {
-                    (Some(old_index), Some(new_index)) => {
-                        if old.modes.len() == conf.modes.len()
-                            && (modes_changed || old_index != new_index)
-                        {
-                            changed = true;
-                            for client in self.clients.values() {
-                                if let Some((head, modes)) = client.heads.get(output) {
-                                    if let Some(new_mode) = modes.get(new_index) {
-                                        head.current_mode(new_mode);
-                                    } else {
-                                        error!(
-                                            "output new mode doesnt exist for the client's output"
-                                        );
-                                    }
+                    (Some(old_index), Some(new_index))
+                        if modes_changed || old_index != new_index =>
+                    {
+                        changed = true;
+                        for client in self.clients.values() {
+                            if let Some((head, modes)) = client.heads.get(output) {
+                                if let Some(new_mode) = modes.get(new_index) {
+                                    head.current_mode(new_mode);
+                                } else {
+                                    error!("output new mode doesnt exist for the client's output");
                                 }
                             }
                         }
@@ -187,23 +184,19 @@ impl OutputManagementManagerState {
                         }
                     }
                     (None, Some(new_index)) => {
-                        if old.modes.len() == conf.modes.len() {
-                            changed = true;
-                            for client in self.clients.values() {
-                                if let Some((head, modes)) = client.heads.get(output) {
-                                    head.enabled(1);
-                                    if let Some(mode) = modes.get(new_index) {
-                                        head.current_mode(mode);
-                                    } else {
-                                        error!(
-                                            "output new mode doesnt exist for the client's output"
-                                        );
-                                    }
+                        changed = true;
+                        for client in self.clients.values() {
+                            if let Some((head, modes)) = client.heads.get(output) {
+                                head.enabled(1);
+                                if let Some(mode) = modes.get(new_index) {
+                                    head.current_mode(mode);
+                                } else {
+                                    error!("output new mode doesnt exist for the client's output");
                                 }
                             }
                         }
                     }
-                    (None, None) => {}
+                    (Some(_), Some(_)) | (None, None) => {}
                 }
                 match (old.logical, conf.logical) {
                     (Some(old_logical), Some(new_logical)) => {

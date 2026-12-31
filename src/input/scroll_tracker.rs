@@ -15,6 +15,10 @@ impl ScrollTracker {
     }
 
     pub fn accumulate(&mut self, amount: f64) -> i8 {
+        if amount == 0. {
+            return 0;
+        }
+
         let changed_direction = (self.last > 0. && amount < 0.) || (self.last < 0. && amount > 0.);
         if changed_direction {
             self.acc = 0.
@@ -36,5 +40,27 @@ impl ScrollTracker {
     pub fn reset(&mut self) {
         self.last = 0.;
         self.acc = 0.;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScrollTracker;
+
+    #[test]
+    fn zero_sample_does_not_hide_direction_change() {
+        let mut tracker = ScrollTracker::new(120);
+        assert_eq!(tracker.accumulate(60.), 0);
+        assert_eq!(tracker.accumulate(0.), 0);
+        assert_eq!(tracker.accumulate(-60.), 0);
+        assert_eq!(tracker.accumulate(-60.), -1);
+    }
+
+    #[test]
+    fn zero_sample_preserves_same_direction_remainder() {
+        let mut tracker = ScrollTracker::new(120);
+        assert_eq!(tracker.accumulate(60.), 0);
+        assert_eq!(tracker.accumulate(0.), 0);
+        assert_eq!(tracker.accumulate(60.), 1);
     }
 }

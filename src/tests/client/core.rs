@@ -235,6 +235,8 @@ pub struct OutputHead {
     pub proxy: ZwlrOutputHeadV1,
     pub name: Option<String>,
     pub modes: Vec<ZwlrOutputModeV1>,
+    pub enabled: Option<bool>,
+    pub current_mode: Option<ZwlrOutputModeV1>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

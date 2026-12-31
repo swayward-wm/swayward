@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/a11y.rs"]
+what = "Refresh the MRU accessibility node after rebuilding the AccessKit tree."
+why = "An adapter can drop updates while inactive, so the cached selection and scope cannot stand in for the new tree state."

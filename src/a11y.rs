@@ -143,7 +143,7 @@ impl Swayward {
         let mut update_mru_selection = false;
         if focus == ID_MRU {
             let current = self.window_mru_ui.current_window_id();
-            if self.a11y.mru_selection != current {
+            if self.a11y.mru_scope.is_none() || self.a11y.mru_selection != current {
                 update_mru_selection = true;
                 self.a11y.mru_selection = current;
             }
@@ -283,6 +283,9 @@ impl Swayward {
     fn on_a11y_msg(&mut self, msg: Msg) {
         match msg {
             Msg::InitialTree => {
+                // The new tree has no selection; refresh it even if the UI has not changed.
+                self.a11y.mru_selection = None;
+                self.a11y.mru_scope = None;
                 let tree = self.a11y_build_full_tree();
                 trace!("sending initial tree: {tree:?}");
                 self.a11y.update_tree(tree);
@@ -328,9 +331,6 @@ impl Swayward {
 
         let focus = self.a11y_focus();
 
-        // NOTE: we don't fill in current MRU selection here to avoid duplicating code; it should
-        // get updated right away anyway.
-
         TreeUpdate {
             nodes: vec![
                 (ID_ROOT, root),
@@ -344,6 +344,36 @@ impl Swayward {
             tree_id: TreeId::ROOT,
             focus,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::fixture::Fixture;
+
+    #[test]
+    fn initial_tree_refreshes_cached_mru_node() {
+        let mut f = Fixture::new();
+        let swayward = f.swayward();
+        swayward.keyboard_focus = KeyboardFocus::Mru;
+        let (tx, rx) = mpsc::sync_channel(8);
+        swayward.a11y.to_accesskit = Some(tx);
+
+        // Prime the caches as if the adapter had dropped updates while inactive.
+        swayward.refresh_a11y();
+        rx.try_recv().unwrap();
+        swayward.on_a11y_msg(Msg::InitialTree);
+        swayward.refresh_a11y();
+
+        let label = rx
+            .try_iter()
+            .flat_map(|update| update.nodes)
+            .filter(|(id, _)| *id == ID_MRU)
+            .last()
+            .unwrap()
+            .1;
+        assert_eq!(label.label(), Some("Recent windows empty, Scope all"));
     }
 }
 

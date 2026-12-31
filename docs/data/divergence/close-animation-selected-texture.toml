@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/layout/closing_window.rs"]
+what = "Build close-shader texture coordinates from the snapshot selected for the render target."
+why = "Blocked-out snapshots are baked separately and can have different extents from the normal window snapshot."
