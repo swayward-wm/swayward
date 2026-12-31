@@ -4,15 +4,7 @@ fn criteria_directional_move_uses_the_materialized_target_without_changing_focus
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     for app_id in ["target", "middle", "target", "focused"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     let focused = f.swayward().layout.focus().unwrap().id();
 
@@ -57,7 +49,6 @@ fn criteria_commands_do_not_change_focus() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let mut surfaces = Vec::new();
     for app_id in ["target", "focused"] {
         let window = f.client(client).create_window();
         window.xdg_toplevel.set_app_id(app_id.into());
@@ -68,7 +59,6 @@ fn criteria_commands_do_not_change_focus() {
         window.attach_new_buffer();
         window.ack_last_and_commit();
         f.double_roundtrip(client);
-        surfaces.push(surface);
     }
     let focused = f.swayward().layout.focus().unwrap().id();
 
@@ -77,7 +67,6 @@ fn criteria_commands_do_not_change_focus() {
     );
 
     assert_eq!(f.swayward().layout.focus().unwrap().id(), focused);
-    assert_eq!(surfaces.len(), 2);
 }
 
 #[test]
@@ -88,16 +77,15 @@ fn multi_target_mark_moves_to_last_match_and_unmark_clears_every_match() {
     let mut ids = Vec::new();
 
     for title in ["first", "second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id("shared-app".into());
-        window.set_title(title);
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(
+            &mut f,
+            client,
+            windows::WindowSpec {
+                app_id: Some("shared-app"),
+                title: Some(title),
+                ..Default::default()
+            },
+        );
         ids.push(f.swayward().layout.focus().unwrap().id());
     }
 
@@ -174,15 +162,7 @@ fn semicolon_starts_a_new_criteria_scope() {
     let client = f.add_client();
     let mut ids = Vec::new();
     for app_id in ["first", "second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
         ids.push(f.swayward().layout.focus().unwrap().id());
     }
 
@@ -207,14 +187,7 @@ fn comma_chain_keeps_the_original_criteria_targets() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     assert!(crate::command::execute(f.niri_state(), "mark original")[0].success);
     let outcomes = crate::command::execute(
@@ -470,14 +443,7 @@ fn rejected_rename_onto_live_name_leaves_pending_switch_running() {
     let outcome = crate::command::execute(f.niri_state(), "workspace live");
     assert!(outcome[0].success, "{outcome:?}");
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let outcome = crate::command::execute(f.niri_state(), "workspace other");
     assert!(outcome[0].success, "{outcome:?}");
@@ -617,15 +583,7 @@ fn default_border_changes_only_windows_mapped_after_the_command() {
     let client = f.add_client();
 
     for app_id in ["existing", "explicit"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     assert!(
         crate::command::execute(f.niri_state(), r#"[app_id="explicit"] border pixel 7"#,)[0]
@@ -633,24 +591,9 @@ fn default_border_changes_only_windows_mapped_after_the_command() {
     );
     assert!(crate::command::execute(f.niri_state(), "default_border pixel 3")[0].success);
 
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("new".into());
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "new");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let existing = find_json_node_with_app_id(&tree, "existing").unwrap();
     assert_eq!(existing["border"], "normal");
     assert_eq!(existing["current_border_width"], 4);
@@ -687,14 +630,7 @@ fn default_floating_border_changes_only_windows_mapped_after_the_command() {
         f.double_roundtrip(client);
     }
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let existing = find_json_node_with_app_id(&tree, "existing-float").unwrap();
     assert_eq!(existing["border"], "normal");
     assert_eq!(existing["current_border_width"], 4);
@@ -722,13 +658,7 @@ fn edge_border_modes_apply_to_workspace_edges_and_visible_view_count() {
         }
         let swayward = f.swayward();
         swayward.layout.update_render_elements(None);
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(&mut f);
         let workspace = &tree["nodes"][1]["nodes"][0];
         workspace["nodes"]
             .as_array()
@@ -831,14 +761,7 @@ fn edge_border_modes_apply_to_workspace_edges_and_visible_view_count() {
     let mut f = Fixture::with_config(initial);
     f.add_output(1, (800, 600));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     f.niri_state()
         .reload_config(Ok(swayward_config::Config::parse_mem(&config(
             "both", "on", 0,
@@ -846,13 +769,7 @@ fn edge_border_modes_apply_to_workspace_edges_and_visible_view_count() {
         .unwrap()));
     let swayward = f.swayward();
     swayward.layout.update_render_elements(None);
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let node = find_json_node(&tree, "con", false).unwrap();
     assert_eq!(
         node["window_rect"],
@@ -889,27 +806,14 @@ fn configured_border_width_matches_rendering_and_tree_for_tiled_and_floating_win
             .next()
             .unwrap();
         assert_eq!(tile.effective_border_width(), Some(7.));
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(&mut f);
         let node = find_json_node(&tree, node_type, false).unwrap();
         assert_eq!(node["border"], "normal");
         assert_eq!(node["current_border_width"], 7);
     }
 
     assert!(crate::command::execute(f.niri_state(), "border none")[0].success);
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let node = find_json_node(&tree, "floating_con", false).unwrap();
     assert_eq!(node["border"], "none");
     // Sway reports the retained thickness whatever the style
@@ -922,14 +826,7 @@ fn border_command_updates_rendering_and_tree_metadata() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     // The fixture's default thickness, which `border none` keeps.
     let default_width = {
@@ -1007,14 +904,7 @@ fn border_command_updates_rendering_and_tree_metadata() {
     // `border none` keeps the thickness the loop above left behind (4).
     for (command, style, width) in [("border none", "none", 4), ("border pixel 7", "pixel", 7)] {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(&mut f);
         let node = find_json_node(&tree, "floating_con", false).unwrap();
         assert_eq!(node["border"], style, "{command}");
         assert_eq!(node["current_border_width"], width, "{command}");
@@ -1028,14 +918,7 @@ fn border_pixel_with_an_empty_width_continues_the_command_list() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let outcomes = crate::command::execute(f.niri_state(), r#"border pixel ""; mark after"#);
     assert_eq!(outcomes.len(), 2, "{outcomes:?}");
@@ -1069,14 +952,7 @@ fn scratchpad_window_under_border_none_reports_its_thickness() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     for command in ["border pixel 3", "border none", "move scratchpad"] {
         assert!(
@@ -1084,14 +960,7 @@ fn scratchpad_window_under_border_none_reports_its_thickness() {
             "{command}"
         );
     }
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let node = find_json_node(&tree, "floating_con", false).unwrap();
     assert_eq!(node["scratchpad_state"], "fresh");
     assert_eq!(node["border"], "none");
@@ -1103,14 +972,7 @@ fn border_csd_fails_without_client_decoration_support() {
     let mut f = Fixture::new();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
 
     let outcome = crate::command::execute(f.niri_state(), "border csd");
     assert!(!outcome[0].success);
@@ -1143,14 +1005,7 @@ fn border_csd_on_a_tiled_window_keeps_sways_titlebar() {
     f.double_roundtrip(client);
 
     let tree_node = |f: &mut Fixture| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(f);
         find_json_node(&tree, "con", true).unwrap().clone()
     };
     assert!(crate::command::execute(f.niri_state(), "border normal")[0].success);
@@ -1234,14 +1089,7 @@ fn border_toggle_on_a_tiled_decorated_window_enters_csd_and_keeps_normal() {
     f.double_roundtrip(client);
 
     let border = |f: &mut Fixture| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(f);
         find_json_node_with_app_id(&tree, "toggled").unwrap()["border"].clone()
     };
     assert_eq!(border(&mut f), "normal");
@@ -1448,14 +1296,7 @@ fn a_tiled_csd_window_moved_to_the_scratchpad_reports_csd() {
     f.double_roundtrip(client);
 
     let node = |f: &mut Fixture| {
-        let swayward = f.swayward();
-        let tree = serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap();
+        let tree = tree_json(f);
         find_json_node_with_app_id(&tree, "hidden").unwrap().clone()
     };
 
@@ -1501,14 +1342,7 @@ fn smart_borders_count_siblings_hidden_by_fullscreen() {
     f.add_output(1, (800, 600));
     let client = f.add_client();
     for _ in 0..2 {
-        let window = f.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        windows::map_window(&mut f, client, windows::WindowSpec::default());
     }
     let tree = |f: &mut Fixture, command: &str| {
         let outcome = crate::command::execute(f.niri_state(), command);
@@ -1516,13 +1350,7 @@ fn smart_borders_count_siblings_hidden_by_fullscreen() {
         f.double_roundtrip(client);
         let swayward = f.swayward();
         swayward.layout.update_render_elements(None);
-        serde_json::to_value(describe_tree(
-            &swayward.layout,
-            &swayward.global_space,
-            &swayward.marks_by_window,
-            &swayward.marks_by_container,
-        ))
-        .unwrap()
+        tree_json(f)
     };
     // The fullscreen view itself fills the output with no border, as in sway's
     // view_autoconfigure fullscreen branch (sway/tree/view.c:356-368).

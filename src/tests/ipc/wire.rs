@@ -4,15 +4,7 @@ fn run_command_wire_covers_representative_command_families() {
     fixture.add_output(1, (1920, 1080));
     let client = fixture.add_client();
     for app_id in ["first", "second"] {
-        let window = fixture.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
+        map_test_window(&mut fixture, client, app_id);
     }
 
     let mut stream = UnixStream::connect(socket).unwrap();
@@ -172,14 +164,7 @@ fn get_inputs_and_seats_return_sway_schema_and_values() {
     );
     fixture.add_output(1, (1280, 720));
     let client = fixture.add_client();
-    let window = fixture.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    fixture.roundtrip(client);
-    let window = fixture.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    fixture.double_roundtrip(client);
+    windows::map_window(&mut fixture, client, windows::WindowSpec::default());
     fixture.niri_state().ipc_refresh_layout();
 
     let mut stream = UnixStream::connect(socket).unwrap();
@@ -613,14 +598,7 @@ fn get_seats_focus_is_the_focused_tree_node() {
 
     let client = fixture.add_client();
     for _ in 0..2 {
-        let window = fixture.client(client).create_window();
-        window.commit();
-        let surface = window.surface.clone();
-        fixture.roundtrip(client);
-        let window = fixture.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        fixture.double_roundtrip(client);
+        windows::map_window(&mut fixture, client, windows::WindowSpec::default());
     }
     check(&mut fixture, &mut stream, "con");
 

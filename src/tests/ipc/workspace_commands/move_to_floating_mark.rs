@@ -6,17 +6,6 @@
 // move_tiled_to_floating_mark_joins_floating and
 // move_tiled_to_floating_mark_stacks_above_mark.
 
-fn floating_mark_tree(f: &mut Fixture) -> serde_json::Value {
-    let swayward = f.swayward();
-    serde_json::to_value(crate::ipc::tree::describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap()
-}
-
 fn floating_app_ids(workspace: &serde_json::Value) -> Vec<String> {
     workspace["floating_nodes"]
         .as_array()
@@ -36,14 +25,14 @@ fn move_tiled_to_floating_mark_joins_floating() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "fixture-fmark-1");
-    map_window(&mut f, client, "fixture-fmark-2");
+    map_test_window(&mut f, client, "fixture-fmark-1");
+    map_test_window(&mut f, client, "fixture-fmark-2");
     run_ok(&mut f, "floating enable");
     run_ok(&mut f, "mark m");
     run_ok(&mut f, r#"[app_id="^fixture-fmark-1$"] focus"#);
     run_ok(&mut f, "move container to mark m");
 
-    let tree = floating_mark_tree(&mut f);
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     assert_eq!(
         workspace["nodes"].as_array().unwrap().len(),
@@ -64,18 +53,18 @@ fn move_tiled_to_floating_mark_stacks_above_mark() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "fixture-fmark-1");
+    map_test_window(&mut f, client, "fixture-fmark-1");
     run_ok(&mut f, "splitv");
-    map_window(&mut f, client, "fixture-fmark-2");
-    map_window(&mut f, client, "fixture-fmark-3");
+    map_test_window(&mut f, client, "fixture-fmark-2");
+    map_test_window(&mut f, client, "fixture-fmark-3");
     run_ok(&mut f, "floating enable");
     run_ok(&mut f, "mark m");
-    map_window(&mut f, client, "fixture-fmark-4");
+    map_test_window(&mut f, client, "fixture-fmark-4");
     run_ok(&mut f, "floating enable");
     run_ok(&mut f, r#"[app_id="^fixture-fmark-2$"] focus"#);
     run_ok(&mut f, "move container to mark m");
 
-    let tree = floating_mark_tree(&mut f);
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     assert_eq!(workspace["representation"], "V[fixture-fmark-1]");
     assert_eq!(
@@ -117,18 +106,18 @@ fn move_tiled_split_to_floating_mark_floats_the_split() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "fixture-fmark-1");
-    map_window(&mut f, client, "fixture-fmark-2");
+    map_test_window(&mut f, client, "fixture-fmark-1");
+    map_test_window(&mut f, client, "fixture-fmark-2");
     run_ok(&mut f, "splitv");
-    map_window(&mut f, client, "fixture-fmark-3");
-    map_window(&mut f, client, "fixture-fmark-4");
+    map_test_window(&mut f, client, "fixture-fmark-3");
+    map_test_window(&mut f, client, "fixture-fmark-4");
     run_ok(&mut f, "floating enable");
     run_ok(&mut f, "mark m");
     run_ok(&mut f, r#"[app_id="^fixture-fmark-3$"] focus"#);
     run_ok(&mut f, "focus parent");
     run_ok(&mut f, "move container to mark m");
 
-    let tree = floating_mark_tree(&mut f);
+    let tree = tree_json(&mut f);
     let workspace = &tree["nodes"][1]["nodes"][0];
     assert_eq!(workspace["representation"], "H[fixture-fmark-1]");
     let floating = workspace["floating_nodes"].as_array().unwrap();
@@ -144,15 +133,15 @@ fn move_tiled_to_floating_mark_on_another_workspace() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "fixture-fmark-1");
+    map_test_window(&mut f, client, "fixture-fmark-1");
     run_ok(&mut f, "floating enable");
     run_ok(&mut f, "mark m");
     run_ok(&mut f, "workspace 2");
-    map_window(&mut f, client, "fixture-fmark-2");
-    map_window(&mut f, client, "fixture-fmark-3");
+    map_test_window(&mut f, client, "fixture-fmark-2");
+    map_test_window(&mut f, client, "fixture-fmark-3");
     run_ok(&mut f, "move container to mark m");
 
-    let tree = floating_mark_tree(&mut f);
+    let tree = tree_json(&mut f);
     let output = &tree["nodes"][1];
     let first = &output["nodes"][0];
     let second = &output["nodes"][1];
@@ -177,19 +166,19 @@ fn move_tiled_to_floating_mark_refreshes_a_fresh_workspace_representation() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "fixture-fmark-1");
+    map_test_window(&mut f, client, "fixture-fmark-1");
     run_ok(&mut f, "floating enable");
     run_ok(&mut f, "mark z");
     run_ok(&mut f, "move container to workspace 2");
-    map_window(&mut f, client, "fixture-fmark-2");
+    map_test_window(&mut f, client, "fixture-fmark-2");
 
-    let tree = floating_mark_tree(&mut f);
+    let tree = tree_json(&mut f);
     let second = &tree["nodes"][1]["nodes"][1];
     assert_eq!(second["name"], "2");
     assert_eq!(second["representation"], serde_json::Value::Null);
 
     run_ok(&mut f, "move container to mark z");
-    let tree = floating_mark_tree(&mut f);
+    let tree = tree_json(&mut f);
     let workspaces = tree["nodes"][1]["nodes"].as_array().unwrap();
     let second = workspaces
         .iter()
@@ -222,13 +211,13 @@ fn move_floating_split_to_its_own_descendant_mark_is_a_no_op() {
     let mut f = Fixture::new();
     f.add_output(1, (1280, 720));
     let client = f.add_client();
-    map_window(&mut f, client, "fixture-fmark-1");
+    map_test_window(&mut f, client, "fixture-fmark-1");
     run_ok(&mut f, "mark z");
     run_ok(&mut f, "focus parent");
     run_ok(&mut f, "floating toggle");
-    let before = floating_mark_tree(&mut f);
+    let before = tree_json(&mut f);
     run_ok(&mut f, "move container to mark z");
-    let after = floating_mark_tree(&mut f);
+    let after = tree_json(&mut f);
     assert_eq!(before, after);
     let workspace = &after["nodes"][1]["nodes"][0];
     let floating = workspace["floating_nodes"].as_array().unwrap();

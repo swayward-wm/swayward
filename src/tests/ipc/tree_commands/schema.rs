@@ -312,14 +312,7 @@ fn active_emptied_workspace_retains_its_layout_and_representation() {
     f.add_output(1, (1280, 720));
     let client = f.add_client();
 
-    let window = f.client(client).create_window();
-    window.commit();
-    let surface = window.surface.clone();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    windows::map_window(&mut f, client, windows::WindowSpec::default());
     assert!(crate::command::execute(f.niri_state(), "move down")[0].success);
     assert!(crate::command::execute(f.niri_state(), "move scratchpad")[0].success);
 
@@ -393,15 +386,7 @@ fn split_children_report_their_arranged_share_including_gaps() {
     let client = f.add_client();
 
     for app_id in ["fixture-1", "fixture-2", "fixture-3"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        let surface = window.surface.clone();
-        window.commit();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
 
     let mut stream = UnixStream::connect(socket).unwrap();
@@ -428,15 +413,7 @@ fn tabbed_children_report_visibility_and_full_parent_percent() {
 
     assert!(crate::command::execute(f.niri_state(), "layout tabbed")[0].success);
     for app_id in ["fixture-1", "fixture-2"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        let surface = window.surface.clone();
-        window.commit();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
 
     let mut stream = UnixStream::connect(socket).unwrap();
@@ -458,29 +435,14 @@ fn workspace_fullscreen_controls_focus_visibility_and_percent() {
     let client = f.add_client();
 
     let map = |f: &mut Fixture, app_id: &str| {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(f, client, app_id);
     };
 
     map(&mut f, "first");
     assert!(crate::command::execute(f.niri_state(), "fullscreen toggle")[0].success);
     map(&mut f, "second");
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let first = find_json_node_with_app_id(&tree, "first").unwrap();
     let second = find_json_node_with_app_id(&tree, "second").unwrap();
     assert_eq!(first["focused"], true);
@@ -502,26 +464,11 @@ fn toggling_fullscreen_updates_sibling_visibility_and_percent() {
     let client = f.add_client();
 
     for app_id in ["first", "second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        window.commit();
-        let surface = window.surface.clone();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     assert!(crate::command::execute(f.niri_state(), "fullscreen toggle")[0].success);
 
-    let swayward = f.swayward();
-    let tree = serde_json::to_value(describe_tree(
-        &swayward.layout,
-        &swayward.global_space,
-        &swayward.marks_by_window,
-        &swayward.marks_by_container,
-    ))
-    .unwrap();
+    let tree = tree_json(&mut f);
     let first = find_json_node_with_app_id(&tree, "first").unwrap();
     let second = find_json_node_with_app_id(&tree, "second").unwrap();
     assert_eq!(first["focused"], false);
@@ -540,15 +487,7 @@ fn layout_tabbed_preserves_fullscreen_pending_percentages() {
     let client = f.add_client();
 
     for app_id in ["first", "second"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        let surface = window.surface.clone();
-        window.commit();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     for command in ["[app_id=\"^first$\"] focus", "fullscreen toggle"] {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
@@ -575,15 +514,7 @@ fn nested_tabbed_children_report_arranged_area_share() {
 
     assert!(crate::command::execute(f.niri_state(), "splith")[0].success);
     for app_id in ["fixture-1", "fixture-2"] {
-        let window = f.client(client).create_window();
-        window.xdg_toplevel.set_app_id(app_id.into());
-        let surface = window.surface.clone();
-        window.commit();
-        f.roundtrip(client);
-        let window = f.client(client).window(&surface);
-        window.attach_new_buffer();
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
+        map_test_window(&mut f, client, app_id);
     }
     for command in [
         "focus parent",
@@ -593,15 +524,7 @@ fn nested_tabbed_children_report_arranged_area_share() {
     ] {
         assert!(crate::command::execute(f.niri_state(), command)[0].success);
     }
-    let window = f.client(client).create_window();
-    window.xdg_toplevel.set_app_id("fixture-3".into());
-    let surface = window.surface.clone();
-    window.commit();
-    f.roundtrip(client);
-    let window = f.client(client).window(&surface);
-    window.attach_new_buffer();
-    window.ack_last_and_commit();
-    f.double_roundtrip(client);
+    map_test_window(&mut f, client, "fixture-3");
     for command in [
         "focus parent",
         "layout tabbed",
