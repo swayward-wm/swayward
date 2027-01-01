@@ -490,6 +490,9 @@ fn ipc_kill_timeout_disconnects_a_stalled_subscriber() {
         std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
     assert_eq!(event_stream_count(&mut fixture), 0);
+    // Flush one more dispatch so calloop's deferred `LoopHandle::remove` drops
+    // the server-side `UnixStream` fd and delivers EOF to `read_to_end`.
+    dispatch_with_timers(&mut fixture);
     // The kernel still delivers what was queued, then EOF.
     subscriber
         .set_read_timeout(Some(Duration::from_secs(1)))
