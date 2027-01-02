@@ -201,7 +201,7 @@ use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
-use crate::utils::spawning::{CHILD_DISPLAY, CHILD_ENV};
+use crate::utils::spawning::CHILD_ENV;
 use crate::utils::vblank_throttle::VBlankThrottle;
 use crate::utils::watcher::Watcher;
 use crate::utils::xwayland::satellite::Satellite;
@@ -566,6 +566,8 @@ pub struct Swayward {
     pub ipc_outputs_changed: bool,
 
     pub satellite: Option<Satellite>,
+    /// Event source for the result of the latest satellite probe, if one is running.
+    pub satellite_probe: Option<RegistrationToken>,
 
     #[cfg(feature = "xdp-gnome-screencast")]
     pub casting: Screencasting,
@@ -1567,6 +1569,7 @@ impl Swayward {
             ipc_outputs_changed: false,
 
             satellite: None,
+            satellite_probe: None,
 
             #[cfg(feature = "xdp-gnome-screencast")]
             casting: screencasting,

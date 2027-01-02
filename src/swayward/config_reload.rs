@@ -339,27 +339,7 @@ impl State {
         }
 
         if xwls_changed {
-            // If xwl-s was previously working and is now off, we don't try to kill it or stop
-            // watching the sockets, for simplicity's sake.
-            let was_working = self.swayward.satellite.is_some();
-
-            // Try to start, or restart in case the user corrected the path or something.
-            xwayland::satellite::setup(self);
-
-            let config = self.swayward.config.borrow();
-            let display_name = (!config.xwayland_satellite.off)
-                .then_some(self.swayward.satellite.as_ref())
-                .flatten()
-                .map(|satellite| satellite.display_name().to_owned());
-
-            if let Some(name) = &display_name {
-                if !was_working {
-                    info!("listening on X11 socket: {name}");
-                }
-            }
-
-            // This won't change the systemd environment, but oh well.
-            *CHILD_DISPLAY.write().unwrap() = display_name;
+            xwayland::satellite::reload(self);
         }
 
         self.swayward.queue_redraw_all();

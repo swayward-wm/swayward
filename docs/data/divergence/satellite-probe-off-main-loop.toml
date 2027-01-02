@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/utils/xwayland/satellite.rs", "src/swayward/config_reload.rs", "src/swayward.rs"]
+what = "probe xwayland-satellite on a thread during a config reload, drop the result if the satellite config changed meanwhile, and kill a probe after 5 seconds, at startup too."
+why = "The reload waited for the configured binary to exit, so one that hangs froze the compositor and its IPC for good."

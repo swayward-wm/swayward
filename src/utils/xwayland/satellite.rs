@@ -2,8 +2,9 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+use std::{io, thread};
 
 use calloop::channel::Sender;
 use calloop::generic::Generic;
@@ -12,7 +13,11 @@ use smithay::reexports::rustix::io::{fcntl_setfd, FdFlags};
 
 use crate::swayward::State;
 use crate::utils::expand_home;
+use crate::utils::spawning::CHILD_DISPLAY;
 use crate::utils::xwayland::X11Connection;
+
+/// How long xwayland-satellite may take to report its capabilities.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Satellite {
     x11: X11Connection,
@@ -31,23 +36,92 @@ impl Satellite {
     }
 }
 
+/// Sets up the integration at startup.
+///
+/// This waits for the probe, as the children spawned at startup need to know `DISPLAY`.
 pub fn setup(state: &mut State) {
-    if state.swayward.satellite.is_some() {
-        return;
+    if let Some(path) = path_to_probe(state) {
+        if test_ondemand(&path, PROBE_TIMEOUT) {
+            enable(state, super::setup_connection);
+        }
+    }
+}
+
+/// Applies a changed satellite config, without waiting for the probe.
+pub fn reload(state: &mut State) {
+    reload_with(state, PROBE_TIMEOUT, super::setup_connection);
+}
+
+fn reload_with(
+    state: &mut State,
+    timeout: Duration,
+    connect: fn() -> anyhow::Result<X11Connection>,
+) {
+    // A probe that is still running is for an outdated config. Without the source, its result goes
+    // nowhere.
+    if let Some(token) = state.swayward.satellite_probe.take() {
+        state.swayward.event_loop.remove(token);
     }
 
+    // If xwl-s was previously working and is now off, we don't try to kill it or stop watching the
+    // sockets, for simplicity's sake.
+    update_child_display(state);
+
+    // Try to start, or restart in case the user corrected the path or something.
+    let Some(path) = path_to_probe(state) else {
+        return;
+    };
+
+    let (tx, rx) = calloop::channel::channel();
+    let token = state
+        .swayward
+        .event_loop
+        .insert_source(rx, move |event, _, state| {
+            let calloop::channel::Event::Msg(supported) = event else {
+                return;
+            };
+            state.swayward.satellite_probe = None;
+            if supported {
+                enable(state, connect);
+                update_child_display(state);
+                if let Some(satellite) = &state.swayward.satellite {
+                    info!("listening on X11 socket: {}", satellite.display_name());
+                }
+            }
+        })
+        .unwrap();
+    state.swayward.satellite_probe = Some(token);
+
+    let res = thread::Builder::new()
+        .name("Xwl-s Prober".to_owned())
+        .spawn(move || {
+            let _ = tx.send(test_ondemand(&path, timeout));
+        });
+    if let Err(err) = res {
+        warn!("error spawning a thread to probe xwayland-satellite: {err:?}");
+        state.swayward.satellite_probe = None;
+        state.swayward.event_loop.remove(token);
+    }
+}
+
+/// Tells newly spawned children about the X11 display, if the integration is on.
+///
+/// This won't change the systemd environment, but oh well.
+fn update_child_display(state: &State) {
+    let off = state.swayward.config.borrow().xwayland_satellite.off;
+    let satellite = state.swayward.satellite.as_ref().filter(|_| !off);
+    *CHILD_DISPLAY.write().unwrap() = satellite.map(|x| x.display_name().to_owned());
+}
+
+/// Returns the configured binary if it's yet to be found whether it works.
+fn path_to_probe(state: &State) -> Option<String> {
     let config = state.swayward.config.borrow();
-    let xwls_config = &config.xwayland_satellite;
-    if xwls_config.off {
-        return;
-    }
+    let config = &config.xwayland_satellite;
+    (state.swayward.satellite.is_none() && !config.off).then(|| config.path.clone())
+}
 
-    if !test_ondemand(&xwls_config.path) {
-        return;
-    }
-    drop(config);
-
-    let x11 = match super::setup_connection() {
+fn enable(state: &mut State, connect: fn() -> anyhow::Result<X11Connection>) {
+    let x11 = match connect() {
         Ok(x11) => x11,
         Err(err) => {
             warn!("error opening X11 sockets, disabling xwayland-satellite integration: {err:?}");
@@ -76,7 +150,7 @@ pub fn setup(state: &mut State) {
     setup_watch(state);
 }
 
-fn test_ondemand(path: &str) -> bool {
+fn test_ondemand(path: &str, timeout: Duration) -> bool {
     let _span = tracy_client::span!("satellite::test_ondemand");
 
     // Expand `~` at the start.
@@ -112,8 +186,12 @@ fn test_ondemand(path: &str) -> bool {
         }
     };
 
-    let status = match child.wait() {
-        Ok(status) => status,
+    let status = match wait_with_timeout(&mut child, timeout) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            warn!("xwayland-satellite didn't respond in {timeout:?}, disabling integration");
+            return false;
+        }
         Err(err) => {
             warn!("error waiting for xwayland-satellite, disabling integration: {err}");
             return false;
@@ -126,6 +204,22 @@ fn test_ondemand(path: &str) -> bool {
     }
 
     true
+}
+
+/// Waits for the child to exit, or kills it and returns `None` when it takes too long.
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 // When xwayland-satellite fails to start and accept a connection on the socket, the socket will
@@ -342,14 +436,159 @@ fn spawn_and_wait(
     }
 }
 
-fn satellite_exit_needs_warning(status: std::process::ExitStatus) -> bool {
+fn satellite_exit_needs_warning(status: ExitStatus) -> bool {
     status.signal() != Some(libc::SIGTERM)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::ExitStatusExt as _;
-    use std::process::ExitStatus;
+    use std::fs;
+
+    use swayward_config::Config;
+
+    use super::*;
+    use crate::tests::fixture::Fixture;
+    use crate::utils::xwayland::Unlink;
+
+    /// Writes an executable stand-in for xwayland-satellite.
+    ///
+    /// A child process does the writing: a descriptor open for writing here could leak into a
+    /// process another test is forking, and the script would then fail to start with `ETXTBSY`.
+    fn script(path: &Path, body: &str) {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" >"$1" && chmod +x "$1""#,
+            ])
+            .arg("sh")
+            .args([path.as_os_str(), body.as_ref()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn config_with_path(path: &Path) -> Config {
+        let path = path.to_str().unwrap();
+        Config::parse_mem(&format!("xwayland-satellite {{ path {path:?}; }}")).unwrap()
+    }
+
+    #[test]
+    fn reload_does_not_wait_for_a_hanging_satellite() {
+        let dir = xshell::Shell::new().unwrap().create_temp_dir().unwrap();
+        let satellite = dir.path().join("satellite");
+        script(&satellite, "exec sleep 3");
+        let mut f = Fixture::new();
+
+        let start = Instant::now();
+        f.niri_state()
+            .reload_config(Ok(config_with_path(&satellite)));
+        let outcome = crate::command::execute(f.niri_state(), "nop");
+        assert!(outcome[0].success, "{outcome:?}");
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    }
+
+    /// Opens a socket that is not in the way of a real X11 server.
+    fn private_connection() -> anyhow::Result<X11Connection> {
+        let dir = xshell::Shell::new()?.create_temp_dir()?;
+        let socket = UnixListener::bind(dir.path().join("X"))?;
+        Ok(X11Connection {
+            display_name: ":swayward-test".to_owned(),
+            abstract_fd: None,
+            unix_fd: socket.into(),
+            _unix_guard: Unlink(String::new()),
+            _lock_guard: Unlink(String::new()),
+        })
+    }
+
+    fn reload_path(f: &mut Fixture, path: &Path, timeout: Duration) {
+        let state = f.niri_state();
+        *state.swayward.config.borrow_mut() = config_with_path(path);
+        reload_with(state, timeout, private_connection);
+    }
+
+    /// Dispatches until `done`, or panics.
+    #[track_caller]
+    fn wait_until(f: &mut Fixture, mut done: impl FnMut(&mut Fixture) -> bool) {
+        let start = Instant::now();
+        while !done(f) {
+            assert!(start.elapsed() < Duration::from_secs(30), "timed out");
+            f.dispatch();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn is_probed(f: &mut Fixture) -> bool {
+        f.swayward().satellite_probe.is_none()
+    }
+
+    #[test]
+    fn reload_applies_the_probe_result_later() {
+        let dir = xshell::Shell::new().unwrap().create_temp_dir().unwrap();
+        let satellite = dir.path().join("satellite");
+        let mut f = Fixture::new();
+
+        for (body, works) in [("exit 1", false), ("exit 0", true)] {
+            script(&satellite, body);
+            reload_path(&mut f, &satellite, PROBE_TIMEOUT);
+            assert!(f.swayward().satellite.is_none());
+            wait_until(&mut f, is_probed);
+            assert_eq!(f.swayward().satellite.is_some(), works, "{body}");
+        }
+
+        // It keeps running, so there's nothing to probe for the next config.
+        reload_path(&mut f, &dir.path().join("other"), PROBE_TIMEOUT);
+        assert!(is_probed(&mut f));
+        assert!(f.swayward().satellite.is_some());
+    }
+
+    #[test]
+    fn a_hanging_probe_is_killed() {
+        let dir = xshell::Shell::new().unwrap().create_temp_dir().unwrap();
+        let satellite = dir.path().join("satellite");
+        script(&satellite, "exec sleep 60");
+        let mut f = Fixture::new();
+
+        reload_path(&mut f, &satellite, Duration::from_millis(50));
+        wait_until(&mut f, is_probed);
+        assert!(f.swayward().satellite.is_none());
+    }
+
+    #[test]
+    fn the_result_for_an_outdated_config_is_dropped() {
+        let dir = xshell::Shell::new().unwrap().create_temp_dir().unwrap();
+        let [old, new, go, done] = ["old", "new", "go", "done"].map(|name| dir.path().join(name));
+        // Succeeds, but only once the config has moved on.
+        script(
+            &old,
+            r#"cd "${0%/*}"; until [ -e go ]; do sleep 0.01; done; : >done"#,
+        );
+        script(&new, "exit 1");
+
+        for off in [false, true] {
+            let mut f = Fixture::new();
+            reload_path(&mut f, &old, PROBE_TIMEOUT);
+            if off {
+                let state = f.niri_state();
+                state.swayward.config.borrow_mut().xwayland_satellite.off = true;
+                reload_with(state, PROBE_TIMEOUT, private_connection);
+            } else {
+                reload_path(&mut f, &new, PROBE_TIMEOUT);
+            }
+            wait_until(&mut f, is_probed);
+
+            fs::write(&go, "").unwrap();
+            wait_until(&mut f, |_| done.exists());
+            // Leave the prober time to send its result.
+            for _ in 0..20 {
+                f.dispatch();
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(f.swayward().satellite.is_none(), "off {off}");
+            fs::remove_file(&go).unwrap();
+            fs::remove_file(&done).unwrap();
+        }
+    }
 
     #[test]
     fn satellite_sigterm_is_expected_during_compositor_shutdown() {
