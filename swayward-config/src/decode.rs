@@ -16,6 +16,15 @@ use crate::*;
 
 const RECURSION_LIMIT: u8 = 10;
 
+/// Resolves the symlinks of a config file path.
+///
+/// Relative paths in a symlinked config, as made by GNU Stow, mean files beside its target. This
+/// also gives files included under several names one identity. A path that can't be resolved stays
+/// as is, for reading it to fail or for text that isn't from a file.
+fn resolve_links(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 // Newtypes for putting information into the knuffel context.
 pub(crate) struct BasePath(pub(crate) PathBuf);
 struct RootBase(PathBuf);
@@ -376,10 +385,11 @@ where
         ));
         return Ok(());
     };
-    let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let resolved = resolve_links(&path);
+    let base = resolved.parent().map(Path::to_path_buf).unwrap_or_default();
 
     let mut include_stack = ctx.get::<IncludeStack>().unwrap().0.clone();
-    if !include_stack.insert(path.to_path_buf()) {
+    if !include_stack.insert(resolved) {
         ctx.emit_error(DecodeError::missing(
             node,
             "recursive include (file includes itself)",
@@ -387,6 +397,7 @@ where
         return Ok(());
     }
 
+    // The watcher needs the unresolved path to notice when a symlink gets a new target.
     let includes = ctx.get::<Rc<RefCell<Includes>>>().unwrap().clone();
     includes.borrow_mut().0.push(path.to_path_buf());
     let include_errors = ctx.get::<Rc<RefCell<IncludeErrors>>>().unwrap().clone();
@@ -468,7 +479,8 @@ impl Config {
     }
 
     pub fn parse(path: &Path, text: &str) -> ConfigParseResult<Self, ConfigIncludeError> {
-        let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let resolved = resolve_links(path);
+        let base = resolved.parent().map(Path::to_path_buf).unwrap_or_default();
         let filename = path
             .file_name()
             .and_then(OsStr::to_str)
@@ -477,7 +489,7 @@ impl Config {
         let config = Rc::new(RefCell::new(Config::default()));
         let includes = Rc::new(RefCell::new(Includes(Vec::new())));
         let include_errors = Rc::new(RefCell::new(IncludeErrors(Vec::new())));
-        let include_stack = HashSet::from([path.to_path_buf()]);
+        let include_stack = HashSet::from([resolved]);
 
         let part = knuffel::parse_with_context::<ConfigPart, knuffel::span::Span, _>(
             filename,

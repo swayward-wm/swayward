@@ -135,13 +135,9 @@ impl Props {
     }
 
     fn from_config_path(config_path: &ConfigPath) -> io::Result<Self> {
-        match config_path {
-            ConfigPath::Explicit(path) => Self::from_path(path),
-            ConfigPath::Regular {
-                user_path,
-                system_path,
-            } => Self::from_path(user_path).or_else(|_| Self::from_path(system_path)),
-        }
+        // Watch the file that gets loaded, which is not the user's if that one can't be read.
+        let path = config_path.resolved().ok_or(io::ErrorKind::NotFound)?;
+        Self::from_path(path)
     }
 }
 
@@ -233,18 +229,11 @@ mod tests {
 
     type Result<T = (), E = Box<dyn Error>> = std::result::Result<T, E>;
 
-    fn canon(config_path: &ConfigPath) -> &PathBuf {
+    fn canon(config_path: &ConfigPath) -> &Path {
         match config_path {
             ConfigPath::Explicit(path) => path,
-            ConfigPath::Regular {
-                user_path,
-                system_path,
-            } => {
-                if user_path.exists() {
-                    user_path
-                } else {
-                    system_path
-                }
+            ConfigPath::Regular { system_path, .. } => {
+                config_path.resolved().unwrap_or(system_path)
             }
         }
     }
@@ -702,6 +691,38 @@ mod tests {
 
                 Ok(())
             })
+    }
+
+    #[test]
+    fn regular_follows_the_readable_config() -> Result {
+        let mut skip = false;
+        let setup = TestPath::Regular {
+            user_path: "user-swayward/config.kdl",
+            system_path: "system-swayward/config.kdl",
+        }
+        .setup(|sh| {
+            sh.write_file("user-swayward/config.kdl", "user config")?;
+            sh.write_file("system-swayward/config.kdl", "system config")?;
+            cmd!(sh, "chmod 000 user-swayward/config.kdl").run()?;
+            // Root can read it regardless.
+            skip = sh.read_file("user-swayward/config.kdl").is_ok();
+            Ok(())
+        });
+        if skip {
+            return Ok(());
+        }
+
+        setup.run(|sh, test| {
+            test.assert_unchanged();
+            sh.write_file("system-swayward/config.kdl", "new system config")?;
+            test.assert_changed_to("new system config");
+
+            // This leaves the modification time alone.
+            cmd!(sh, "chmod 644 user-swayward/config.kdl").run()?;
+            test.assert_changed_to("user config");
+
+            Ok(())
+        })
     }
 
     #[test]

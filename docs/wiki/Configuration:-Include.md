@@ -22,6 +22,9 @@ You can include by filename or path.
 * By absolute path: `/path/to/file.kdl`
 * <sup>Since: 26.04</sup> Home dir paths: `~/file.kdl` expands to `/home/user/file.kdl`
 
+If the current file is a symlink, as with GNU Stow or home-manager, relative paths start from the directory of the file it points to, not from that of the link.
+Use a `~` or an absolute path for a file that only exists beside the link.
+
 Includes work only at the top level of the config:
 
 ```kdl,must-fail

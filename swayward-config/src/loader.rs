@@ -3,6 +3,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use miette::{miette, Context as _, IntoDiagnostic as _};
+use smithay::reexports::rustix::fs::{access, Access};
 
 use crate::error::ConfigParseResult;
 use crate::Config;
@@ -17,7 +18,7 @@ pub enum ConfigPath {
     /// Default config path.
     ///
     /// Prioritize the user path, fallback to the system path, fallback to creating the user path
-    /// at compositor startup.
+    /// at compositor startup. A path that can't be read is passed over if the other one can.
     Regular {
         /// User config path, usually `$XDG_CONFIG_HOME/swayward/config.kdl`.
         user_path: PathBuf,
@@ -63,6 +64,9 @@ impl ConfigPath {
 
     /// The path that [`Self::load`] reads, if it exists.
     ///
+    /// Sway likewise passes over candidates it can't read (`file_exists`,
+    /// sway/sway/config.c:363-365).
+    ///
     /// Returns `None` only when no candidate is present yet, in which case
     /// `load_or_create` reports the path it created.
     pub fn resolved(&self) -> Option<&Path> {
@@ -72,13 +76,13 @@ impl ConfigPath {
                 user_path,
                 system_path,
             } => {
-                if user_path.exists() {
-                    Some(user_path.as_path())
-                } else if system_path.exists() {
-                    Some(system_path.as_path())
-                } else {
-                    None
-                }
+                let candidates = [user_path.as_path(), system_path.as_path()];
+                let readable = |path: &&Path| access(*path, Access::READ_OK).is_ok();
+                // When none is readable, let loading one report why.
+                candidates
+                    .into_iter()
+                    .find(readable)
+                    .or_else(|| candidates.into_iter().find(|path| path.exists()))
             }
         }
     }
@@ -87,23 +91,24 @@ impl ConfigPath {
         &'a self,
         maybe_create: impl FnOnce(&'a Path, &'a Path) -> miette::Result<&'a Path>,
     ) -> ConfigParseResult<Config, miette::Report> {
+        let resolved = self.resolved();
         let path = match self {
             ConfigPath::Explicit(path) => path.as_path(),
             ConfigPath::Regular {
                 user_path,
                 system_path,
-            } => {
-                if user_path.exists() {
-                    user_path.as_path()
-                } else if system_path.exists() {
-                    system_path.as_path()
-                } else {
-                    match maybe_create(user_path.as_path(), system_path.as_path()) {
-                        Ok(x) => x,
-                        Err(err) => return ConfigParseResult::from_err(miette!(err)),
+            } => match resolved {
+                Some(path) => {
+                    if path != user_path && user_path.exists() {
+                        warn!("skipping config {user_path:?} as it can't be read");
                     }
+                    path
                 }
-            }
+                None => match maybe_create(user_path.as_path(), system_path.as_path()) {
+                    Ok(x) => x,
+                    Err(err) => return ConfigParseResult::from_err(miette!(err)),
+                },
+            },
         };
         Config::load(path)
     }

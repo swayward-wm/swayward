@@ -1,4 +1,6 @@
-use std::fs;
+use std::fs::{self, File, Permissions};
+use std::os::unix::fs::{symlink, PermissionsExt as _};
+use std::path::Path;
 
 use crate::input::XkbFile;
 use crate::{Config, ConfigPath};
@@ -116,4 +118,105 @@ fn xkb_file_is_read_and_watched() {
     assert_eq!(parse(), Some(XkbFile(Some("one".into()))));
     fs::write(&keymap, "two").unwrap();
     assert_eq!(parse(), Some(XkbFile(Some("two".into()))));
+}
+
+/// Takes away all permissions. Returns `false` if that doesn't stop us, as for root.
+fn make_unreadable(path: &Path) -> bool {
+    fs::set_permissions(path, Permissions::from_mode(0o000)).unwrap();
+    File::open(path).is_err()
+}
+
+#[test]
+fn discovery_skips_an_unreadable_user_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path().join("user.kdl");
+    let system = dir.path().join("system.kdl");
+    fs::write(&user, "layout { gaps 1; }").unwrap();
+    fs::write(&system, "layout { gaps 2; }").unwrap();
+    if !make_unreadable(&user) {
+        return;
+    }
+
+    let regular = ConfigPath::Regular {
+        user_path: user.clone(),
+        system_path: system.clone(),
+    };
+    assert_eq!(regular.resolved(), Some(system.as_path()));
+    assert_eq!(regular.load().config.unwrap().layout.gaps, 2.);
+    let (created, result) = regular.load_or_create();
+    assert_eq!(created, None);
+    assert_eq!(result.config.unwrap().layout.gaps, 2.);
+
+    // An explicit path has no alternative to fall back to.
+    let explicit = ConfigPath::Explicit(user.clone());
+    assert_eq!(explicit.resolved(), Some(user.as_path()));
+    let error = format!("{:?}", explicit.load().config.unwrap_err());
+    assert!(error.contains("Permission denied"), "{error}");
+}
+
+#[test]
+fn an_unreadable_config_is_an_error_when_it_is_the_only_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let [user, system] = ["user.kdl", "system.kdl"].map(|name| dir.path().join(name));
+    for only in [&user, &system] {
+        fs::write(only, "").unwrap();
+        if !make_unreadable(only) {
+            return;
+        }
+        let regular = ConfigPath::Regular {
+            user_path: user.clone(),
+            system_path: system.clone(),
+        };
+        assert_eq!(regular.resolved(), Some(only.as_path()));
+        let error = format!("{:?}", regular.load().config.unwrap_err());
+        assert!(error.contains("Permission denied"), "{error}");
+
+        // It must not be papered over with a fresh default config.
+        let (created, result) = regular.load_or_create();
+        assert_eq!(created, None);
+        assert!(result.config.is_err());
+        fs::remove_file(only).unwrap();
+    }
+}
+
+#[test]
+fn a_symlinked_config_includes_files_beside_its_target() {
+    // GNU Stow with --no-folding: every file is a link into the package directory.
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let [home, package, shared] = ["home", "package", "shared"].map(|name| dir.join(name));
+    for dir in [&home, &package, &shared] {
+        fs::create_dir(dir).unwrap();
+    }
+    let link = home.join("config.kdl");
+    symlink("../package/config.kdl", &link).unwrap();
+    fs::write(package.join("config.kdl"), r#"include "part.kdl""#).unwrap();
+    // An include can itself be a link, and its own includes follow it.
+    symlink("../shared/part.kdl", package.join("part.kdl")).unwrap();
+    fs::write(shared.join("part.kdl"), r#"include "gaps.kdl""#).unwrap();
+    fs::write(shared.join("gaps.kdl"), "layout { gaps 3; }").unwrap();
+
+    let result = Config::load(&link);
+    assert_eq!(result.config.unwrap().layout.gaps, 3.);
+    // The watcher gets the path of the link, so that it notices a changed target.
+    assert_eq!(
+        result.includes,
+        [package.join("part.kdl"), shared.join("gaps.kdl")]
+    );
+}
+
+#[test]
+fn an_include_cycle_through_a_symlink_is_reported_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.kdl");
+    let alias = dir.path().join("alias.kdl");
+    fs::write(&config, r#"include "alias.kdl""#).unwrap();
+    symlink("config.kdl", &alias).unwrap();
+
+    for path in [&config, &alias] {
+        let result = Config::load(path);
+        let error = format!("{:?}", result.config.unwrap_err());
+        assert!(error.contains("recursive include"), "{error}");
+        assert!(result.includes.is_empty(), "{:?}", result.includes);
+    }
 }

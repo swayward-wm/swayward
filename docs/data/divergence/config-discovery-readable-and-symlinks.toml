@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["swayward-config/src/loader.rs", "swayward-config/src/decode.rs", "swayward-config/src/tests/loader.rs", "src/utils/watcher.rs"]
+what = "pass over an unreadable config during automatic discovery when another one is readable, and resolve relative paths and include cycles against the symlink target of a config file."
+why = "Sway discovers only readable configs (file_exists, sway/sway/config.c:363-365). A config linked by GNU Stow has its includes beside the target, where the link's directory was searched instead."
