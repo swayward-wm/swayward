@@ -1,0 +1,5 @@
+[[edit]]
+migrated = false
+paths = ["src/handlers/xdg_shell/configure.rs", "src/utils/transaction.rs", "src/window/mapped/", "src/tests/border_resize.rs"]
+what = "take a toplevel that commits a null buffer out of its resize transactions, releasing its own commits that are still blocked on them."
+why = "Commits of a surface apply in order, so an unmap behind a commit that answered a resize waited for the other clients, up to the 300 ms deadline, and kept a dead window in the layout."

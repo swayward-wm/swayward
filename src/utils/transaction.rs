@@ -10,7 +10,7 @@ use calloop::ping::{make_ping, Ping};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::LoopHandle;
 use smithay::reexports::wayland_server::Client;
-use smithay::wayland::compositor::{Blocker, BlockerState};
+use smithay::wayland::compositor::{Barrier, Blocker, BlockerState};
 
 /// Default time limit, after which the transaction completes.
 ///
@@ -38,6 +38,17 @@ pub struct Transaction {
 /// Blocker for a [`Transaction`].
 #[derive(Debug)]
 pub struct TransactionBlocker(Weak<Inner>);
+
+/// Blocker for one participant of a [`Transaction`], which may leave it early.
+///
+/// Commits of a surface apply in order, so a commit that must not wait, like an unmap, also has to
+/// release the ones queued before it.
+#[derive(Debug)]
+pub struct ParticipantBlocker {
+    transaction: TransactionBlocker,
+    /// Signaled when the participant no longer waits for the others.
+    retired: Barrier,
+}
 
 #[derive(Debug)]
 enum Deadline {
@@ -170,6 +181,25 @@ impl Blocker for TransactionBlocker {
             BlockerState::Released
         } else {
             BlockerState::Pending
+        }
+    }
+}
+
+impl ParticipantBlocker {
+    pub fn new(transaction: TransactionBlocker, retired: Barrier) -> Self {
+        Self {
+            transaction,
+            retired,
+        }
+    }
+}
+
+impl Blocker for ParticipantBlocker {
+    fn state(&self) -> BlockerState {
+        if self.retired.is_signaled() {
+            BlockerState::Released
+        } else {
+            self.transaction.state()
         }
     }
 }

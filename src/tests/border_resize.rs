@@ -939,3 +939,46 @@ fn a_border_waits_for_the_commit_before_it_animates() {
     });
     assert_eq!((a.0, a.1, b.1), (0., b.0, 600.));
 }
+
+#[test]
+fn an_unmap_does_not_wait_for_a_resize_transaction() {
+    // A null buffer has no size to line up with the other clients', so it applies at once
+    // whether it answers the resize itself or follows an answer that is still blocked.
+    for (ack, answer_first) in [(true, false), (false, false), (true, true)] {
+        let when = format!("ack {ack}, answer first {answer_first}");
+        let (mut f, id, pointer, surfaces) = animated_columns();
+        press_border(&mut f, id, &pointer, 201);
+        drag_step(&mut f, id, &pointer, -90.);
+        // B's answer waits for A and C, and C never answers.
+        commit_configured(&mut f, id, &surfaces[1]);
+        if answer_first {
+            commit_configured(&mut f, id, &surfaces[0]);
+        }
+        assert_eq!(committed_widths(&mut f), [200., 200., 200.], "{when}");
+
+        let window = f.client(id).window(&surfaces[0]);
+        window.attach_null();
+        if ack && !answer_first {
+            window.ack_last();
+        }
+        window.commit();
+        f.roundtrip(id);
+
+        let mapped = f.swayward().layout.windows().count();
+        assert_eq!(mapped, 2, "{when}: the unmap is blocked");
+
+        // The clients that are left still resize together.
+        f.double_roundtrip(id);
+        for surface in &surfaces[1..] {
+            commit_configured(&mut f, id, surface);
+        }
+        f.swayward().clock.set_complete_instantly(true);
+        f.swayward().layout.advance_animations();
+        let ws = f.swayward().layout.active_workspace().unwrap();
+        let width: f64 = ws
+            .tiles_with_render_positions()
+            .map(|(tile, _, _)| tile.animated_tile_size().w)
+            .sum();
+        assert_eq!(width, 600., "{when}");
+    }
+}

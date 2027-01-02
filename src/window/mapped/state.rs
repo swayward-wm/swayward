@@ -45,6 +45,7 @@ impl Mapped {
             request_size_once: None,
             transaction_for_next_configure: None,
             pending_transactions: Vec::new(),
+            retired_from_transactions: Barrier::new(false),
             interactive_resize: None,
             last_interactive_resize_start: Cell::new(None),
             is_windowed_fullscreen: false,
@@ -338,6 +339,23 @@ impl Mapped {
         }
 
         rv
+    }
+
+    /// Returns a blocker that holds a commit of this window until the transaction completes.
+    pub fn transaction_blocker(&self, transaction: &Transaction) -> ParticipantBlocker {
+        ParticipantBlocker::new(
+            transaction.blocker(),
+            self.retired_from_transactions.clone(),
+        )
+    }
+
+    /// Takes this unmapping window out of all transactions.
+    ///
+    /// Neither do the other windows wait for it any longer, nor do its own commits wait for them.
+    pub fn retire_from_transactions(&mut self) {
+        self.transaction_for_next_configure = None;
+        self.pending_transactions.clear();
+        self.retired_from_transactions.signal();
     }
 
     pub fn last_interactive_resize_start(&self) -> &Cell<Option<(Duration, ResizeEdge)>> {

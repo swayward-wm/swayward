@@ -601,6 +601,12 @@ pub fn add_mapped_toplevel_pre_commit_hook(toplevel: &ToplevelSurface) -> HookId
             (got_unmapped, dmabuf, serial)
         });
 
+        if got_unmapped {
+            // There's no new size to show in sync with the other windows. Commits of this surface
+            // that are still waiting for them would hold up the unmap, so release those too.
+            mapped.retire_from_transactions();
+        }
+
         let mut transaction_for_dmabuf = None;
         let mut animate = false;
         if let Some(serial) = commit_serial {
@@ -631,7 +637,7 @@ pub fn add_mapped_toplevel_pre_commit_hook(toplevel: &ToplevelSurface) -> HookId
                                 state.swayward.blocker_cleared_tx.clone(),
                                 client.clone(),
                             );
-                            add_blocker(surface, transaction.blocker());
+                            add_blocker(surface, mapped.transaction_blocker(&transaction));
                         }
                     }
 

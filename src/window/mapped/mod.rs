@@ -15,7 +15,9 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource as _;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
-use smithay::wayland::compositor::{remove_pre_commit_hook, with_states, HookId, SurfaceData};
+use smithay::wayland::compositor::{
+    remove_pre_commit_hook, with_states, Barrier, HookId, SurfaceData,
+};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::xdg::{
     SurfaceCachedState, ToplevelCachedState, ToplevelConfigure, ToplevelSurface,
@@ -44,7 +46,7 @@ use crate::render_helpers::{background_effect, BakedBuffer, RenderCtx, RenderTar
 use crate::swayward::{ClientState, SecurityContextMetadata, State};
 use crate::swayward_render_elements;
 use crate::utils::id::IdCounter;
-use crate::utils::transaction::Transaction;
+use crate::utils::transaction::{ParticipantBlocker, Transaction};
 use crate::utils::{
     get_credentials_for_surface, get_monotonic_time, send_scale_transform, update_tiled_state,
     with_toplevel_last_uncommitted_configure, with_toplevel_role, with_toplevel_role_and_current,
@@ -184,6 +186,9 @@ pub struct Mapped {
 
     /// Pending transactions that have not been added as blockers for this window yet.
     pending_transactions: Vec<(Serial, Transaction)>,
+
+    /// Signaled once this window unmaps and no longer waits for any transaction.
+    retired_from_transactions: Barrier,
 
     /// State of an ongoing interactive resize.
     interactive_resize: Option<InteractiveResize>,
