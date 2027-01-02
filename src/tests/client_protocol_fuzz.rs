@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 
 use super::Fixture;
-use crate::swayward::{LockRenderState, LockState};
+use crate::swayward::LockState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Expected {
@@ -398,7 +398,7 @@ fn check_dead_lock_client_keeps_session_secure(output_ops: Vec<bool>) {
     );
     assert!(matches!(
         fixture.swayward().lock_state,
-        LockState::Locked(_)
+        LockState::Abandoned
     ));
 
     let mut output_present = false;
@@ -412,20 +412,20 @@ fn check_dead_lock_client_keeps_session_secure(output_ops: Vec<bool>) {
             output_present = false;
         }
 
-        fixture.dispatch();
+        fixture.state.server.dispatch();
         assert!(
             fixture.swayward().is_locked(),
             "output hotplug unlocked a session whose lock client died"
         );
         assert!(matches!(
             fixture.swayward().lock_state,
-            LockState::Locked(_)
+            LockState::Abandoned
         ));
         assert!(fixture
             .swayward()
             .output_state
             .values()
-            .all(|state| { state.lock_render_state == LockRenderState::Locked }));
+            .all(|state| state.presented_lock_generation.is_some()));
         fixture.swayward().layout.verify_invariants();
     }
 }

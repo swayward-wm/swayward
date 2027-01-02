@@ -7,6 +7,9 @@ impl Swayward {
         output: &Output,
     ) {
         let _span = tracy_client::span!("Swayward::render_for_screencopy_with_damage");
+        if self.is_locked() {
+            return;
+        }
 
         let mut screencopy_state = mem::take(&mut self.screencopy_state);
 
@@ -53,7 +56,12 @@ impl Swayward {
                                 .render(renderer, damage_tracker, &elements, states);
                         match render_result {
                             Ok(sync) => {
-                                queue.pop().submit_after_sync(false, sync, &self.event_loop);
+                                queue.pop().submit_after_sync(
+                                    false,
+                                    sync,
+                                    self.lock_generation,
+                                    &self.event_loop,
+                                );
                             }
                             Err(err) => {
                                 // Recreate damage tracker to report full damage next check.
@@ -80,6 +88,7 @@ impl Swayward {
         screencopy: Screencopy,
     ) -> anyhow::Result<()> {
         let _span = tracy_client::span!("Swayward::render_for_screencopy");
+        ensure!(!self.is_locked(), "screencopy is disabled while locked");
 
         let output = screencopy.output();
         ensure!(
@@ -111,7 +120,9 @@ impl Swayward {
         let res = screencopy
             .buffer()
             .render(renderer, damage_tracker, &elements, states);
-        let res = res.map(|sync| screencopy.submit_after_sync(false, sync, &self.event_loop));
+        let res = res.map(|sync| {
+            screencopy.submit_after_sync(false, sync, self.lock_generation, &self.event_loop)
+        });
 
         if res.is_err() {
             // Recreate damage tracker to report full damage next check.
@@ -300,7 +311,9 @@ impl Swayward {
     ) -> anyhow::Result<()> {
         let _span = tracy_client::span!("Swayward::screenshot_window");
 
-        if RenderTarget::ScreenCapture.should_hide(mapped.rules().block_out_from) {
+        if self.is_locked()
+            || RenderTarget::ScreenCapture.should_hide(mapped.rules().block_out_from)
+        {
             anyhow::bail!("window is hidden from screen capture");
         }
 
@@ -387,10 +400,13 @@ impl Swayward {
 
         // Prepare to set the encoded image as our clipboard selection. This must be done from the
         // main thread.
+        let lock_generation = self.lock_generation;
         let (tx, rx) = calloop::channel::sync_channel::<Arc<[u8]>>(1);
         self.event_loop
             .insert_source(rx, move |event, _, state| match event {
-                calloop::channel::Event::Msg(buf) => {
+                calloop::channel::Event::Msg(buf)
+                    if state.swayward.desktop_capture_allowed(lock_generation) =>
+                {
                     set_data_device_selection(
                         &state.swayward.display_handle,
                         &state.swayward.seat,
@@ -398,7 +414,7 @@ impl Swayward {
                         buf.clone(),
                     );
                 }
-                calloop::channel::Event::Closed => (),
+                _ => (),
             })
             .unwrap();
 

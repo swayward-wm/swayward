@@ -125,7 +125,11 @@ pub type TtyRendererError<'render> = <TtyRenderer<'render> as RendererSuper>::Er
 type GbmDrmCompositor = DrmCompositor<
     GbmAllocator<DeviceFd>,
     GbmFramebufferExporter<DeviceFd>,
-    (OutputPresentationFeedback, Duration),
+    (
+        OutputPresentationFeedback,
+        Duration,
+        Option<crate::swayward::LockFrame>,
+    ),
     DeviceFd,
 >;
 
@@ -382,6 +386,7 @@ struct Surface {
     pending_gamma_change: Option<Option<Vec<u16>>>,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
+    queued_at: Option<Duration>,
     /// Frame name for the VBlank frame.
     vblank_frame_name: tracy_client::FrameName,
     /// Plot name for the time since presentation plot.
@@ -628,6 +633,9 @@ impl Tty {
         match event {
             SessionEvent::PauseSession => {
                 debug!("pausing session");
+                for output in swayward.output_state.keys().cloned().collect::<Vec<_>>() {
+                    swayward.invalidate_lock_scanout(&output);
+                }
 
                 // We won't receive key or button releases for whatever is held down while the
                 // session is paused, so forget about all of it.
@@ -768,7 +776,15 @@ impl Tty {
 
                 swayward.notify_activity();
                 swayward.monitors_active = true;
-                self.set_monitors_active(true);
+                let outputs = swayward.output_state.keys().cloned().collect::<Vec<_>>();
+                for output in &outputs {
+                    swayward.invalidate_lock_scanout(output);
+                }
+                for output in &outputs {
+                    if !swayward.is_output_powered(output) && self.blank_output(output) {
+                        swayward.lock_scanout_blanked(output);
+                    }
+                }
                 swayward.queue_redraw_all();
             }
         }
@@ -1566,11 +1582,17 @@ impl Tty {
             .get(&connector_name)
             .copied()
             .unwrap_or(true);
-        if !swayward.monitors_active || !powered {
-            if let Err(err) = compositor.clear() {
-                warn!("error clearing drm surface: {err:?}");
+        let blanked = if !swayward.monitors_active || !powered {
+            match compositor.clear() {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!("error clearing drm surface: {err:?}");
+                    false
+                }
             }
-        }
+        } else {
+            false
+        };
 
         let vrr_enabled = compositor.vrr_enabled();
 
@@ -1593,6 +1615,7 @@ impl Tty {
             gamma_props,
             pending_gamma_change: None,
             vblank_frame: None,
+            queued_at: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
             presentation_misprediction_plot_name,
@@ -1604,7 +1627,11 @@ impl Tty {
 
         swayward.add_output(output.clone(), Some(refresh_interval(mode)), vrr_enabled);
 
-        if swayward.monitors_active && powered {
+        if blanked {
+            swayward.lock_scanout_blanked(&output);
+        }
+
+        if swayward.monitors_active && powered || swayward.needs_lock_frame(&output) {
             // Redraw the new monitor.
             swayward.event_loop.insert_idle(move |state| {
                 // Guard against output disconnecting before the idle has a chance to run.
@@ -1695,6 +1722,18 @@ impl Tty {
             error!("missing surface in vblank callback for crtc {crtc:?}");
             return;
         };
+
+        // A clear, modeset or hotplug can leave an older event in the DRM fd. Do
+        // not hand it to Smithay as the completion of a newly queued page flip.
+        if let DrmEventTime::Monotonic(presented_at) = meta.time {
+            if !presented_at.is_zero()
+                && surface
+                    .queued_at
+                    .is_some_and(|queued_at| presented_at < queued_at)
+            {
+                return;
+            }
+        }
 
         // Finish the Tracy frame, if any.
         drop(surface.vblank_frame.take());
@@ -1813,9 +1852,13 @@ impl Tty {
             }
         };
 
-        // Mark the last frame as submitted.
+        surface.queued_at = None;
+
+        // Only a successful page flip can certify the contents of a queued frame.
+        let mut presented_lock_frame = None;
         match surface.compositor.frame_submitted() {
-            Ok(Some((mut feedback, target_presentation_time))) => {
+            Ok(Some((mut feedback, target_presentation_time, lock_frame))) => {
+                presented_lock_frame = lock_frame;
                 let refresh = match refresh_interval {
                     Some(refresh) => {
                         if output_state.frame_clock.vrr() {
@@ -1874,6 +1917,7 @@ impl Tty {
             let active = swayward.is_output_powered(&output) && self.is_active();
             swayward.send_frame_callbacks(&output, active);
         }
+        swayward.lock_frame_presented(&output, presented_lock_frame);
     }
 
     pub fn seat_name(&self) -> String {
@@ -1992,6 +2036,12 @@ impl Tty {
 
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
+        let lock_frame = swayward.lock_frame(output);
+        if swayward.needs_lock_frame(output) {
+            // A replacement locker can render the exact same fallback color as its
+            // predecessor. Force a new framebuffer so we get a real flip for this generation.
+            drm_compositor.reset_buffers();
+        }
         match drm_compositor.render_frame::<_, _>(&mut renderer, &elements, [0.; 4], flags) {
             Ok(res) => {
                 let needs_sync = res.needs_sync()
@@ -2017,10 +2067,12 @@ impl Tty {
                 if !res.is_empty {
                     let presentation_feedbacks =
                         swayward.take_presentation_feedbacks(output, &res.states);
-                    let data = (presentation_feedbacks, target_presentation_time);
+                    let data = (presentation_feedbacks, target_presentation_time, lock_frame);
 
+                    let queued_at = get_monotonic_time();
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
+                            surface.queued_at = Some(queued_at);
                             let output_state = swayward.output_state.get_mut(output).unwrap();
                             let new_state = RedrawState::WaitingForVBlank {
                                 redraw_needed: false,
@@ -2315,43 +2367,28 @@ impl Tty {
         Some(device?.gbm.clone())
     }
 
-    pub fn set_monitors_active(&mut self, active: bool) {
-        // We only disable the CRTC here, this will also reset the
-        // surface state so that the next call to `render_frame` will
-        // always produce a new frame and `queue_frame` will change
-        // the CRTC to active. This makes sure we always enable a CRTC
-        // within an atomic operation.
-        if active {
-            return;
-        }
-
-        for device in self.devices.values_mut() {
-            for surface in device.surfaces.values_mut() {
-                if let Err(err) = surface.compositor.clear() {
-                    warn!("error clearing drm surface: {err:?}");
-                }
-            }
-        }
-    }
-
     pub fn is_active(&self) -> bool {
         self.session.is_active()
     }
 
-    pub fn set_output_power(&mut self, output: &Output, powered: bool) {
-        if powered {
-            return;
-        }
+    pub fn blank_output(&mut self, output: &Output) -> bool {
         let tty_state: &TtyOutputState = output.user_data().get().unwrap();
         let Some(surface) = self
             .devices
             .get_mut(&tty_state.node)
             .and_then(|device| device.surfaces.get_mut(&tty_state.crtc))
         else {
-            return;
+            return false;
         };
-        if let Err(err) = surface.compositor.clear() {
-            warn!("error powering off output {}: {err:?}", output.name());
+        match surface.compositor.clear() {
+            Ok(()) => {
+                surface.queued_at = None;
+                true
+            }
+            Err(err) => {
+                warn!("error powering off output {}: {err:?}", output.name());
+                false
+            }
         }
     }
 
@@ -2622,7 +2659,7 @@ impl Tty {
                         Some(refresh_interval(mode)),
                         surface.compositor.vrr_enabled(),
                     );
-                    swayward.output_resized(&output);
+                    swayward.output_mode_changed(&output);
                 }
             }
 

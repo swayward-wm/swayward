@@ -210,14 +210,6 @@ impl Backend {
         }
     }
 
-    pub fn set_monitors_active(&mut self, active: bool) {
-        match self {
-            Backend::Tty(tty) => tty.set_monitors_active(active),
-            Backend::Winit(winit) => winit.set_monitors_active(active),
-            Backend::Headless(_) => (),
-        }
-    }
-
     pub fn is_active(&self) -> bool {
         match self {
             Backend::Tty(tty) => tty.is_active(),
@@ -236,10 +228,24 @@ impl Backend {
         }
     }
 
-    pub fn set_output_power(&mut self, output: &Output, powered: bool) {
-        match self {
-            Backend::Tty(tty) => tty.set_output_power(output, powered),
-            Backend::Winit(_) | Backend::Headless(_) => (),
+    pub fn set_output_power(&mut self, swayward: &mut Swayward, output: &Output, powered: bool) {
+        if powered {
+            swayward.invalidate_lock_scanout(output);
+            return;
+        }
+
+        let blanked = match self {
+            Backend::Tty(tty) => tty.blank_output(output),
+            Backend::Winit(winit) => winit.blank_output(),
+            Backend::Headless(_) => true,
+        };
+        if blanked {
+            swayward.lock_scanout_blanked(output);
+        } else {
+            swayward.invalidate_lock_scanout(output);
+            if swayward.is_locked() {
+                swayward.queue_redraw(output);
+            }
         }
     }
 

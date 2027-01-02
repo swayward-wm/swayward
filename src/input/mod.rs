@@ -496,6 +496,10 @@ impl State {
     }
 
     fn is_inhibiting_shortcuts(&self) -> bool {
+        if self.swayward.is_locked() {
+            return false;
+        }
+
         self.swayward
             .keyboard_focus
             .surface()

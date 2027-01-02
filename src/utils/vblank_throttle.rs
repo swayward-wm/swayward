@@ -30,6 +30,13 @@ impl VBlankThrottle {
         }
     }
 
+    pub fn reset(&mut self) {
+        if let Some(token) = self.throttle_timer_token.take() {
+            self.event_loop.remove(token);
+        }
+        self.last_vblank_timestamp = None;
+    }
+
     pub fn throttle(
         &mut self,
         refresh_interval: Option<Duration>,
@@ -67,5 +74,11 @@ impl VBlankThrottle {
 
         self.last_vblank_timestamp = Some(timestamp);
         false
+    }
+}
+
+impl Drop for VBlankThrottle {
+    fn drop(&mut self) {
+        self.reset();
     }
 }

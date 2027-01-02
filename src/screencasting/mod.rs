@@ -143,6 +143,7 @@ impl State {
     fn redraw_cast(&mut self, stream_id: CastStreamId) {
         let _span = tracy_client::span!("State::redraw_cast");
 
+        let locked = self.swayward.is_locked();
         let casts = &mut self.swayward.casting.casts;
         let Some(idx) = casts.iter().position(|cast| cast.stream_id == stream_id) else {
             warn!("cast to redraw is missing");
@@ -165,6 +166,7 @@ impl State {
                 }
                 return;
             }
+            CastTarget::Window { .. } if locked => return,
             CastTarget::Window { id } => MappedId::specific(*id),
         };
 
@@ -260,6 +262,9 @@ impl State {
 
     pub fn set_dynamic_cast_target(&mut self, target: CastTarget) {
         let _span = tracy_client::span!("State::set_dynamic_cast_target");
+        if self.swayward.is_locked() {
+            return;
+        }
 
         let mut refresh = None;
         match &target {
@@ -399,6 +404,11 @@ impl State {
             } => {
                 let _span = tracy_client::span!("StartCast");
                 let _span = debug_span!("StartCast", %session_id, %stream_id).entered();
+
+                if self.swayward.is_locked() && matches!(target, StreamTargetId::Window { .. }) {
+                    self.swayward.stop_cast(session_id);
+                    return;
+                }
 
                 let (target, size, refresh, alpha) = match target {
                     StreamTargetId::Output { name } => {
@@ -620,6 +630,9 @@ impl Swayward {
         target_presentation_time: Duration,
     ) {
         let _span = tracy_client::span!("Swayward::render_windows_for_screen_cast");
+        if self.is_locked() {
+            return;
+        }
 
         let scale = Scale::from(output.current_scale().fractional_scale());
 
@@ -691,6 +704,28 @@ impl Swayward {
         self.casting.casts = casts;
 
         for id in casts_to_stop {
+            self.stop_cast(id);
+        }
+    }
+
+    pub(crate) fn stop_window_casts_for_lock(&mut self) {
+        // Disconnect rather than pausing: a PipeWire consumer could otherwise keep
+        // receiving pre-lock buffers without a compositor render. Dynamic streams
+        // may still hold window frames even if their current target is not a window.
+        let sessions = self
+            .casting
+            .casts
+            .iter()
+            .filter(|cast| stop_cast_on_lock(&cast.target, cast.dynamic_target))
+            .map(|cast| cast.session_id)
+            .chain(
+                self.casting
+                    .pending_dynamic_casts
+                    .iter()
+                    .map(|cast| cast.session_id),
+            )
+            .collect::<HashSet<_>>();
+        for id in sessions {
             self.stop_cast(id);
         }
     }
@@ -771,6 +806,22 @@ impl Swayward {
         let refresh = output.current_mode().unwrap().refresh as u32;
         Some((bbox.size, refresh))
     }
+}
+
+fn stop_cast_on_lock(target: &CastTarget, dynamic: bool) -> bool {
+    dynamic || matches!(target, CastTarget::Window { .. })
+}
+
+#[cfg(test)]
+#[test]
+fn lock_disconnects_window_casts_and_dynamic_casts_with_stale_window_buffers() {
+    let mut fixture = crate::tests::fixture::Fixture::new();
+    fixture.add_output(1, (32, 24));
+    let output = CastTarget::output(&fixture.niri_output(1));
+    assert!(!stop_cast_on_lock(&output, false));
+    assert!(stop_cast_on_lock(&output, true));
+    assert!(stop_cast_on_lock(&CastTarget::Nothing, true));
+    assert!(stop_cast_on_lock(&CastTarget::Window { id: 1 }, false));
 }
 
 fn cast_params_for_output(output: &Output) -> (Size<i32, Physical>, u32) {

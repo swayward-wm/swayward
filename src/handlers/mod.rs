@@ -1,5 +1,6 @@
 pub mod background_effect;
 mod compositor;
+mod dispatch;
 pub mod image_copy_capture;
 mod layer_shell;
 pub mod virtual_keyboard;
@@ -90,7 +91,7 @@ use crate::protocols::mutter_x11_interop::MutterX11InteropHandler;
 use crate::protocols::output_management::{OutputManagementHandler, OutputManagementManagerState};
 use crate::protocols::screencopy::{Screencopy, ScreencopyHandler, ScreencopyManagerState};
 use crate::protocols::xx_hotkey::{XxHotkeyHandler, XxHotkeyManagerState};
-use crate::swayward::{ClientState, DndIcon, LockState, NewClient, SecurityContextMetadata, State};
+use crate::swayward::{ClientState, DndIcon, NewClient, SecurityContextMetadata, State};
 use crate::utils::{output_size, send_scale_transform};
 use crate::window::mapped::ShortcutsInhibitPolicy;
 
@@ -118,7 +119,9 @@ impl SeatHandler for State {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let dh = &self.swayward.display_handle;
-        let client = focused.and_then(|s| dh.get_client(s.id()).ok());
+        let client = focused
+            .filter(|_| !self.swayward.is_locked())
+            .and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client.clone());
         set_primary_focus(dh, seat, client);
     }
@@ -148,6 +151,10 @@ impl TabletSeatHandler for State {
 
 impl PointerConstraintsHandler for State {
     fn new_constraint(&mut self, _surface: &WlSurface, _pointer: &PointerHandle<Self>) {
+        if self.swayward.is_locked() {
+            return;
+        }
+
         // Pointer constraints track pointer focus internally, so make sure it's up to date before
         // activating a new one.
         self.refresh_pointer_contents();
@@ -161,6 +168,10 @@ impl PointerConstraintsHandler for State {
         pointer: &PointerHandle<Self>,
         location: Point<f64, Logical>,
     ) {
+        if self.swayward.is_locked() {
+            return;
+        }
+
         let is_constraint_active = with_pointer_constraint(surface, pointer, |constraint| {
             constraint.is_some_and(|c| c.is_active())
         });
@@ -417,6 +428,10 @@ impl KeyboardShortcutsInhibitHandler for State {
     }
 
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        if self.swayward.is_locked() {
+            return;
+        }
+
         let policy = self
             .swayward
             .layout
@@ -450,6 +465,9 @@ impl SelectionHandler for State {
         user_data: &Self::SelectionUserData,
     ) {
         let _span = tracy_client::span!("send_selection");
+        if self.swayward.is_locked() {
+            return;
+        }
 
         let buf = user_data.clone();
         thread::spawn(move || {
@@ -479,6 +497,11 @@ impl WaylandDndGrabHandler for State {
         serial: Serial,
         type_: dnd::GrabType,
     ) {
+        if self.swayward.is_locked() {
+            source.cancel();
+            return;
+        }
+
         self.swayward.dnd_icon = icon.map(|surface| DndIcon {
             surface,
             offset: Point::new(0, 0),
@@ -519,6 +542,9 @@ impl DndGrabHandler for State {
 
         // End DnD before activating a specific window below so that it takes precedence.
         self.swayward.on_maybe_dnd_ended();
+        if self.swayward.is_locked() {
+            return;
+        }
 
         // Activate the target output, since that's how Firefox drag-tab-into-new-window works for
         // example. On successful drop, additionally activate the target window.
@@ -608,7 +634,7 @@ impl SessionLockHandler for State {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
-        self.swayward.lock(confirmation);
+        self.begin_session_lock(confirmation);
     }
 
     fn unlock(&mut self) {
@@ -627,33 +653,8 @@ impl SessionLockHandler for State {
         self.swayward.new_lock_surface(surface, &output);
     }
 
-    fn lock_destroyed(&mut self, _lock: &ExtSessionLockV1) {
-        let _span = debug_span!("lock_destroyed").entered();
-
-        // The lock got destroyed before we sent it locked or finished. We need to clear it out,
-        // so as not to show the lock surface from this destroyed lock.
-        match &self.swayward.lock_state {
-            LockState::Unlocked => {
-                // This cannot happen because it would imply the SessionLocker got dropped, and that
-                // stops this method from being reachable.
-                error!("unexpected Unlocked state");
-            }
-            LockState::Locked(_) => {
-                // This cannot happen for the same reason as above.
-                error!("unexpected Locked state");
-
-                // Just in case.
-                for output_state in self.swayward.output_state.values_mut() {
-                    output_state.lock_surface = None;
-                }
-                self.swayward.queue_redraw_all();
-            }
-            LockState::WaitingForSurfaces { .. } | LockState::Locking(_) => {
-                // We're still waiting for this lock, and there's no other lock (replacing a
-                // complete lock goes straight to Locked state). So, we can just cancel.
-                self.swayward.unlock();
-            }
-        }
+    fn lock_destroyed(&mut self, lock: &ExtSessionLockV1) {
+        self.swayward.lock_owner_destroyed(lock);
     }
 }
 
@@ -714,6 +715,10 @@ impl ForeignToplevelHandler for State {
     }
 
     fn activate(&mut self, wl_surface: WlSurface) {
+        if self.swayward.is_locked() {
+            return;
+        }
+
         if let Some((mapped, _)) = self.swayward.layout.find_window_and_output(&wl_surface) {
             let window = mapped.window.clone();
             if self.swayward.layout.is_scratchpad_hidden(&window) {
@@ -727,12 +732,20 @@ impl ForeignToplevelHandler for State {
     }
 
     fn close(&mut self, wl_surface: WlSurface) {
+        if self.swayward.is_locked() {
+            return;
+        }
+
         if let Some((mapped, _)) = self.swayward.layout.find_window_and_output(&wl_surface) {
             mapped.toplevel().send_close();
         }
     }
 
     fn set_fullscreen(&mut self, wl_surface: WlSurface, wl_output: Option<WlOutput>) {
+        if self.swayward.is_locked() {
+            return;
+        }
+
         if let Some((mapped, current_output)) =
             self.swayward.layout.find_window_and_output(&wl_surface)
         {
@@ -756,6 +769,10 @@ impl ForeignToplevelHandler for State {
     }
 
     fn unset_fullscreen(&mut self, wl_surface: WlSurface) {
+        if self.swayward.is_locked() {
+            return;
+        }
+
         if let Some((mapped, _)) = self.swayward.layout.find_window_and_output(&wl_surface) {
             let window = mapped.window.clone();
             self.swayward.layout.set_fullscreen(&window, false);
@@ -810,9 +827,8 @@ impl ExtWorkspaceHandler for State {
 
 impl ScreencopyHandler for State {
     fn frame(&mut self, manager: &ZwlrScreencopyManagerV1, screencopy: Screencopy) {
-        // This can happen if the output was removed before this was called.
-        if !self.swayward.output_exists(screencopy.output()) {
-            trace!("screencopy output no longer exists");
+        if !self.screencopy_output_allowed(screencopy.output()) {
+            trace!("screencopy output unavailable");
             return;
         }
 
@@ -832,8 +848,8 @@ impl ScreencopyHandler for State {
         }
     }
 
-    fn screencopy_output_exists(&self, output: &Output) -> bool {
-        self.swayward.output_exists(output)
+    fn screencopy_output_allowed(&self, output: &Output) -> bool {
+        !self.swayward.is_locked() && self.swayward.output_exists(output)
     }
 
     fn screencopy_state(&mut self) -> &mut ScreencopyManagerState {
@@ -911,6 +927,10 @@ impl XdgActivationHandler for State {
     }
 
     fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        if self.swayward.is_locked() {
+            return false;
+        }
+
         // Tokens without a serial are urgency-only. request_activation derives this directly from
         // the token data. This is not specified, but it seems to be the common client behavior.
         //
@@ -977,7 +997,9 @@ impl XdgActivationHandler for State {
         token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
-        if token_data.timestamp.elapsed() < XDG_ACTIVATION_TOKEN_TIMEOUT {
+        if !self.swayward.is_locked()
+            && token_data.timestamp.elapsed() < XDG_ACTIVATION_TOKEN_TIMEOUT
+        {
             let visible = self
                 .swayward
                 .layout

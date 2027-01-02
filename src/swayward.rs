@@ -531,6 +531,7 @@ pub struct Swayward {
     pub(crate) pointer_bind_modifiers: PointerBindModifiers,
 
     pub lock_state: LockState,
+    lock_generation: u64,
 
     // State that we last sent to the logind LockedHint.
     pub locked_hint: Option<bool>,
@@ -569,8 +570,6 @@ pub struct Swayward {
     #[cfg(feature = "xdp-gnome-screencast")]
     pub casting: Screencasting,
 }
-
-smithay::delegate_dispatch2!(State);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PointerVisibility {
@@ -634,7 +633,9 @@ pub struct OutputState {
     /// tracking issues and make screenshots easier.
     pub backdrop_buffer: SolidColorBuffer,
     pub xray: Xray,
-    pub lock_render_state: LockRenderState,
+    pub presented_lock_generation: Option<u64>,
+    lock_scanout_epoch: u64,
+    scanout_blanked: bool,
     pub lock_surface: Option<LockSurface>,
     pub lock_color_buffer: SolidColorBuffer,
     screen_transition: Option<ScreenTransition>,
@@ -717,14 +718,15 @@ pub enum LockState {
     },
     Locking(SessionLocker),
     Locked(ExtSessionLockV1),
+    /// The owner died without unlocking. Keep the desktop hidden until a new owner unlocks.
+    Abandoned,
 }
 
-#[derive(PartialEq, Eq)]
-pub enum LockRenderState {
-    /// The output displays a normal session frame.
-    Unlocked,
-    /// The output displays a locked frame.
-    Locked,
+/// Metadata carried by a rendered lock frame until the backend reports its presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockFrame {
+    generation: u64,
+    scanout_epoch: u64,
 }
 
 // Not related to the one in Smithay.
@@ -996,6 +998,8 @@ impl State {
 
     fn refresh(&mut self) {
         let _span = tracy_client::span!("State::refresh");
+
+        self.swayward.observe_lock_owner();
 
         // Handle commits for surfaces whose blockers cleared this cycle. This should happen before
         // layout.refresh() since this is where these surfaces handle commits.
@@ -1530,6 +1534,7 @@ impl Swayward {
             pointer_bind_modifiers,
 
             lock_state: LockState::Unlocked,
+            lock_generation: 0,
             locked_hint: None,
 
             screenshot_ui,
@@ -1631,6 +1636,10 @@ impl Swayward {
     ///
     /// Make sure the pointer location and contents are up to date before calling this.
     pub fn maybe_activate_pointer_constraint(&self) {
+        if self.is_locked() {
+            return;
+        }
+
         let Some((surface, surface_loc)) = &self.pointer_contents.surface else {
             return;
         };
@@ -1799,6 +1808,10 @@ impl Swayward {
 
     pub fn do_screen_transition(&mut self, renderer: &mut GlesRenderer, delay_ms: Option<u16>) {
         let _span = tracy_client::span!("Swayward::do_screen_transition");
+
+        if self.is_locked() {
+            return;
+        }
 
         self.update_render_elements(None);
 
@@ -2417,6 +2430,9 @@ impl Swayward {
         use smithay::utils::Buffer as BufferCoords;
 
         let _span = tracy_client::span!("Swayward::render_windows_for_image_copy_capture");
+        if self.is_locked() {
+            return;
+        }
 
         let scale: Scale<f64> = output.current_scale().fractional_scale().into();
 

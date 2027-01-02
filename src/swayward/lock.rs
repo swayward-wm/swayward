@@ -1,27 +1,51 @@
 use super::*;
 
+impl State {
+    pub fn begin_session_lock(&mut self, confirmation: SessionLocker) {
+        if !self.swayward.lock(confirmation) {
+            return;
+        }
+
+        // End existing grabs and move focus off the desktop before dispatching another request.
+        let time = InputTime::now();
+        if let Some(pointer) = self.swayward.seat.get_pointer() {
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+        }
+        if let Some(touch) = self.swayward.seat.get_touch() {
+            touch.unset_grab(self);
+            touch.cancel(self);
+        }
+        for tool in self.swayward.seat.tablet_seat().get_tools().into_values() {
+            tool.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+        }
+        self.swayward.tablet_cursor_location = None;
+        self.refresh_pointer_contents();
+        self.update_keyboard_focus();
+    }
+}
+
 impl Swayward {
-    fn ensure_lock_redraw(&mut self, output: &Output) {
+    pub(super) fn ensure_lock_redraw(&mut self, output: &Output) {
+        let Some(frame) = self.lock_frame(output) else {
+            return;
+        };
         let output = output.downgrade();
         self.event_loop
             .insert_source(
                 Timer::from_duration(Duration::from_millis(100)),
                 move |_, _, state| {
-                    if !matches!(state.swayward.lock_state, LockState::Locking(_)) {
-                        return TimeoutAction::Drop;
-                    }
+                    let swayward = &mut state.swayward;
                     let Some(output) = output.upgrade() else {
                         return TimeoutAction::Drop;
                     };
-                    let Some(output_state) = state.swayward.output_state.get_mut(&output) else {
-                        return TimeoutAction::Drop;
-                    };
-                    if output_state.lock_render_state == LockRenderState::Locked {
+                    if !swayward.output_exists(&output)
+                        || swayward.lock_frame(&output) != Some(frame)
+                        || !swayward.needs_lock_frame(&output)
+                    {
                         return TimeoutAction::Drop;
                     }
 
-                    output_state.redraw_state =
-                        mem::take(&mut output_state.redraw_state).queue_redraw();
+                    swayward.queue_redraw(&output);
                     TimeoutAction::ToDuration(Duration::from_millis(100))
                 },
             )
@@ -45,171 +69,230 @@ impl Swayward {
         self.suspend_delay
     }
 
+    /// Includes arming and orphaned locks: neither may expose the desktop or its input.
     pub fn is_locked(&self) -> bool {
-        match self.lock_state {
-            LockState::Unlocked | LockState::WaitingForSurfaces { .. } => false,
-            LockState::Locking(_) | LockState::Locked(_) => true,
+        !matches!(self.lock_state, LockState::Unlocked)
+    }
+
+    pub(crate) fn desktop_capture_allowed(&self, generation: u64) -> bool {
+        !self.is_locked() && self.lock_generation == generation
+    }
+
+    pub fn lock_frame(&self, output: &Output) -> Option<LockFrame> {
+        self.is_locked().then(|| LockFrame {
+            generation: self.lock_generation,
+            scanout_epoch: self.output_state[output].lock_scanout_epoch,
+        })
+    }
+
+    pub fn needs_lock_frame(&self, output: &Output) -> bool {
+        let state = &self.output_state[output];
+        self.is_locked()
+            && !state.scanout_blanked
+            && state.presented_lock_generation != Some(self.lock_generation)
+    }
+
+    pub fn lock_frame_presented(&mut self, output: &Output, frame: Option<LockFrame>) {
+        let Some(frame) = frame else { return };
+        if self.lock_frame(output) != Some(frame) {
+            return;
+        }
+        self.output_state
+            .get_mut(output)
+            .unwrap()
+            .presented_lock_generation = Some(frame.generation);
+        self.maybe_confirm_lock();
+    }
+
+    pub fn invalidate_lock_scanout(&mut self, output: &Output) {
+        let state = self.output_state.get_mut(output).unwrap();
+        state.lock_scanout_epoch = state.lock_scanout_epoch.wrapping_add(1);
+        state.presented_lock_generation = None;
+        state.scanout_blanked = false;
+        self.ensure_lock_redraw(output);
+    }
+
+    pub fn lock_scanout_blanked(&mut self, output: &Output) {
+        self.invalidate_lock_scanout(output);
+        let state = self.output_state.get_mut(output).unwrap();
+        state.scanout_blanked = true;
+        state.vblank_throttle.reset();
+        // Clearing the DRM surface also discards the frame we were waiting for.
+        if matches!(state.redraw_state, RedrawState::WaitingForVBlank { .. }) {
+            state.redraw_state = RedrawState::Idle;
+        }
+        self.maybe_confirm_lock();
+    }
+
+    fn lock_owner(&self) -> Option<&ExtSessionLockV1> {
+        match &self.lock_state {
+            LockState::Unlocked | LockState::Abandoned => None,
+            LockState::WaitingForSurfaces { confirmation, .. }
+            | LockState::Locking(confirmation) => Some(confirmation.ext_session_lock()),
+            LockState::Locked(lock) => Some(lock),
         }
     }
 
-    pub fn lock(&mut self, confirmation: SessionLocker) {
-        // Check if another client is in the process of locking.
-        if matches!(self.lock_state, LockState::WaitingForSurfaces { .. }) {
-            // If the client is dead, this will refuse a new one, but that's fine since this state
-            // can only persist until the lock deadline.
-            info!("refusing lock as another client is currently locking");
+    pub fn observe_lock_owner(&mut self) {
+        // Smithay's lock_destroyed callback covers explicit destroy requests before
+        // confirmation, but not disconnects (in either phase).
+        if let Some(lock) = self.lock_owner().filter(|lock| !lock.is_alive()).cloned() {
+            self.lock_owner_destroyed(&lock);
+        }
+    }
+
+    pub fn lock_owner_destroyed(&mut self, lock: &ExtSessionLockV1) {
+        if self.lock_owner() != Some(lock) {
             return;
         }
 
-        // We might get stuck in Locking(_) for a while when the TTY is inactive.
-        if let LockState::Locking(current) = &self.lock_state {
-            if current.ext_session_lock().is_alive() {
-                info!("refusing lock as another client is currently locking");
-                return;
-            }
-
-            // If the client had died, continue with the new lock.
-            info!("locking session (replacing existing dead lock)");
-
-            // The screens have not been blanked yet, so stay in Locking.
-            self.lock_state = LockState::Locking(confirmation);
-            return;
+        info!("session locker disappeared; keeping the session closed");
+        let previous = mem::replace(&mut self.lock_state, LockState::Abandoned);
+        if let LockState::WaitingForSurfaces { deadline_token, .. } = previous {
+            self.event_loop.remove(deadline_token);
         }
+        for state in self.output_state.values_mut() {
+            state.lock_surface = None;
+        }
+        self.queue_redraw_all();
+    }
 
-        // Check if we're already locked with an active client.
-        if let LockState::Locked(lock) = &self.lock_state {
-            if lock.is_alive() {
-                info!("refusing lock as already locked with an active client");
-                return;
-            }
-
-            // If the client had died, continue with the new lock.
-            info!("locking session (replacing existing dead lock)");
-
-            // Since the session was already locked, we know that the outputs are blanked, and
-            // can lock right away.
-            let lock = confirmation.ext_session_lock().clone();
-            confirmation.lock();
-            self.lock_state = LockState::Locked(lock);
-
-            return;
+    fn lock(&mut self, confirmation: SessionLocker) -> bool {
+        self.observe_lock_owner();
+        if self.lock_owner().is_some() {
+            info!("refusing lock as another client owns it");
+            return false;
         }
 
         info!("locking session");
+        self.lock_generation = self.lock_generation.wrapping_add(1);
+        let generation = self.lock_generation;
 
-        // If we have outputs, we need to redraw them before locking. But before we do that,
-        // let's wait for the lock surfaces.
-        //
-        // Give them a second; swaylock can take its time to paint a big enough image.
+        // Paint the fallback immediately, but allow time for the lock client to paint its
+        // surfaces before we confirm. The deadline also handles clients without surfaces.
         #[cfg(not(test))]
         let lock_deadline = Duration::from_millis(1000);
         #[cfg(test)]
         let lock_deadline = self.lock_deadline;
-        let timer = Timer::from_duration(lock_deadline);
         let deadline_token = self
             .event_loop
-            .insert_source(timer, |_, _, state| {
-                trace!("lock deadline expired, continuing");
-                state.swayward.continue_to_locking();
+            .insert_source(Timer::from_duration(lock_deadline), move |_, _, state| {
+                let swayward = &mut state.swayward;
+                swayward.observe_lock_owner();
+                if swayward.lock_generation == generation
+                    && matches!(swayward.lock_state, LockState::WaitingForSurfaces { .. })
+                {
+                    trace!("lock deadline expired, continuing");
+                    swayward.continue_to_locking();
+                }
                 TimeoutAction::Drop
             })
             .unwrap();
-
         self.lock_state = LockState::WaitingForSurfaces {
             confirmation,
             deadline_token,
         };
 
-        // If there are no outputs, we can lock right away. This removes the deadline timer above,
-        // but it's a rare case, and it keeps the locking code (closing the UI, cancelling grabs)
-        // in one place.
-        if self.output_state.is_empty() {
-            self.continue_to_locking();
+        self.screenshot_ui.close();
+        self.exit_confirm_dialog.hide();
+        self.cursor_manager
+            .set_cursor_image(CursorImageStatus::default_named());
+        self.cancel_mru();
+        self.dnd_icon = None;
+        self.pointer_constraint_position_hint = None;
+        if let Some(pointer) = self.seat.get_pointer() {
+            if let Some(surface) = pointer.current_focus() {
+                with_pointer_constraint(&surface, &pointer, |constraint| {
+                    if let Some(constraint) = constraint {
+                        constraint.deactivate();
+                    }
+                });
+            }
         }
+        for state in self.output_state.values_mut() {
+            state.screen_transition = None;
+        }
+
+        self.activation_state.retain_tokens(|_, _| false);
+        for window in self.unmapped_windows.values_mut() {
+            window.activation_token_data = None;
+        }
+        self.screencopy_state.cancel_frames();
+        // Window image-copy sessions use the same desktop-only rendering path as window casts.
+        self.image_copy_sessions
+            .retain(|s| image_copy_capture_impl::source_mapped_id(&s.session.source()).is_none());
+        self.image_copy_cursor_sessions
+            .retain(|s| image_copy_capture_impl::source_mapped_id(&s.session.source()).is_none());
+        #[cfg(feature = "xdp-gnome-screencast")]
+        self.stop_window_casts_for_lock();
+
+        use smithay::wayland::selection::{data_device, primary_selection};
+        data_device::set_data_device_focus(&self.display_handle, &self.seat, None);
+        primary_selection::set_primary_focus(&self.display_handle, &self.seat, None);
+        data_device::clear_data_device_selection(&self.display_handle, &self.seat);
+        primary_selection::clear_primary_selection(&self.display_handle, &self.seat);
+
+        for output in self.output_state.keys().cloned().collect::<Vec<_>>() {
+            self.ensure_lock_redraw(&output);
+        }
+        self.queue_redraw_all();
+        self.maybe_continue_to_locking();
+        true
     }
 
     pub fn maybe_continue_to_locking(&mut self) {
         if !matches!(self.lock_state, LockState::WaitingForSurfaces { .. }) {
-            // Not waiting.
             return;
         }
-
-        // Check if there are any outputs whose lock surfaces had not had a commit yet.
-        for state in self.output_state.values() {
-            let Some(surface) = &state.lock_surface else {
-                // Surface not created yet.
-                return;
-            };
-
-            if !is_mapped(surface.wl_surface()) {
-                return;
-            }
+        if self.output_state.values().all(|state| {
+            state
+                .lock_surface
+                .as_ref()
+                .is_some_and(|surface| is_mapped(surface.wl_surface()))
+        }) {
+            self.continue_to_locking();
         }
-
-        // All good.
-        trace!("lock surfaces are ready, continuing");
-        self.continue_to_locking();
     }
 
     fn continue_to_locking(&mut self) {
-        match mem::take(&mut self.lock_state) {
-            LockState::WaitingForSurfaces {
-                confirmation,
-                deadline_token,
-            } => {
-                self.event_loop.remove(deadline_token);
+        let LockState::WaitingForSurfaces {
+            confirmation,
+            deadline_token,
+        } = mem::take(&mut self.lock_state)
+        else {
+            unreachable!();
+        };
+        self.event_loop.remove(deadline_token);
+        self.lock_state = LockState::Locking(confirmation);
+        self.queue_redraw_all();
+        self.maybe_confirm_lock();
+    }
 
-                self.screenshot_ui.close();
-                // Return in the dialog would quit, and with it unlock the session.
-                self.exit_confirm_dialog.hide();
-                self.cursor_manager
-                    .set_cursor_image(CursorImageStatus::default_named());
-                self.cancel_mru();
-                // Cancel any active pointer/touch/tablet grabs when locking the session.
-                self.event_loop.insert_idle(|state| {
-                    let time = InputTime::now();
-                    if let Some(pointer) = state.swayward.seat.get_pointer() {
-                        pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), time);
-                    }
-                    if let Some(touch) = state.swayward.seat.get_touch() {
-                        touch.unset_grab(state);
-                    }
-                    for tool in state.swayward.seat.tablet_seat().get_tools().into_values() {
-                        tool.unset_grab(state, SERIAL_COUNTER.next_serial(), time);
-                    }
-                });
+    fn lock_coverage_complete(&self) -> bool {
+        self.output_state
+            .keys()
+            .all(|output| !self.needs_lock_frame(output))
+    }
 
-                if self.output_state.is_empty() {
-                    // There are no outputs, lock the session right away.
-                    let lock = confirmation.ext_session_lock().clone();
-                    confirmation.lock();
-                    self.lock_state = LockState::Locked(lock);
-                } else {
-                    // There are outputs which we need to redraw before locking.
-                    self.lock_state = LockState::Locking(confirmation);
-                    self.queue_redraw_all();
-                    for output in self.output_state.keys().cloned().collect::<Vec<_>>() {
-                        self.ensure_lock_redraw(&output);
-                    }
-                }
-            }
-            other => {
-                error!("continue_to_locking() called with wrong lock state: {other:?}",);
-                self.lock_state = other;
-            }
+    pub(super) fn maybe_confirm_lock(&mut self) {
+        self.observe_lock_owner();
+        if !matches!(self.lock_state, LockState::Locking(_)) || !self.lock_coverage_complete() {
+            return;
         }
+        let LockState::Locking(confirmation) = mem::take(&mut self.lock_state) else {
+            unreachable!();
+        };
+        let lock = confirmation.ext_session_lock().clone();
+        confirmation.lock();
+        self.lock_state = LockState::Locked(lock);
     }
 
     pub fn unlock(&mut self) {
         info!("unlocking session");
-
-        let prev = mem::take(&mut self.lock_state);
-        if let LockState::WaitingForSurfaces { deadline_token, .. } = prev {
-            self.event_loop.remove(deadline_token);
-        }
-
+        self.lock_state = LockState::Unlocked;
         for output_state in self.output_state.values_mut() {
             output_state.lock_surface = None;
+            output_state.presented_lock_generation = None;
         }
         self.queue_redraw_all();
     }
@@ -270,7 +353,8 @@ impl Swayward {
         // Consider only the fully locked state here. When using the locked hint with sleep
         // inhibitor tools, we want to allow sleep only after the screens are fully cleared with
         // the lock screen, which corresponds to the Locked state.
-        let locked = matches!(self.lock_state, LockState::Locked(_));
+        let locked = matches!(self.lock_state, LockState::Locked(_))
+            || matches!(self.lock_state, LockState::Abandoned) && self.lock_coverage_complete();
 
         if self.locked_hint.is_some_and(|h| h == locked) {
             return;
@@ -294,14 +378,8 @@ impl Swayward {
     }
 
     pub fn new_lock_surface(&mut self, surface: LockSurface, output: &Output) {
-        let lock = match &self.lock_state {
-            LockState::Unlocked => {
-                error!("tried to add a lock surface on an unlocked session");
-                return;
-            }
-            LockState::WaitingForSurfaces { confirmation, .. } => confirmation.ext_session_lock(),
-            LockState::Locking(confirmation) => confirmation.ext_session_lock(),
-            LockState::Locked(lock) => lock,
+        let Some(lock) = self.lock_owner() else {
+            return;
         };
 
         if lock.client() != surface.wl_surface().client() {

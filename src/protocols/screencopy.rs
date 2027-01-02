@@ -248,6 +248,17 @@ impl ScreencopyManagerState {
         Some(&mut queue.damage_tracker)
     }
 
+    pub fn cancel_frames(&mut self) {
+        self.with_queues_mut(|queue| {
+            for frame in queue.pending_frames.drain() {
+                frame.failed();
+            }
+            queue.screencopies.clear();
+            queue.cast = None;
+            queue.damage_tracker = OutputDamageTracker::new((0, 0), 1.0, Transform::Normal);
+        });
+    }
+
     pub fn remove_output(&mut self, output: &Output) {
         for queue in self.queues.values_mut() {
             queue.remove_output(output);
@@ -329,9 +340,9 @@ where
                 output,
             } => {
                 let Some(output) = Output::from_resource(&output)
-                    .filter(|output| state.screencopy_output_exists(output))
+                    .filter(|output| state.screencopy_output_allowed(output))
                 else {
-                    trace!("screencopy client requested non-existent output");
+                    trace!("screencopy client requested an unavailable output");
                     let frame = data_init.init(frame, ScreencopyFrameState::Failed);
                     frame.failed();
                     return;
@@ -359,9 +370,9 @@ where
                 }
 
                 let Some(output) = Output::from_resource(&output)
-                    .filter(|output| state.screencopy_output_exists(output))
+                    .filter(|output| state.screencopy_output_allowed(output))
                 else {
-                    trace!("screencopy client requested non-existent output");
+                    trace!("screencopy client requested an unavailable output");
                     let frame = data_init.init(frame, ScreencopyFrameState::Failed);
                     frame.failed();
                     return;
@@ -481,7 +492,7 @@ pub trait ScreencopyHandler {
     /// manager queue.
     fn frame(&mut self, manager: &ZwlrScreencopyManagerV1, screencopy: Screencopy);
 
-    fn screencopy_output_exists(&self, output: &Output) -> bool;
+    fn screencopy_output_allowed(&self, output: &Output) -> bool;
 
     fn screencopy_state(&mut self) -> &mut ScreencopyManagerState;
 }
@@ -535,6 +546,16 @@ where
                 zwlr_screencopy_frame_v1::Error::AlreadyUsed,
                 "copy was already requested",
             );
+            return;
+        }
+
+        // The lock barrier can fail this frame before the client requests a copy.
+        if !state
+            .screencopy_state()
+            .queues
+            .get(manager)
+            .is_some_and(|queue| queue.pending_frames.contains(frame))
+        {
             return;
         }
 
@@ -694,11 +715,12 @@ impl Screencopy {
         self.submitted = true;
     }
 
-    pub fn submit_after_sync<T>(
+    pub fn submit_after_sync(
         self,
         y_invert: bool,
         sync_point: SyncPoint,
-        event_loop: &LoopHandle<'_, T>,
+        lock_generation: u64,
+        event_loop: &LoopHandle<'_, crate::swayward::State>,
     ) {
         let timestamp = get_monotonic_time();
         match sync_point.export() {
@@ -707,8 +729,11 @@ impl Screencopy {
                 let source = Generic::new(sync_fd, Interest::READ, Mode::OneShot);
                 let mut screencopy = Some(self);
                 event_loop
-                    .insert_source(source, move |_, _, _| {
-                        screencopy.take().unwrap().submit(y_invert, timestamp);
+                    .insert_source(source, move |_, _, state| {
+                        let screencopy = screencopy.take().unwrap();
+                        if state.swayward.desktop_capture_allowed(lock_generation) {
+                            screencopy.submit(y_invert, timestamp);
+                        }
                         Ok(PostAction::Remove)
                     })
                     .unwrap();

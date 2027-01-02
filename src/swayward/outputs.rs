@@ -166,13 +166,6 @@ impl Swayward {
 
         self.layout.add_output(output.clone(), layout_config);
 
-        let lock_render_state = if self.is_locked() {
-            // We haven't rendered anything yet so it's as good as locked.
-            LockRenderState::Locked
-        } else {
-            LockRenderState::Unlocked
-        };
-
         let size = output_size(&output);
         let state = OutputState {
             global,
@@ -185,7 +178,9 @@ impl Swayward {
             frame_callback_sequence: 0,
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             xray: Xray::new(),
-            lock_render_state,
+            presented_lock_generation: None,
+            lock_scanout_epoch: 0,
+            scanout_blanked: false,
             lock_surface: None,
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
             screen_transition: None,
@@ -196,6 +191,7 @@ impl Swayward {
 
         // Must be last since it will call queue_redraw(output) which needs things to be filled-in.
         self.reposition_outputs(Some(&output));
+        self.ensure_lock_redraw(&output);
     }
 
     pub fn ipc_output_changed(&self) {
@@ -258,28 +254,8 @@ impl Swayward {
             )
             .unwrap();
 
-        match mem::take(&mut self.lock_state) {
-            LockState::Locking(confirmation) => {
-                // We're locking and an output was removed, check if the requirements are now met.
-                let all_locked = self
-                    .output_state
-                    .values()
-                    .all(|state| state.lock_render_state == LockRenderState::Locked);
-
-                if all_locked {
-                    let lock = confirmation.ext_session_lock().clone();
-                    confirmation.lock();
-                    self.lock_state = LockState::Locked(lock);
-                } else {
-                    // Still waiting.
-                    self.lock_state = LockState::Locking(confirmation);
-                }
-            }
-            lock_state => {
-                self.lock_state = lock_state;
-                self.maybe_continue_to_locking();
-            }
-        }
+        self.maybe_continue_to_locking();
+        self.maybe_confirm_lock();
 
         if self.screenshot_ui.close() {
             self.cursor_manager
@@ -290,6 +266,12 @@ impl Swayward {
         if self.window_mru_ui.output() == Some(output) {
             self.cancel_mru();
         }
+    }
+
+    /// Invalidate scanout proof only for a mode change, not for layer-shell layout updates.
+    pub fn output_mode_changed(&mut self, output: &Output) {
+        self.invalidate_lock_scanout(output);
+        self.output_resized(output);
     }
 
     pub fn output_resized(&mut self, output: &Output) {
@@ -354,7 +336,9 @@ impl Swayward {
         }
 
         self.monitors_active = false;
-        backend.set_monitors_active(false);
+        for output in self.output_state.keys().cloned().collect::<Vec<_>>() {
+            backend.set_output_power(self, &output, false);
+        }
     }
 
     pub fn activate_monitors(&mut self, backend: &mut Backend) {
@@ -363,8 +347,11 @@ impl Swayward {
         }
 
         self.monitors_active = true;
-        backend.set_monitors_active(true);
-
+        for output in self.output_state.keys().cloned().collect::<Vec<_>>() {
+            if self.is_output_powered(&output) {
+                backend.set_output_power(self, &output, true);
+            }
+        }
         self.queue_redraw_all();
     }
 

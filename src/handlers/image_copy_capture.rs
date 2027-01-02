@@ -283,6 +283,9 @@ impl ImageCopyCaptureHandler for State {
 
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
         if let Some(id) = source_mapped_id(source) {
+            if self.swayward.is_locked() {
+                return None;
+            }
             let Some((mapped, Some(output))) = self.swayward.find_mapped_output_by_id(id) else {
                 return None;
             };
@@ -315,6 +318,9 @@ impl ImageCopyCaptureHandler for State {
         source: &ImageCaptureSource,
         _pointer: &WlPointer,
     ) -> Option<BufferConstraints> {
+        if self.swayward.is_locked() && source_mapped_id(source).is_some() {
+            return None;
+        }
         let output = source_session_output(&self.swayward, source)?;
         if !self.swayward.output_state.contains_key(&output) {
             return None;

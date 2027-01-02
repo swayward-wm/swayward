@@ -339,7 +339,7 @@ impl Headless {
                 ipc_output.current_mode = Some(0);
                 ipc_output.logical = Some(logical_output(&output));
             }
-            swayward.output_resized(&output);
+            swayward.output_mode_changed(&output);
             output_resized = true;
         }
         if output_resized {
@@ -388,6 +388,9 @@ impl Headless {
         }
 
         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
+
+        let lock_frame = swayward.lock_frame(output);
+        swayward.lock_frame_presented(output, lock_frame);
 
         // FIXME: request redraw on unfinished animations remain
 

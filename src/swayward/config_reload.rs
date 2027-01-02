@@ -388,7 +388,9 @@ impl State {
             .cloned()
             .collect::<Vec<_>>()
         {
-            self.backend.set_output_power(&output, true);
+            let powered = self.swayward.is_output_powered(&output);
+            self.backend
+                .set_output_power(&mut self.swayward, &output, powered);
             self.swayward.queue_redraw(&output);
         }
         // Runtime `set` values and switch binds do not outlive reload.

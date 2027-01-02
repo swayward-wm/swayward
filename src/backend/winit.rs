@@ -156,7 +156,7 @@ impl Winit {
 
                     // reload_output_config() will call output_resized() for scale changes,
                     // but not for size-only changes. Even if this is the second call, it's fine.
-                    state.swayward.output_resized(&output);
+                    state.swayward.output_mode_changed(&output);
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Focus(false) => {
@@ -174,8 +174,11 @@ impl Winit {
                     // See if we need to submit a frame with the new size if the rendering
                     // is otherwise paused,to keep the niri window from looking broken when resizing
                     // while the monitors are "powered off".
-                    if !state.swayward.monitors_active {
-                        state.backend.set_monitors_active(false);
+                    let output = state.backend.winit().output.clone();
+                    if !state.swayward.is_output_powered(&output) {
+                        state
+                            .backend
+                            .set_output_power(&mut state.swayward, &output, false);
                     }
                 }
                 WinitEvent::CloseRequested => state.request_stop("exit"),
@@ -408,6 +411,9 @@ impl Winit {
                 self.backend.window().request_redraw();
             }
 
+            let lock_frame = swayward.lock_frame(output);
+            swayward.lock_frame_presented(output, lock_frame);
+
             RenderResult::Submitted
         } else {
             RenderResult::NoDamage
@@ -419,12 +425,7 @@ impl Winit {
         renderer.set_debug_flags(renderer.debug_flags() ^ DebugFlags::TINT);
     }
 
-    pub fn set_monitors_active(&mut self, active: bool) {
-        if active {
-            // Nothing special needed.
-            return;
-        }
-
+    pub fn blank_output(&mut self) -> bool {
         // Simulate monitors powering off by clearing the display to black.
         let res = {
             let (renderer, mut framebuffer) = self.backend.bind().unwrap();
@@ -442,8 +443,10 @@ impl Winit {
         if let Some(damage) = res.damage {
             if let Err(err) = self.backend.submit(Some(damage)) {
                 warn!("error submitting cleared frame: {err:?}");
+                return false;
             }
         }
+        true
     }
 
     pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {

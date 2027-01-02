@@ -797,8 +797,8 @@ impl Swayward {
             self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
         }
 
-        // Next, the screen transition texture.
-        {
+        // Desktop snapshots must never be composited over the lock screen.
+        if !self.is_locked() {
             if let Some(transition) = &state.screen_transition {
                 push(transition.render(ctx.target).into());
             }
@@ -1255,7 +1255,7 @@ impl Swayward {
         let _span = tracy_client::span!("Swayward::redraw");
 
         let powered = self.is_output_powered(output);
-        let active = powered && backend.is_active();
+        let active = (powered || self.needs_lock_frame(output)) && backend.is_active();
 
         // Verify our invariant.
         let state = self.output_state.get_mut(output).unwrap();
@@ -1309,7 +1309,6 @@ impl Swayward {
             self.queue_estimated_vblank_timer(output.clone(), target_presentation_time);
         }
 
-        let is_locked = self.is_locked();
         let state = self.output_state.get_mut(output).unwrap();
 
         if res == RenderResult::Skipped {
@@ -1322,49 +1321,6 @@ impl Swayward {
             } else {
                 RedrawState::Idle
             };
-        }
-
-        // Update the lock render state on successful render, or if this output is powered off. A
-        // powered-off TTY output has no framebuffer attached, so no sensitive data from a last
-        // render is visible.
-        //
-        // When the TTY is inactive, we don't know what the framebuffer state is. It might very well
-        // remain drawing the old frame, meaning we can't signal the lock yet.
-        if res != RenderResult::Skipped || !powered {
-            state.lock_render_state = if is_locked {
-                LockRenderState::Locked
-            } else {
-                LockRenderState::Unlocked
-            };
-        }
-
-        // If we're in process of locking the session, check if the requirements were met.
-        match mem::take(&mut self.lock_state) {
-            LockState::Locking(confirmation) => {
-                if state.lock_render_state == LockRenderState::Unlocked {
-                    // A transient render failure must not abandon the lock request: doing so drops
-                    // the confirmation while the client waits forever for either locked or
-                    // finished. Retry later rather than spinning in redraw_queued_outputs().
-                    self.lock_state = LockState::Locking(confirmation);
-                } else {
-                    // Check if all outputs are now locked.
-                    let all_locked = self
-                        .output_state
-                        .values()
-                        .all(|state| state.lock_render_state == LockRenderState::Locked);
-
-                    if all_locked {
-                        // All outputs are locked, report success.
-                        let lock = confirmation.ext_session_lock().clone();
-                        confirmation.lock();
-                        self.lock_state = LockState::Locked(lock);
-                    } else {
-                        // Still waiting for other outputs.
-                        self.lock_state = LockState::Locking(confirmation);
-                    }
-                }
-            }
-            lock_state => self.lock_state = lock_state,
         }
 
         self.refresh_on_demand_vrr(backend, output);

@@ -138,7 +138,10 @@ pub(super) fn configure(
                 };
                 state.swayward.output_power.insert(target, enabled);
                 if let Some(output) = output {
-                    state.backend.set_output_power(&output, enabled);
+                    let powered = state.swayward.is_output_powered(&output);
+                    state
+                        .backend
+                        .set_output_power(&mut state.swayward, &output, powered);
                     if enabled {
                         state.swayward.queue_redraw(&output);
                     }
